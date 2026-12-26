@@ -5,3 +5,4 @@ dist/
 .eridani-cache/
 .sandbox/
 coverage/
+*.tsbuildinfo
