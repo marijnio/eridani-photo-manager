@@ -1,0 +1,21 @@
+{
+  "name": "eridani-photo-manager",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Folder-first local photo manager for macOS, RapidRAW, and Synology NAS",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c cyan,yellow \"npm run dev -w @eridani/server\" \"npm run dev -w @eridani/web\"",
+    "build": "npm run build -w @eridani/shared && npm run build -w @eridani/server && npm run build -w @eridani/web",
+    "test": "npm run test -w @eridani/server",
+    "typecheck": "npm run typecheck -w @eridani/shared && npm run typecheck -w @eridani/server && npm run typecheck -w @eridani/web",
+    "start": "npm run start -w @eridani/server"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.3"
+  }
+}
