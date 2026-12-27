@@ -224,11 +224,15 @@ export function buildSshRshArg(config: AppConfig): string {
   return parts.join(' ');
 }
 
-export function buildNasRemoteSpec(config: AppConfig, subPath = ''): string {
+export function quoteRemoteShellPath(remotePath: string): string {
+  return `'${remotePath.replace(/'/g, "'\\''")}'`;
+}
+
+export function buildNasRemoteSpec(config: AppConfig, subPath = '', trailingSlash = false): string {
   const cleanRemote = config.nasRemotePath.replace(/\/+$/, '');
-  const full = subPath ? `${cleanRemote}/${subPath.replace(/^\/+/, '')}` : cleanRemote;
+  const full = `${subPath ? `${cleanRemote}/${subPath.replace(/^\/+/, '')}` : cleanRemote}${trailingSlash ? '/' : ''}`;
   const userPrefix = config.nasSshUser ? `${config.nasSshUser}@` : '';
-  return `${userPrefix}${config.nasSshHost}:${full}`;
+  return `${userPrefix}${config.nasSshHost}:${quoteRemoteShellPath(full)}`;
 }
 
 /**
@@ -261,7 +265,7 @@ export async function scanNasRoot(
   }
 
   try {
-    const remoteSpec = `${buildNasRemoteSpec(config)}/`;
+    const remoteSpec = buildNasRemoteSpec(config, '', true);
     const { stdout } = await execFileAsync(
       'rsync',
       ['-r', '--list-only', '-e', buildSshRshArg(config), remoteSpec],

@@ -26,7 +26,12 @@ import {
 } from '../config.js';
 import { extractEmbeddedJpegFromRaw } from '../utils/dngPreview.js';
 import { checkRapidRawCli, renderWithRapidRawCli } from './rapidraw.js';
-import { buildSshRshArg, getAlbumDetail, listMergedAlbums } from './scanner.js';
+import {
+  buildSshRshArg,
+  getAlbumDetail,
+  listMergedAlbums,
+  quoteRemoteShellPath,
+} from './scanner.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -280,10 +285,18 @@ async function ensureSshDir(config: AppConfig, remoteDir: string): Promise<void>
   await execFileAsync('ssh', sshArgs, { timeout: 10000 });
 }
 
-function buildPhotosRemoteSpec(config: AppConfig, normalizedAlbumId: string): string {
+function buildPhotosRemoteSpec(
+  config: AppConfig,
+  normalizedAlbumId: string,
+  trailingSlash = false,
+): { spec: string; display: string } {
   const cleanRemote = config.synologyPhotosRemotePath.replace(/\/+$/, '');
   const userPrefix = config.nasSshUser ? `${config.nasSshUser}@` : '';
-  return `${userPrefix}${config.nasSshHost}:${cleanRemote}/${normalizedAlbumId}`;
+  const remotePath = `${cleanRemote}/${normalizedAlbumId}${trailingSlash ? '/' : ''}`;
+  return {
+    spec: `${userPrefix}${config.nasSshHost}:${quoteRemoteShellPath(remotePath)}`,
+    display: `${userPrefix}${config.nasSshHost}:${remotePath}`,
+  };
 }
 
 export async function publishAlbum(
@@ -497,13 +510,13 @@ export async function publishAlbum(
     } else {
       const remoteDir = `${config.synologyPhotosRemotePath.replace(/\/+$/, '')}/${normalizedId}`;
       await ensureSshDir(config, remoteDir);
-      const remoteSpec = `${buildPhotosRemoteSpec(config, normalizedId)}/`;
+      const remoteTarget = buildPhotosRemoteSpec(config, normalizedId, true);
       await execFileAsync(
         'rsync',
-        ['-a', '-z', '--delete', '-e', buildSshRshArg(config), `${stagingDir}/`, remoteSpec],
+        ['-a', '-z', '--delete', '-e', buildSshRshArg(config), `${stagingDir}/`, remoteTarget.spec],
         { timeout: 10 * 60 * 1000 },
       );
-      albumTargetPath = remoteSpec;
+      albumTargetPath = remoteTarget.display;
     }
   } catch (err) {
     return fail(

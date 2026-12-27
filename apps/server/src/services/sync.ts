@@ -200,7 +200,7 @@ function buildRsyncEndpoints(
   }
 
   const nasAlbumDir = `${config.nasRemotePath.replace(/\/+$/, '')}/${normalizedId}`;
-  const remoteSpec = `${buildNasRemoteSpec(config, normalizedId)}/`;
+  const remoteSpec = buildNasRemoteSpec(config, normalizedId, true);
   const src = direction === 'push' ? `${localAlbumDir}/` : remoteSpec;
   const dst = direction === 'push' ? remoteSpec : `${localAlbumDir}/`;
   return {

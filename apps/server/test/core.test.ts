@@ -5,9 +5,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseAndValidateAlbumId, resolveSafeAlbumFile } from '../src/config.js';
 import { mergeSidecarMetadata, parseRrdataMetadata, parseXmpContent } from '../src/services/xmp.js';
 import {
+  buildNasRemoteSpec,
   extractLogicalStem,
   parseAlbumFolderName,
   parseRsyncListOutput,
+  quoteRemoteShellPath,
 } from '../src/services/scanner.js';
 import { parseRsyncItemizedOutput } from '../src/services/sync.js';
 import {
@@ -142,6 +144,24 @@ describe('Domain unit tests', () => {
       { relativePath: 'L1004213.DNG', action: 'upload', itemizeCode: '>f+++++++++' },
       { relativePath: 'L1004210.DNG.rrdata', action: 'update', itemizeCode: '>f.st......' },
     ]);
+  });
+
+  it('shell-quotes remote rsync paths containing spaces and single quotes', () => {
+    expect(quoteRemoteShellPath("/volume1/photo/20261226 Peter's Party/")).toBe(
+      "'/volume1/photo/20261226 Peter'\\''s Party/'",
+    );
+    const spec = buildNasRemoteSpec(
+      {
+        nasSshUser: 'marijn',
+        nasSshHost: 'nas.local',
+        nasRemotePath: '/volume1/PhotoArchive',
+      } as any,
+      'Personal/2026/20261226 Kerst bij Peter en Irma',
+      true,
+    );
+    expect(spec).toBe(
+      "marijn@nas.local:'/volume1/PhotoArchive/Personal/2026/20261226 Kerst bij Peter en Irma/'",
+    );
   });
 });
 
