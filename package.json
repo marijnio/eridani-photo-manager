@@ -8,7 +8,7 @@
     "apps/*"
   ],
   "scripts": {
-    "dev": "concurrently -k -n server,web -c cyan,yellow \"npm run dev -w @eridani/server\" \"npm run dev -w @eridani/web\"",
+    "dev": "npm run build -w @eridani/shared && concurrently -k -n server,web -c cyan,yellow \"npm run dev -w @eridani/server\" \"npm run dev -w @eridani/web\"",
     "build": "npm run build -w @eridani/shared && npm run build -w @eridani/server && npm run build -w @eridani/web",
     "test": "npm run test -w @eridani/server",
     "typecheck": "npm run typecheck -w @eridani/shared && npm run typecheck -w @eridani/server && npm run typecheck -w @eridani/web",
