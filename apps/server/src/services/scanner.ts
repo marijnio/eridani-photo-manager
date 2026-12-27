@@ -46,13 +46,17 @@ export function classifyFileKind(filename: string): FileEntryMeta['kind'] {
   return 'other';
 }
 
+export function isRawSubfolder(name: string): boolean {
+  return name.toLowerCase() === 'raw';
+}
+
 /**
- * Extracts logical photo stem so IMG_0001.DNG, IMG_0001.JPG,
+ * Extracts logical photo stem so IMG_0001.DNG, Raw/IMG_0001.DNG, IMG_0001.JPG,
  * IMG_0001.DNG.rrdata, IMG_0001.rrdata, and IMG_0001.DNG.xmp
  * all group together as "IMG_0001".
  */
 export function extractLogicalStem(filename: string): string {
-  let base = filename;
+  let base = path.posix.basename(filename.replace(/\\/g, '/'));
   const lower = base.toLowerCase();
   if (lower.endsWith('.rrdata')) {
     base = base.slice(0, -'.rrdata'.length);
@@ -164,20 +168,47 @@ async function scanDirectoryFiles(
   }
 
   for (const entry of entries) {
-    if (!entry.isFile() || isIgnoredFilename(entry.name)) continue;
-    try {
-      const stat = await fs.stat(path.join(dirPath, entry.name));
-      const kind = classifyFileKind(entry.name);
-      files.push({
-        name: entry.name,
-        size: stat.size,
-        mtimeMs: stat.mtimeMs,
-        kind,
-      });
-      totalBytes += stat.size;
-      if (stat.mtimeMs > latestMtimeMs) latestMtimeMs = stat.mtimeMs;
-    } catch {
-      // Skip unreadable entries
+    if (isIgnoredFilename(entry.name)) continue;
+    if (entry.isFile()) {
+      try {
+        const stat = await fs.stat(path.join(dirPath, entry.name));
+        const kind = classifyFileKind(entry.name);
+        files.push({
+          name: entry.name,
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          kind,
+        });
+        totalBytes += stat.size;
+        if (stat.mtimeMs > latestMtimeMs) latestMtimeMs = stat.mtimeMs;
+      } catch {
+        // Skip unreadable entries
+      }
+    } else if (entry.isDirectory() && isRawSubfolder(entry.name)) {
+      const rawDirPath = path.join(dirPath, entry.name);
+      let rawEntries;
+      try {
+        rawEntries = await fs.readdir(rawDirPath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const rawEntry of rawEntries) {
+        if (!rawEntry.isFile() || isIgnoredFilename(rawEntry.name)) continue;
+        try {
+          const stat = await fs.stat(path.join(rawDirPath, rawEntry.name));
+          const kind = classifyFileKind(rawEntry.name);
+          files.push({
+            name: `${entry.name}/${rawEntry.name}`,
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            kind,
+          });
+          totalBytes += stat.size;
+          if (stat.mtimeMs > latestMtimeMs) latestMtimeMs = stat.mtimeMs;
+        } catch {
+          // Skip unreadable entries
+        }
+      }
     }
   }
 
@@ -289,10 +320,19 @@ export function parseRsyncListOutput(
       result.set(albumId, album);
     }
 
-    // Only track direct files inside the album directory
-    if (perms.startsWith('-') && rest.length === 1) {
-      const fileName = rest[0];
-      if (isIgnoredFilename(fileName)) continue;
+    // Track direct files inside the album directory and inside Raw/ subfolders
+    if (perms.startsWith('-')) {
+      let fileName: string | null = null;
+      if (rest.length === 1 && !isIgnoredFilename(rest[0])) {
+        fileName = rest[0];
+      } else if (
+        rest.length === 2 &&
+        isRawSubfolder(rest[0]) &&
+        !isIgnoredFilename(rest[1])
+      ) {
+        fileName = `${rest[0]}/${rest[1]}`;
+      }
+      if (!fileName) continue;
       const mtimeMs = Date.parse(dateStr.replace(' ', 'T')) || 0;
       const kind = classifyFileKind(fileName);
       album.files.push({

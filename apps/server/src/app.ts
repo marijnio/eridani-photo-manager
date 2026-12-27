@@ -11,6 +11,7 @@ import {
   loadConfig,
   parseAndValidateAlbumId,
   resolveAlbumPath,
+  resolveSafeAlbumFile,
   saveConfig,
 } from './config.js';
 import { getAlbumDetail, listMergedAlbums } from './services/scanner.js';
@@ -116,11 +117,11 @@ export async function buildApp(): Promise<FastifyInstance> {
   }>('/api/albums/:albumId/thumb/:filename', async (req, reply) => {
     const config = await loadConfig();
     const variant: ThumbnailVariant = req.query.variant === 'preview' ? 'preview' : 'grid';
-    const filename = path.basename(req.params.filename);
 
     try {
       const { normalizedId } = parseAndValidateAlbumId(req.params.albumId);
-      const localCandidate = path.join(resolveAlbumPath(config.localRoot, normalizedId), filename);
+      const localAlbumDir = resolveAlbumPath(config.localRoot, normalizedId);
+      const localCandidate = resolveSafeAlbumFile(localAlbumDir, req.params.filename);
       let resolvedFile: string | null = null;
 
       try {
@@ -128,7 +129,8 @@ export async function buildApp(): Promise<FastifyInstance> {
         resolvedFile = localCandidate;
       } catch {
         if (config.nasMode === 'local' && config.nasLocalPath) {
-          const nasCandidate = path.join(resolveAlbumPath(config.nasLocalPath, normalizedId), filename);
+          const nasAlbumDir = resolveAlbumPath(config.nasLocalPath, normalizedId);
+          const nasCandidate = resolveSafeAlbumFile(nasAlbumDir, req.params.filename);
           try {
             await fs.access(nasCandidate);
             resolvedFile = nasCandidate;
@@ -161,7 +163,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       const { normalizedId } = parseAndValidateAlbumId(req.params.albumId);
       const localDir = resolveAlbumPath(config.localRoot, normalizedId);
       const target = req.body?.filename
-        ? path.join(localDir, path.basename(req.body.filename))
+        ? resolveSafeAlbumFile(localDir, req.body.filename)
         : localDir;
 
       if (req.body?.action === 'finder') {

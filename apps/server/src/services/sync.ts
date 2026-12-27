@@ -11,7 +11,7 @@ import {
   SyncJobResult,
 } from '@eridani/shared';
 import { parseAndValidateAlbumId, resolveAlbumPath } from '../config.js';
-import { buildNasRemoteSpec, buildSshRshArg } from './scanner.js';
+import { buildNasRemoteSpec, buildSshRshArg, isRawSubfolder } from './scanner.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -153,11 +153,12 @@ export function parseRsyncItemizedOutput(
       continue;
     }
 
-    // Standard rsync itemize format: 11-char code + space + relative path
-    // Example: >f+++++++++ IMG_0001.DNG
+    // Standard rsync itemize format: 9-11 char code + space + relative path
+    // Example (GNU rsync): >f+++++++++ IMG_0001.DNG
+    // Example (Apple openrsync): >f+++++++ Raw/IMG_0001.DNG
     // Example: >f.st...... IMG_0001.DNG.rrdata
     // Example: <f+++++++++ IMG_0002.JPG
-    const m = line.match(/^([<>ch.*][fdLDS][.+a-zA-Z?]{9})\s+(.+)$/);
+    const m = line.match(/^([<>ch.*][fdLDS][.+a-zA-Z?]{7,9})\s+(.+)$/);
     if (!m) continue;
     const code = m[1];
     const relPath = m[2].trim();
@@ -166,7 +167,7 @@ export function parseRsyncItemizedOutput(
     if (code[1] !== 'f') continue;
     if (relPath.startsWith('.') || relPath.includes('/.')) continue;
 
-    const isNew = code.includes('+++++++++');
+    const isNew = code.includes('+++++++');
     let action: SyncDiffItem['action'];
     if (direction === 'pull') {
       action = 'download';
@@ -289,13 +290,29 @@ export async function previewAlbumSync(
         ? resolveAlbumPath(config.localRoot, normalizedId)
         : resolveAlbumPath(config.nasLocalPath, normalizedId);
       const entries = await fs.readdir(localSrcDir, { withFileTypes: true }).catch(() => []);
-      const items: SyncDiffItem[] = entries
-        .filter((e) => e.isFile() && !e.name.startsWith('.'))
-        .map((e) => ({
-          relativePath: e.name,
-          action: direction === 'push' ? 'upload' : 'download',
-          itemizeCode: direction === 'push' ? '>f+++++++++' : '<f+++++++++',
-        }));
+      const items: SyncDiffItem[] = [];
+      for (const e of entries) {
+        if (e.name.startsWith('.')) continue;
+        if (e.isFile()) {
+          items.push({
+            relativePath: e.name,
+            action: direction === 'push' ? 'upload' : 'download',
+            itemizeCode: direction === 'push' ? '>f+++++++++' : '<f+++++++++',
+          });
+        } else if (e.isDirectory() && isRawSubfolder(e.name)) {
+          const rawEntries = await fs
+            .readdir(path.join(localSrcDir, e.name), { withFileTypes: true })
+            .catch(() => []);
+          for (const re of rawEntries) {
+            if (!re.isFile() || re.name.startsWith('.')) continue;
+            items.push({
+              relativePath: `${e.name}/${re.name}`,
+              action: direction === 'push' ? 'upload' : 'download',
+              itemizeCode: direction === 'push' ? '>f+++++++++' : '<f+++++++++',
+            });
+          }
+        }
+      }
       return {
         albumId: normalizedId,
         direction,
@@ -408,17 +425,23 @@ export async function offloadAlbumFromMac(
       return job;
     }
 
-    // 2. Calculate reclaimed bytes before removal
-    const entries = await fs.readdir(localDir, { withFileTypes: true });
+    // 2. Calculate reclaimed bytes before removal (including Raw/ subfolders)
     let reclaimedBytes = 0;
     let removedFiles = 0;
-    for (const e of entries) {
-      if (e.isFile()) {
-        const s = await fs.stat(path.join(localDir, e.name));
-        reclaimedBytes += s.size;
-        removedFiles += 1;
+    const countDir = async (dir: string) => {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      for (const e of entries) {
+        const full = path.join(dir, e.name);
+        if (e.isFile()) {
+          const s = await fs.stat(full);
+          reclaimedBytes += s.size;
+          removedFiles += 1;
+        } else if (e.isDirectory()) {
+          await countDir(full);
+        }
       }
-    }
+    };
+    await countDir(localDir);
 
     // 3. Remove local album folder safely
     await fs.rm(localDir, { recursive: true, force: false });

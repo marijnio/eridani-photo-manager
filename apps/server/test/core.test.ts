@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { parseAndValidateAlbumId } from '../src/config.js';
+import { parseAndValidateAlbumId, resolveSafeAlbumFile } from '../src/config.js';
 import { parseXmpContent } from '../src/services/xmp.js';
 import {
   extractLogicalStem,
@@ -38,6 +38,20 @@ describe('Domain unit tests', () => {
     expect(extractLogicalStem('L1004210.rrdata')).toBe('L1004210');
     expect(extractLogicalStem('L1004210.DNG.xmp')).toBe('L1004210');
     expect(extractLogicalStem('L1004210.xmp')).toBe('L1004210');
+    expect(extractLogicalStem('Raw/R0001323.DNG')).toBe('R0001323');
+    expect(extractLogicalStem('raw/R0001323.DNG.rrdata')).toBe('R0001323');
+    expect(extractLogicalStem('RAW/R0001323.DNG.xmp')).toBe('R0001323');
+  });
+
+  it('validates album-relative file paths including Raw subfolders and rejects traversal', () => {
+    const albumDir = path.join(os.tmpdir(), 'eridani-album');
+    expect(resolveSafeAlbumFile(albumDir, 'R0001323.JPG')).toBe(path.join(albumDir, 'R0001323.JPG'));
+    expect(resolveSafeAlbumFile(albumDir, 'Raw/R0001323.DNG')).toBe(
+      path.join(albumDir, 'Raw', 'R0001323.DNG'),
+    );
+    expect(() => resolveSafeAlbumFile(albumDir, '../secret.txt')).toThrow();
+    expect(() => resolveSafeAlbumFile(albumDir, 'Raw/../../secret.txt')).toThrow();
+    expect(() => resolveSafeAlbumFile(albumDir, '')).toThrow();
   });
 
   it('parses YYYYMMDD and YYYY-MM-DD album folder names', () => {
@@ -69,16 +83,17 @@ describe('Domain unit tests', () => {
     });
   });
 
-  it('parses rsync --list-only output for remote Synology scanning', () => {
+  it('parses rsync --list-only output for remote Synology scanning including Raw subfolders', () => {
     const sample = [
       'drwxr-xr-x          4,096 2026/08/21 12:00:00 Personal/2026/20260821 Tschengla',
-      '-rw-r--r--     24,100,000 2026/08/21 17:12:00 Personal/2026/20260821 Tschengla/L1004210.DNG',
+      'drwxr-xr-x          4,096 2026/08/21 12:00:00 Personal/2026/20260821 Tschengla/Raw',
+      '-rw-r--r--     24,100,000 2026/08/21 17:12:00 Personal/2026/20260821 Tschengla/Raw/L1004210.DNG',
       '-rw-r--r--      3,200,000 2026/08/21 17:12:00 Personal/2026/20260821 Tschengla/L1004210.JPG',
     ].join('\n');
     const albums = parseRsyncListOutput(sample, '/volume1/PhotoArchive', ['Work', 'Personal', 'Analog']);
     const album = albums.get('Personal/2026/20260821 Tschengla');
     expect(album).toBeDefined();
-    expect(album?.files.length).toBe(2);
+    expect(album?.files.map((f) => f.name)).toEqual(['Raw/L1004210.DNG', 'L1004210.JPG']);
     expect(album?.totalBytes).toBe(27_300_000);
   });
 
@@ -360,6 +375,97 @@ describe('End-to-end API workflows (sandbox, thumbnails, rsync sync, offload, in
     const tschengla3 = status3.albums.find((a: any) => a.albumId === 'Personal/2026/20260821 Tschengla');
     expect(tschengla3.status).toBe('disabled');
     expect(tschengla3.publishedCount).toBe(0);
+
+    await app.close();
+  });
+
+  it('supports DNG and sidecar files inside Raw subfolders (grouping, thumbnails, sync, offload)', async () => {
+    const app = await buildApp();
+    const initRes = await app.inject({ method: 'POST', url: '/api/sandbox/init' });
+    expect(initRes.statusCode).toBe(200);
+    const cfg = initRes.json().config;
+
+    // Create a realistic album matching JPEGs in root + DNGs in Raw/
+    const albumId = 'Personal/2026/20261226 Kerst';
+    const albumDir = path.join(cfg.localRoot, albumId);
+    const rawDir = path.join(albumDir, 'Raw');
+    await fs.mkdir(rawDir, { recursive: true });
+
+    // Reuse an existing sandbox DNG and JPG so thumbnails render cleanly
+    const srcWorkDir = path.join(cfg.localRoot, 'Work/2026/20260904 Studio Noord');
+    const srcWorkEntries = await fs.readdir(srcWorkDir);
+    const sampleDng = srcWorkEntries.find((n) => n.toUpperCase().endsWith('.DNG'))!;
+
+    const srcPersonalDir = path.join(cfg.localRoot, 'Personal/2026/20260821 Tschengla');
+    const srcPersonalEntries = await fs.readdir(srcPersonalDir);
+    const sampleJpg = srcPersonalEntries.find((n) => n.toUpperCase().endsWith('.JPG'))!;
+
+    // Paired shot: R0001323.JPG in root + Raw/R0001323.DNG + Raw/R0001323.DNG.rrdata + Raw/R0001323.DNG.xmp
+    await fs.copyFile(path.join(srcPersonalDir, sampleJpg), path.join(albumDir, 'R0001323.JPG'));
+    await fs.copyFile(path.join(srcWorkDir, sampleDng), path.join(rawDir, 'R0001323.DNG'));
+    await fs.writeFile(path.join(rawDir, 'R0001323.DNG.rrdata'), '{"edit":true}\n');
+    await fs.writeFile(
+      path.join(rawDir, 'R0001323.DNG.xmp'),
+      '<rdf:Description xmp:Rating="4" digiKam:PickLabel="3" />',
+    );
+
+    // RAW-only shot inside Raw/: Raw/R0001324.DNG
+    await fs.copyFile(path.join(srcWorkDir, sampleDng), path.join(rawDir, 'R0001324.DNG'));
+
+    const detailRes = await app.inject({
+      method: 'GET',
+      url: `/api/albums/${encodeURIComponent(albumId)}`,
+    });
+    expect(detailRes.statusCode).toBe(200);
+    const detail = detailRes.json();
+    expect(detail.photos).toHaveLength(2);
+    expect(detail.rawCount).toBe(2);
+    expect(detail.jpegCount).toBe(1);
+    expect(detail.editedCount).toBe(1);
+
+    const paired = detail.photos.find((p: any) => p.id === 'R0001323');
+    expect(paired.rawFile.name).toBe('Raw/R0001323.DNG');
+    expect(paired.jpegFile.name).toBe('R0001323.JPG');
+    expect(paired.rrdataFile.name).toBe('Raw/R0001323.DNG.rrdata');
+    expect(paired.xmpFile.name).toBe('Raw/R0001323.DNG.xmp');
+    expect(paired.hasRapidRawEdits).toBe(true);
+    expect(paired.xmp.rating).toBe(4);
+    expect(paired.xmp.pickFlag).toBe('pick');
+
+    const rawOnly = detail.photos.find((p: any) => p.id === 'R0001324');
+    expect(rawOnly.rawFile.name).toBe('Raw/R0001324.DNG');
+    expect(rawOnly.jpegFile).toBeUndefined();
+
+    // Verify thumbnail serving works for Raw/R0001324.DNG (%2F in URL)
+    const rawThumbRes = await app.inject({ method: 'GET', url: rawOnly.thumbnailUrl });
+    expect(rawThumbRes.statusCode).toBe(200);
+    expect(rawThumbRes.headers['content-type']).toBe('image/webp');
+    expect(rawThumbRes.rawPayload.length).toBeGreaterThan(200);
+
+    // Verify local-mode dry-run diff includes files inside Raw/
+    const diffRes = await app.inject({
+      method: 'POST',
+      url: '/api/sync/diff',
+      payload: { albumId, direction: 'push' },
+    });
+    expect(diffRes.statusCode).toBe(200);
+    const diffPaths = diffRes.json().items.map((i: any) => i.relativePath).sort();
+    expect(diffPaths).toEqual([
+      'R0001323.JPG',
+      'Raw/R0001323.DNG',
+      'Raw/R0001323.DNG.rrdata',
+      'Raw/R0001323.DNG.xmp',
+      'Raw/R0001324.DNG',
+    ]);
+
+    // Verify push + offload counts all 5 files including Raw/
+    const pushRes = await app.inject({ method: 'POST', url: '/api/sync/push', payload: { albumId } });
+    expect(pushRes.json().status).toBe('completed');
+
+    const offloadRes = await app.inject({ method: 'POST', url: '/api/sync/offload', payload: { albumId } });
+    expect(offloadRes.json().status).toBe('completed');
+    expect(offloadRes.json().transferredCount).toBe(5);
+    expect(offloadRes.json().bytesTransferred).toBeGreaterThan(0);
 
     await app.close();
   });

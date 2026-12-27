@@ -170,3 +170,24 @@ export function resolveAlbumPath(rootDir: string, albumId: string): string {
   }
   return target;
 }
+
+/**
+ * Safely resolves an album-relative file path (e.g. "IMG_0001.JPG" or "Raw/IMG_0001.DNG")
+ * inside the given album directory, rejecting traversal or absolute paths.
+ */
+export function resolveSafeAlbumFile(albumDir: string, relativePath: string): string {
+  const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized || normalized.includes('\0')) {
+    throw new Error(`Invalid file path "${relativePath}"`);
+  }
+  const parts = normalized.split('/');
+  if (parts.some((p) => !p || p === '.' || p === '..')) {
+    throw new Error(`Invalid file path "${relativePath}"`);
+  }
+  const resolvedAlbumDir = path.resolve(albumDir);
+  const target = path.resolve(resolvedAlbumDir, ...parts);
+  if (!target.startsWith(resolvedAlbumDir + path.sep)) {
+    throw new Error('Path traversal rejected');
+  }
+  return target;
+}

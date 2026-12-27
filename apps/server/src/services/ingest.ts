@@ -78,12 +78,12 @@ async function buildImportedSignatureIndex(config: AppConfig): Promise<Map<strin
 
   for (const [albumId, album] of nasScan.albums) {
     for (const f of album.files) {
-      index.set(`${f.name.toLowerCase()}|${f.size}`, albumId);
+      index.set(`${path.posix.basename(f.name).toLowerCase()}|${f.size}`, albumId);
     }
   }
   for (const [albumId, album] of localAlbums) {
     for (const f of album.files) {
-      index.set(`${f.name.toLowerCase()}|${f.size}`, albumId);
+      index.set(`${path.posix.basename(f.name).toLowerCase()}|${f.size}`, albumId);
     }
   }
   return index;
