@@ -6,3 +6,4 @@ dist/
 .sandbox/
 coverage/
 *.tsbuildinfo
+/target/

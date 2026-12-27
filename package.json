@@ -1,18 +1,18 @@
 {
   "name": "eridani-photo-manager",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Folder-first local photo manager for macOS, RapidRAW, and Synology NAS",
+  "description": "Folder-first local photo manager with Rust backend (Axum + SIMD + libwebp) and React UI",
   "workspaces": [
     "packages/*",
     "apps/*"
   ],
   "scripts": {
-    "dev": "npm run build -w @eridani/shared && concurrently -k -n server,web -c cyan,yellow \"npm run dev -w @eridani/server\" \"npm run dev -w @eridani/web\"",
-    "build": "npm run build -w @eridani/shared && npm run build -w @eridani/server && npm run build -w @eridani/web",
-    "test": "npm run test -w @eridani/server",
-    "typecheck": "npm run typecheck -w @eridani/shared && npm run typecheck -w @eridani/server && npm run typecheck -w @eridani/web",
-    "start": "npm run start -w @eridani/server"
+    "dev": "npm run build -w @eridani/shared && concurrently -k -n server,web -c cyan,yellow \"cargo run -p eridani-server\" \"npm run dev -w @eridani/web\"",
+    "build": "npm run build -w @eridani/shared && npm run build -w @eridani/web && cargo build --release -p eridani-server --features embed-web",
+    "test": "cargo test --workspace",
+    "typecheck": "npm run typecheck -w @eridani/shared && npm run typecheck -w @eridani/web && cargo check --workspace",
+    "start": "./target/release/eridani-server"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import {
   AlbumDetail,
@@ -24,6 +24,7 @@ interface ToastState {
 }
 
 export function App() {
+  const scrollBodyRef = useRef<HTMLDivElement>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('albums');
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [sandbox, setSandbox] = useState<SandboxStatus | null>(null);
@@ -41,6 +42,12 @@ export function App() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [launchingSandbox, setLaunchingSandbox] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
+
+  useEffect(() => {
+    if (scrollBodyRef.current) {
+      scrollBodyRef.current.scrollTop = 0;
+    }
+  }, [activeTab, activeAlbum?.id]);
 
   const notify = useCallback((message: string, kind: 'success' | 'error' = 'success') => {
     setToast({ message, kind });
@@ -275,7 +282,7 @@ export function App() {
           </div>
         </header>
 
-        <div className="scroll-body">
+        <div className="scroll-body" ref={scrollBodyRef}>
           {loading ? (
             <div className="empty-state">
               <h2>Scanning archive...</h2>
