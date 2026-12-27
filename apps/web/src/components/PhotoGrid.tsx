@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FolderOpen,
   HardDrive,
+  Sparkles,
 } from 'lucide-react';
 import { AlbumDetail, PhotoRatingPatch, PhotoUnit } from '@eridani/shared';
 import { resolveMediaUrl } from '../api/client';
@@ -24,6 +25,8 @@ interface PhotoGridProps {
   onPullAlbum: (albumId: string) => void;
   onOffloadAlbum: (albumId: string) => void;
   onRatePhoto: (albumId: string, photo: PhotoUnit, patch: PhotoRatingPatch) => void;
+  onRenderEditedPreviews?: (albumId: string) => void;
+  onEditedPreviewCached?: (albumId: string, photoId: string) => void;
   busyAction: string | null;
 }
 
@@ -43,6 +46,8 @@ export function PhotoGrid({
   onPullAlbum,
   onOffloadAlbum,
   onRatePhoto,
+  onRenderEditedPreviews,
+  onEditedPreviewCached,
   busyAction,
 }: PhotoGridProps) {
   const [filter, setFilter] = useState<PhotoFilter>('all');
@@ -61,6 +66,14 @@ export function PhotoGrid({
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  const uncachedEditedCount = useMemo(
+    () =>
+      album.photos.filter(
+        (p) => p.hasRapidRawEdits && !p.editedPreviewCached && p.location !== 'nas',
+      ).length,
+    [album.photos],
+  );
 
   const visiblePhotos = useMemo(() => {
     return album.photos.filter((p) => {
@@ -136,6 +149,19 @@ export function PhotoGrid({
                 <FolderOpen size={14} />
                 Finder
               </button>
+              {album.rapidRawCliAvailable && uncachedEditedCount > 0 && onRenderEditedPreviews && (
+                <button
+                  id="btn-album-render-edits"
+                  className="btn btn-sm"
+                  disabled={busyAction !== null}
+                  onClick={() => onRenderEditedPreviews(album.id)}
+                >
+                  <Sparkles size={14} />
+                  {busyAction === `render:${album.id}`
+                    ? 'Rendering…'
+                    : `Render Edits (${uncachedEditedCount})`}
+                </button>
+              )}
             </>
           )}
 
@@ -238,7 +264,10 @@ export function PhotoGrid({
                 >
                   {rowPhotos.map((photo, offset) => {
                     const idx = startIdx + offset;
-                    const thumbSrc = resolveMediaUrl(photo.thumbnailUrl);
+                    const thumbSrc =
+                      photo.editedPreviewCached && photo.editedThumbnailUrl
+                        ? resolveMediaUrl(`${photo.editedThumbnailUrl}&variant=grid`)
+                        : resolveMediaUrl(photo.thumbnailUrl);
                     return (
                       <div
                         key={photo.id}
@@ -308,6 +337,7 @@ export function PhotoGrid({
         <Lightbox
           photos={visiblePhotos}
           index={lightboxIndex}
+          rapidRawCliAvailable={album.rapidRawCliAvailable}
           onChangeIndex={setLightboxIndex}
           onClose={() => setLightboxIndex(null)}
           onOpenRapidRaw={(p) =>
@@ -317,6 +347,7 @@ export function PhotoGrid({
             onRevealFinder(album.id, p.rawFile?.name ?? p.jpegFile?.name ?? p.otherImageFile?.name)
           }
           onRatePhoto={(p, patch) => onRatePhoto(album.id, p, patch)}
+          onEditedPreviewCached={(photoId) => onEditedPreviewCached?.(album.id, photoId)}
         />
       )}
     </div>

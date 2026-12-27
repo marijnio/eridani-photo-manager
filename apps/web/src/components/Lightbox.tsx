@@ -1,5 +1,14 @@
-import { useEffect } from 'react';
-import { ChevronLeft, ChevronRight, ExternalLink, Flag, FolderOpen, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  Flag,
+  FolderOpen,
+  Loader2,
+  RotateCcw,
+  X,
+} from 'lucide-react';
 import { PhotoRatingPatch, PhotoUnit } from '@eridani/shared';
 import { resolveMediaUrl } from '../api/client';
 import { formatBytes, formatShortDate } from '../utils/format';
@@ -7,23 +16,103 @@ import { formatBytes, formatShortDate } from '../utils/format';
 interface LightboxProps {
   photos: PhotoUnit[];
   index: number;
+  rapidRawCliAvailable?: boolean;
   onChangeIndex: (next: number) => void;
   onClose: () => void;
   onOpenRapidRaw: (photo: PhotoUnit) => void;
   onRevealFinder: (photo: PhotoUnit) => void;
   onRatePhoto?: (photo: PhotoUnit, patch: PhotoRatingPatch) => void;
+  onEditedPreviewCached?: (photoId: string) => void;
 }
 
 export function Lightbox({
   photos,
   index,
+  rapidRawCliAvailable = false,
   onChangeIndex,
   onClose,
   onOpenRapidRaw,
   onRevealFinder,
   onRatePhoto,
+  onEditedPreviewCached,
 }: LightboxProps) {
   const photo = photos[index];
+  const canShowEdited = Boolean(
+    photo?.hasRapidRawEdits && rapidRawCliAvailable && photo?.editedThumbnailUrl,
+  );
+  const [viewMode, setViewMode] = useState<'edited' | 'original'>(
+    canShowEdited ? 'edited' : 'original',
+  );
+  const [loadedEditedUrl, setLoadedEditedUrl] = useState<string | null>(null);
+  const [renderState, setRenderState] = useState<'idle' | 'rendering' | 'ready' | 'error'>('idle');
+  const [renderError, setRenderError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const onEditedPreviewCachedRef = useRef(onEditedPreviewCached);
+  onEditedPreviewCachedRef.current = onEditedPreviewCached;
+
+  const originalPreviewUrl = photo?.thumbnailUrl
+    ? resolveMediaUrl(`${photo.thumbnailUrl}?variant=preview`)
+    : undefined;
+  const editedPreviewUrl = photo?.editedThumbnailUrl
+    ? resolveMediaUrl(`${photo.editedThumbnailUrl}&variant=preview`)
+    : undefined;
+
+  useEffect(() => {
+    setViewMode(
+      photo?.hasRapidRawEdits && rapidRawCliAvailable && photo?.editedThumbnailUrl
+        ? 'edited'
+        : 'original',
+    );
+    setRenderError(null);
+    setRenderState('idle');
+    setRetryNonce(0);
+  }, [photo?.id, rapidRawCliAvailable]);
+
+  useEffect(() => {
+    if (!photo || viewMode !== 'edited' || !editedPreviewUrl || !rapidRawCliAvailable) {
+      if (renderState === 'rendering') {
+        setRenderState('idle');
+      }
+      return;
+    }
+
+    if (loadedEditedUrl === editedPreviewUrl && retryNonce === 0) {
+      setRenderState('ready');
+      return;
+    }
+
+    let cancelled = false;
+    setRenderState('rendering');
+    setRenderError(null);
+
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled) return;
+      setLoadedEditedUrl(editedPreviewUrl);
+      setRenderState('ready');
+      if (!photo.editedPreviewCached) {
+        onEditedPreviewCachedRef.current?.(photo.id);
+      }
+    };
+    img.onerror = () => {
+      if (cancelled) return;
+      setRenderState('error');
+      setRenderError('Could not render RapidRAW edit — showing original preview.');
+    };
+    img.src = editedPreviewUrl;
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    photo?.id,
+    photo?.editedPreviewCached,
+    viewMode,
+    editedPreviewUrl,
+    rapidRawCliAvailable,
+    retryNonce,
+    loadedEditedUrl,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -42,6 +131,11 @@ export function Lightbox({
         onChangeIndex(index - 1);
       } else if (e.key === 'ArrowRight' && index < photos.length - 1) {
         onChangeIndex(index + 1);
+      } else if ((e.key === 'o' || e.key === 'O') && photo?.hasRapidRawEdits) {
+        e.preventDefault();
+        setViewMode((curr) =>
+          curr === 'edited' ? 'original' : canShowEdited ? 'edited' : 'original',
+        );
       } else if (photo && onRatePhoto && photo.location !== 'nas') {
         if (e.key >= '1' && e.key <= '5') {
           e.preventDefault();
@@ -62,13 +156,26 @@ export function Lightbox({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [index, photos.length, photo, onChangeIndex, onClose, onRatePhoto]);
+  }, [index, photos.length, photo, canShowEdited, onChangeIndex, onClose, onRatePhoto]);
 
   if (!photo) return null;
 
-  const previewUrl = photo.thumbnailUrl
-    ? resolveMediaUrl(`${photo.thumbnailUrl}?variant=preview`)
-    : undefined;
+  const isDisplayingEdited =
+    viewMode === 'edited' && Boolean(editedPreviewUrl) && loadedEditedUrl === editedPreviewUrl;
+  const previewUrl = isDisplayingEdited ? editedPreviewUrl : originalPreviewUrl;
+  const previewStatusText = !photo.hasRapidRawEdits
+    ? 'Original (unedited)'
+    : !rapidRawCliAvailable
+      ? 'RapidRAW CLI not found (check Settings)'
+      : renderState === 'rendering'
+        ? 'Rendering…'
+        : renderState === 'error'
+          ? 'Render failed (showing original)'
+          : isDisplayingEdited
+            ? 'RapidRAW Edit'
+            : viewMode === 'original'
+              ? 'Original (unedited)'
+              : 'Ready';
   const attachedFiles = [
     photo.rawFile,
     photo.jpegFile,
@@ -104,6 +211,57 @@ export function Lightbox({
           />
         ) : (
           <div style={{ color: 'var(--text-secondary)' }}>Preview unavailable (NAS-only file)</div>
+        )}
+
+        {photo.hasRapidRawEdits && (
+          <div className="lightbox-mode-bar" onClick={(e) => e.stopPropagation()}>
+            <div className="segmented" role="group" aria-label="Preview mode">
+              <button
+                type="button"
+                className={viewMode === 'edited' && canShowEdited ? 'active' : ''}
+                disabled={!canShowEdited}
+                title={
+                  canShowEdited
+                    ? 'Show RapidRAW edited preview (key O)'
+                    : 'RapidRAW CLI not found — configure path in Settings'
+                }
+                onClick={() => setViewMode('edited')}
+              >
+                Edited
+              </button>
+              <button
+                type="button"
+                className={viewMode === 'original' || !canShowEdited ? 'active' : ''}
+                title="Show original unedited preview (key O)"
+                onClick={() => setViewMode('original')}
+              >
+                Original
+              </button>
+            </div>
+            <kbd className="keycap">O</kbd>
+
+            {renderState === 'rendering' && (
+              <span className="lightbox-render-pill">
+                <Loader2 size={12} className="spin" />
+                Rendering RapidRAW edit…
+              </span>
+            )}
+
+            {renderState === 'error' && (
+              <span className="lightbox-render-error">
+                Edit render failed
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ padding: '2px 6px', height: 'auto' }}
+                  onClick={() => setRetryNonce((n) => n + 1)}
+                >
+                  <RotateCcw size={11} />
+                  Retry
+                </button>
+              </span>
+            )}
+          </div>
         )}
 
         {index < photos.length - 1 && (
@@ -213,7 +371,7 @@ export function Lightbox({
             </div>
             <div className="cull-hint">
               Shortcuts: <kbd className="keycap">1–5</kbd> rate · <kbd className="keycap">0</kbd> clear ·{' '}
-              <kbd className="keycap">←/→</kbd> navigate
+              <kbd className="keycap">O</kbd> edit/orig · <kbd className="keycap">←/→</kbd> navigate
             </div>
           </div>
         </div>
@@ -271,6 +429,35 @@ export function Lightbox({
               {photo.hasRapidRawEdits ? 'Edited (.rrdata)' : 'Unedited'}
             </span>
           </div>
+          <div className="kv-row">
+            <span className="kv-key">Preview</span>
+            <span
+              className="kv-val"
+              style={{
+                color:
+                  renderState === 'error'
+                    ? 'var(--status-danger)'
+                    : isDisplayingEdited
+                      ? 'var(--status-synced)'
+                      : undefined,
+              }}
+            >
+              {previewStatusText}
+            </span>
+          </div>
+          {renderError && (
+            <div style={{ fontSize: 12, color: 'var(--status-danger)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span>{renderError}</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setRetryNonce((n) => n + 1)}
+              >
+                <RotateCcw size={12} />
+                Retry
+              </button>
+            </div>
+          )}
           {photo.xmp?.keywords && photo.xmp.keywords.length > 0 && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 4 }}>
               {photo.xmp.keywords.map((kw) => (

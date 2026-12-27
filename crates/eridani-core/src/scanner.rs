@@ -5,6 +5,7 @@ use crate::models::{
     AlbumDetail, AlbumSummary, AlbumSyncStatus, AppConfig, FileEntryMeta, FileKind,
     MergedAlbumsResponse, NasMode, PhotoCategory, PhotoLocation, PhotoUnit,
 };
+use crate::thumbnails::{is_edited_thumbnail_cached, ThumbnailVariant};
 use crate::xmp::{merge_sidecar_metadata, read_rrdata_metadata, read_xmp_file};
 use anyhow::{anyhow, Result};
 use chrono::NaiveDateTime;
@@ -15,6 +16,35 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::process::Command;
+
+pub fn resolve_rapidraw_edit_source_from_parts<'a>(
+    raw_file: Option<&'a FileEntryMeta>,
+    jpeg_file: Option<&'a FileEntryMeta>,
+    other_image_file: Option<&'a FileEntryMeta>,
+    rrdata_file: Option<&'a FileEntryMeta>,
+) -> Option<&'a FileEntryMeta> {
+    if let (Some(rr), Some(jpg)) = (rrdata_file, jpeg_file) {
+        let rr_lower = rr.name.replace('\\', "/").to_ascii_lowercase();
+        let jpg_lower = jpg.name.replace('\\', "/").to_ascii_lowercase();
+        let rr_base = rr_lower.rsplit('/').next().unwrap_or(&rr_lower);
+        let jpg_base = jpg_lower.rsplit('/').next().unwrap_or(&jpg_lower);
+        if rr_lower == format!("{}.rrdata", jpg_lower)
+            || rr_base == format!("{}.rrdata", jpg_base)
+        {
+            return Some(jpg);
+        }
+    }
+    raw_file.or(jpeg_file).or(other_image_file)
+}
+
+pub fn resolve_rapidraw_edit_source(photo: &PhotoUnit) -> Option<&FileEntryMeta> {
+    resolve_rapidraw_edit_source_from_parts(
+        photo.raw_file.as_ref(),
+        photo.jpeg_file.as_ref(),
+        photo.other_image_file.as_ref(),
+        photo.rrdata_file.as_ref(),
+    )
+}
 
 pub fn is_raw_subfolder(name: &str) -> bool {
     name.eq_ignore_ascii_case("raw")
@@ -668,6 +698,35 @@ pub fn group_files_into_photo_units(
             None
         };
 
+        let edit_source = resolve_rapidraw_edit_source_from_parts(
+            raw_file.as_ref(),
+            jpeg_file.as_ref(),
+            other_image_file.as_ref(),
+            rrdata_file.as_ref(),
+        );
+        let edited_thumbnail_url = if can_serve_thumb {
+            match (rrdata_file.as_ref(), edit_source) {
+                (Some(rr), Some(src)) => {
+                    let rev = format!(
+                        "{}-{}-{}-{}",
+                        src.size,
+                        src.mtime_ms.floor().max(0.0) as u64,
+                        rr.size,
+                        rr.mtime_ms.floor().max(0.0) as u64
+                    );
+                    Some(format!(
+                        "/api/albums/{}/photos/{}/edited-preview?v={}",
+                        urlencoding::encode(album_id),
+                        urlencoding::encode(&grp.stem),
+                        rev
+                    ))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let has_rapid_raw_edits = rrdata_file.is_some();
         units.push(PhotoUnit {
             id: grp.stem.clone(),
@@ -686,6 +745,8 @@ pub fn group_files_into_photo_units(
             exif: None,
             location,
             thumbnail_url,
+            edited_thumbnail_url,
+            edited_preview_cached: false,
         });
     }
 
@@ -749,10 +810,32 @@ fn build_album_summary_for_pair(
         )
     };
 
+    let readable_cover_dir = local
+        .map(|l| Path::new(&l.dir_path))
+        .or_else(|| nas.map(|n| Path::new(&n.dir_path)));
+
     let mut cover_thumbnails: Vec<String> = units
         .iter()
-        .filter_map(|u| u.thumbnail_url.clone())
+        .filter(|u| u.thumbnail_url.is_some())
         .take(4)
+        .filter_map(|u| {
+            if let (Some(dir), Some(edited_url), Some(rr), Some(src)) = (
+                readable_cover_dir,
+                u.edited_thumbnail_url.as_ref(),
+                u.rrdata_file.as_ref(),
+                resolve_rapidraw_edit_source(u),
+            ) {
+                let src_path = dir.join(&src.name);
+                let rr_path = dir.join(&rr.name);
+                if src_path.is_file()
+                    && rr_path.is_file()
+                    && is_edited_thumbnail_cached(&src_path, &rr_path, ThumbnailVariant::Grid)
+                {
+                    return Some(format!("{}&variant=grid", edited_url));
+                }
+            }
+            u.thumbnail_url.clone()
+        })
         .collect();
 
     if cover_thumbnails.is_empty() {
@@ -876,6 +959,20 @@ fn hydrate_photo_units(dir: &Path, units: Vec<PhotoUnit>) -> Vec<PhotoUnit> {
                 _ => false,
             };
             unit.xmp = merge_sidecar_metadata(xmp_meta, rrdata_meta, prefer_rrdata);
+            unit.edited_preview_cached = match (
+                unit.rrdata_file.as_ref(),
+                resolve_rapidraw_edit_source(&unit),
+            ) {
+                (Some(rr), Some(src)) => {
+                    let src_path = dir.join(&src.name);
+                    let rr_path = dir.join(&rr.name);
+                    src_path.is_file()
+                        && rr_path.is_file()
+                        && is_edited_thumbnail_cached(&src_path, &rr_path, ThumbnailVariant::Preview)
+                        && is_edited_thumbnail_cached(&src_path, &rr_path, ThumbnailVariant::Grid)
+                }
+                _ => false,
+            };
             let exif_source = unit
                 .jpeg_file
                 .as_ref()
@@ -944,6 +1041,7 @@ pub fn build_album_detail_from_scans(
     Ok(Some(AlbumDetail {
         summary,
         photos: units,
+        rapid_raw_cli_available: crate::rapidraw::check_rapidraw_cli(config).available,
     }))
 }
 
@@ -1045,6 +1143,49 @@ mod tests {
         assert_eq!(
             build_nas_remote_spec(&cfg, "Personal/2026/20260821 Tschengla", true),
             "marijn@nas.local:'/volume1/PhotoArchive/Personal/2026/20260821 Tschengla/'"
+        );
+    }
+
+    #[test]
+    fn resolves_rapidraw_edit_source_for_paired_and_subfolder_layouts() {
+        let mk = |name: &str, kind: FileKind| FileEntryMeta {
+            name: name.to_string(),
+            size: 100,
+            mtime_ms: 1000.0,
+            kind,
+        };
+
+        // Flat DNG + JPG + DNG.rrdata -> DNG
+        let dng = mk("IMG_001.DNG", FileKind::Raw);
+        let jpg = mk("IMG_001.JPG", FileKind::Jpeg);
+        let rr_dng = mk("IMG_001.DNG.rrdata", FileKind::Rrdata);
+        assert_eq!(
+            resolve_rapidraw_edit_source_from_parts(Some(&dng), Some(&jpg), None, Some(&rr_dng))
+                .map(|f| f.name.as_str()),
+            Some("IMG_001.DNG")
+        );
+
+        // Raw/DNG + root JPG + Raw/DNG.rrdata -> Raw/DNG
+        let raw_dng = mk("Raw/R0001323.DNG", FileKind::Raw);
+        let root_jpg = mk("R0001323.JPG", FileKind::Jpeg);
+        let raw_rr = mk("Raw/R0001323.DNG.rrdata", FileKind::Rrdata);
+        assert_eq!(
+            resolve_rapidraw_edit_source_from_parts(
+                Some(&raw_dng),
+                Some(&root_jpg),
+                None,
+                Some(&raw_rr)
+            )
+            .map(|f| f.name.as_str()),
+            Some("Raw/R0001323.DNG")
+        );
+
+        // Paired DNG + JPG + JPG.rrdata -> JPG
+        let rr_jpg = mk("IMG_001.JPG.rrdata", FileKind::Rrdata);
+        assert_eq!(
+            resolve_rapidraw_edit_source_from_parts(Some(&dng), Some(&jpg), None, Some(&rr_jpg))
+                .map(|f| f.name.as_str()),
+            Some("IMG_001.JPG")
         );
     }
 }

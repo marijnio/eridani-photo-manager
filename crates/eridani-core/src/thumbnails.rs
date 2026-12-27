@@ -1,17 +1,26 @@
 use crate::cache_db;
-use crate::config::get_thumbs_dir;
+use crate::config::{
+    get_thumbs_dir, parse_and_validate_album_id, resolve_album_path, resolve_safe_album_file,
+};
 use crate::dng_preview::{extract_embedded_jpeg_from_raw, DEFAULT_MAX_BYTES_TO_SCAN};
+use crate::events::{emit_library_changed, global_event_hub, JobLogEntry, ServerEvent};
 use crate::exif::{read_exif_orientation, read_exif_orientation_from_bytes};
-use anyhow::{Context, Result};
+use crate::models::{AppConfig, NasMode, RenderAlbumPreviewsResult};
+use crate::rapidraw::{check_rapidraw_cli, render_with_rapidraw_cli};
+use crate::scanner::{get_album_detail, resolve_rapidraw_edit_source};
+use anyhow::{bail, Context, Result};
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, IntoImageView, ResizeOptions, Resizer};
 use image::{DynamicImage, GenericImageView, RgbImage};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Mutex, Semaphore};
+use tokio::task::JoinSet;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThumbnailVariant {
@@ -313,13 +322,591 @@ pub async fn get_or_create_thumbnail_dedup(
         .await?
 }
 
+fn write_webp_atomic(thumbs_dir: &Path, key: &str, bytes: &[u8]) {
+    let cached_path = thumbs_dir.join(format!("{}.webp", key));
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = thumbs_dir.join(format!("{}.{}.{}.tmp", key, std::process::id(), stamp));
+    if std::fs::write(&tmp_path, bytes).is_ok()
+        && std::fs::rename(&tmp_path, &cached_path).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+fn file_sig_components(path: &Path) -> Result<(u64, u64)> {
+    let meta = std::fs::metadata(path)?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Ok((meta.len(), mtime_ms))
+}
+
+fn sha256_prefix_32(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())[..32].to_string()
+}
+
+pub fn compute_edited_pair_key(source_file_path: &Path, rrdata_file_path: &Path) -> Result<String> {
+    let (src_len, src_mtime_ms) = file_sig_components(source_file_path)?;
+    let (rr_len, rr_mtime_ms) = file_sig_components(rrdata_file_path)?;
+    Ok(sha256_prefix_32(&format!(
+        "rapidraw-edit-v1|{}|{}|{}|{}|{}",
+        source_file_path.to_string_lossy(),
+        src_len,
+        src_mtime_ms,
+        rr_len,
+        rr_mtime_ms
+    )))
+}
+
+pub fn compute_edited_thumbnail_etag(
+    source_file_path: &Path,
+    rrdata_file_path: &Path,
+    variant: ThumbnailVariant,
+) -> Result<String> {
+    let pair_key = compute_edited_pair_key(source_file_path, rrdata_file_path)?;
+    Ok(sha256_prefix_32(&format!("{}|{}", pair_key, variant.as_str())))
+}
+
+pub fn is_edited_thumbnail_cached(
+    source_file_path: &Path,
+    rrdata_file_path: &Path,
+    variant: ThumbnailVariant,
+) -> bool {
+    let Ok(etag) = compute_edited_thumbnail_etag(source_file_path, rrdata_file_path, variant) else {
+        return false;
+    };
+    get_thumbs_dir().join(format!("{}.webp", etag)).is_file()
+}
+
+fn encode_webp_variant(oriented: &DynamicImage, variant: ThumbnailVariant) -> Result<Vec<u8>> {
+    let target_w = variant.target_width();
+    let (_, h) = oriented.dimensions();
+    let resized = resize_image_inside(oriented.clone(), target_w, h.max(target_w) * 4)?;
+    let rgb = resized.to_rgb8();
+    let encoder = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height());
+    Ok(encoder.encode(variant.webp_quality()).to_vec())
+}
+
+pub fn encode_and_cache_edited_variants_in_dir(
+    thumbs_dir: &Path,
+    jpeg_bytes: &[u8],
+    preview_etag: &str,
+    grid_etag: &str,
+    requested: ThumbnailVariant,
+) -> Result<ThumbnailOutput> {
+    std::fs::create_dir_all(thumbs_dir)?;
+
+    let orientation = read_exif_orientation_from_bytes(jpeg_bytes);
+    let img = image::load_from_memory(jpeg_bytes)?;
+    let oriented = apply_exif_orientation(img, orientation);
+
+    let preview_bytes = encode_webp_variant(&oriented, ThumbnailVariant::Preview)?;
+    let grid_bytes = encode_webp_variant(&oriented, ThumbnailVariant::Grid)?;
+
+    write_webp_atomic(thumbs_dir, preview_etag, &preview_bytes);
+    write_webp_atomic(thumbs_dir, grid_etag, &grid_bytes);
+
+    let (bytes, etag) = match requested {
+        ThumbnailVariant::Preview => (preview_bytes, preview_etag.to_string()),
+        ThumbnailVariant::Grid => (grid_bytes, grid_etag.to_string()),
+    };
+
+    Ok(ThumbnailOutput {
+        bytes,
+        content_type: "image/webp",
+        etag,
+    })
+}
+
+pub fn encode_and_cache_edited_variants(
+    jpeg_bytes: &[u8],
+    preview_etag: &str,
+    grid_etag: &str,
+    requested: ThumbnailVariant,
+) -> Result<ThumbnailOutput> {
+    let thumbs_dir = get_thumbs_dir();
+    encode_and_cache_edited_variants_in_dir(
+        &thumbs_dir,
+        jpeg_bytes,
+        preview_etag,
+        grid_etag,
+        requested,
+    )
+}
+
+fn rapidraw_preview_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(2)))
+}
+
+fn edited_inflight_map() -> &'static Mutex<HashMap<String, watch::Receiver<bool>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, watch::Receiver<bool>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct EditedInflightGuard {
+    key: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for EditedInflightGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(true);
+        let key = self.key.clone();
+        if let Ok(mut map) = edited_inflight_map().try_lock() {
+            map.remove(&key);
+        } else {
+            tokio::spawn(async move {
+                let mut map = edited_inflight_map().lock().await;
+                map.remove(&key);
+            });
+        }
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct JobRegistrationGuard {
+    job_id: String,
+}
+
+impl Drop for JobRegistrationGuard {
+    fn drop(&mut self) {
+        global_event_hub().unregister_job(&self.job_id);
+    }
+}
+
+/// Bounded-concurrency + singleflight RapidRAW edited preview generator.
+/// Keyed by `(source, .rrdata)` pair key so concurrent Grid + Preview requests
+/// share a single RapidRAW CLI invocation and write both WebP variants.
+pub async fn get_or_create_edited_thumbnail_dedup(
+    cli_path: String,
+    source_file_path: PathBuf,
+    rrdata_file_path: PathBuf,
+    variant: ThumbnailVariant,
+) -> Result<ThumbnailOutput> {
+    let pair_key = compute_edited_pair_key(&source_file_path, &rrdata_file_path)?;
+    let preview_etag = sha256_prefix_32(&format!("{}|{}", pair_key, ThumbnailVariant::Preview.as_str()));
+    let grid_etag = sha256_prefix_32(&format!("{}|{}", pair_key, ThumbnailVariant::Grid.as_str()));
+    let requested_etag = match variant {
+        ThumbnailVariant::Preview => preview_etag.clone(),
+        ThumbnailVariant::Grid => grid_etag.clone(),
+    };
+
+    let thumbs_dir = get_thumbs_dir();
+    let cached_path = thumbs_dir.join(format!("{}.webp", requested_etag));
+    let cached_clone = cached_path.clone();
+    if let Ok(Ok(cached)) = tokio::task::spawn_blocking(move || std::fs::read(&cached_clone)).await {
+        return Ok(ThumbnailOutput {
+            bytes: cached,
+            content_type: "image/webp",
+            etag: requested_etag,
+        });
+    }
+
+    let (waiter, tx_opt) = {
+        let mut map = edited_inflight_map().lock().await;
+        if let Some(existing_rx) = map.get(&pair_key) {
+            (Some(existing_rx.clone()), None)
+        } else {
+            let (tx, rx) = watch::channel(false);
+            map.insert(pair_key.clone(), rx);
+            (None, Some(tx))
+        }
+    };
+
+    if let Some(mut rx) = waiter {
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+        let cached_clone = cached_path.clone();
+        if let Ok(Ok(cached)) =
+            tokio::task::spawn_blocking(move || std::fs::read(&cached_clone)).await
+        {
+            return Ok(ThumbnailOutput {
+                bytes: cached,
+                content_type: "image/webp",
+                etag: requested_etag,
+            });
+        }
+        // Leader failed or didn't write cache; fall through to render directly.
+    }
+
+    let _guard = tx_opt.map(|tx| EditedInflightGuard {
+        key: pair_key.clone(),
+        tx,
+    });
+
+    let _permit = rapidraw_preview_semaphore().acquire().await?;
+
+    // Re-check cache after acquiring semaphore in case another request just completed.
+    let cached_clone = cached_path.clone();
+    if let Ok(Ok(cached)) = tokio::task::spawn_blocking(move || std::fs::read(&cached_clone)).await {
+        return Ok(ThumbnailOutput {
+            bytes: cached,
+            content_type: "image/webp",
+            etag: requested_etag,
+        });
+    }
+
+    std::fs::create_dir_all(&thumbs_dir)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_jpg = thumbs_dir.join(format!(
+        "rr-preview-{}-{}-{}.jpg",
+        pair_key,
+        std::process::id(),
+        stamp
+    ));
+    let tmp_guard = TempFileGuard(tmp_jpg);
+
+    render_with_rapidraw_cli(&cli_path, &source_file_path, &tmp_guard.0, 90).await?;
+
+    let tmp_read_path = tmp_guard.0.clone();
+    let out = tokio::task::spawn_blocking(move || -> Result<ThumbnailOutput> {
+        let jpeg_bytes = std::fs::read(&tmp_read_path)?;
+        encode_and_cache_edited_variants(&jpeg_bytes, &preview_etag, &grid_etag, variant)
+    })
+    .await??;
+
+    Ok(out)
+}
+
+/// Batch-renders all uncached RapidRAW edited previews in an album using up to 2
+/// concurrent CLI workers, streaming progress/cancellation via the global SSE hub.
+pub async fn render_album_edited_previews(
+    config: &AppConfig,
+    album_id: &str,
+) -> Result<RenderAlbumPreviewsResult> {
+    let parsed = parse_and_validate_album_id(album_id)?;
+    let cli = check_rapidraw_cli(config);
+    if !cli.available {
+        bail!("RapidRAW CLI is not available at {}", cli.binary_path);
+    }
+
+    let Some(detail) = get_album_detail(config, &parsed.normalized_id).await? else {
+        bail!("Album not found: {}", parsed.normalized_id);
+    };
+
+    let album_dir = if detail.summary.has_local {
+        resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)?
+    } else if config.nas_mode == NasMode::Local && !config.nas_local_path.trim().is_empty() {
+        resolve_album_path(Path::new(&config.nas_local_path), &parsed.normalized_id)?
+    } else {
+        bail!("Album is not accessible locally: {}", parsed.normalized_id);
+    };
+
+    let mut skipped_count = 0usize;
+    let mut tasks: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+
+    for photo in &detail.photos {
+        let (Some(ref rr_meta), Some(src_meta)) =
+            (&photo.rrdata_file, resolve_rapidraw_edit_source(photo))
+        else {
+            continue;
+        };
+        let Ok(src_path) = resolve_safe_album_file(&album_dir, &src_meta.name) else {
+            continue;
+        };
+        let Ok(rr_path) = resolve_safe_album_file(&album_dir, &rr_meta.name) else {
+            continue;
+        };
+        if !src_path.is_file() || !rr_path.is_file() {
+            continue;
+        }
+        let both_cached = is_edited_thumbnail_cached(&src_path, &rr_path, ThumbnailVariant::Preview)
+            && is_edited_thumbnail_cached(&src_path, &rr_path, ThumbnailVariant::Grid);
+        if both_cached {
+            skipped_count += 1;
+        } else {
+            tasks.push((photo.display_name.clone(), src_path, rr_path));
+        }
+    }
+
+    let total = tasks.len();
+    if total == 0 {
+        return Ok(RenderAlbumPreviewsResult {
+            album_id: parsed.normalized_id,
+            rendered_count: 0,
+            skipped_count,
+            failed_count: 0,
+            cancelled: false,
+            warnings: Vec::new(),
+        });
+    }
+
+    let job_id = format!("render-previews-{}", Uuid::new_v4());
+    let hub = global_event_hub();
+    let cancel_flag = hub.register_job(&job_id);
+    let _reg_guard = JobRegistrationGuard {
+        job_id: job_id.clone(),
+    };
+    let job_started = Instant::now();
+    let norm_id = parsed.normalized_id.clone();
+
+    hub.publish(ServerEvent::JobProgress {
+        job_id: job_id.clone(),
+        kind: "render_previews".to_string(),
+        album_id: Some(norm_id.clone()),
+        status: "running".to_string(),
+        phase: Some("rendering".to_string()),
+        indeterminate: false,
+        percent: 0,
+        current_file: None,
+        completed: 0,
+        total,
+        bytes_transferred: None,
+        bytes_total: None,
+        speed_bps: None,
+        eta_seconds: None,
+        elapsed_seconds: Some(0),
+        current_file_bytes: None,
+        current_file_total: None,
+        current_file_percent: None,
+        message: format!("Rendering {} edited preview(s) via RapidRAW...", total),
+        log_entry: Some(JobLogEntry::now(
+            "info",
+            None,
+            format!("Queued {} edited preview(s) in {}", total, norm_id),
+            None,
+            None,
+            "info",
+        )),
+    });
+
+    let sem = Arc::new(Semaphore::new(2));
+    let done_counter = Arc::new(AtomicUsize::new(0));
+    let cancelled_hit = Arc::new(AtomicBool::new(false));
+    let mut join_set = JoinSet::new();
+
+    for (display_name, src_path, rr_path) in tasks {
+        let sem_c = Arc::clone(&sem);
+        let cancel_c = Arc::clone(&cancel_flag);
+        let cancelled_hit_c = Arc::clone(&cancelled_hit);
+        let done_c = Arc::clone(&done_counter);
+        let cli_path = cli.binary_path.clone();
+        let job_id_c = job_id.clone();
+        let norm_c = norm_id.clone();
+
+        join_set.spawn(async move {
+            let _permit = sem_c.acquire().await.map_err(|e| (display_name.clone(), e.to_string()))?;
+            if cancel_c.load(Ordering::SeqCst) {
+                cancelled_hit_c.store(true, Ordering::SeqCst);
+                return Ok::<Option<String>, (String, String)>(None);
+            }
+
+            let res = get_or_create_edited_thumbnail_dedup(
+                cli_path,
+                src_path,
+                rr_path,
+                ThumbnailVariant::Preview,
+            )
+            .await;
+
+            let done = done_c.fetch_add(1, Ordering::SeqCst) + 1;
+            let pct = ((done as f64 / total as f64) * 100.0).round() as u8;
+            let elapsed = job_started.elapsed().as_secs_f64();
+            let eta_seconds = if done > 0 && total > done && elapsed > 0.2 {
+                let rate = done as f64 / elapsed;
+                Some(((total - done) as f64 / rate).ceil() as u64)
+            } else {
+                None
+            };
+
+            match res {
+                Ok(out) => {
+                    let sz = out.bytes.len() as u64;
+                    global_event_hub().publish(ServerEvent::JobProgress {
+                        job_id: job_id_c,
+                        kind: "render_previews".to_string(),
+                        album_id: Some(norm_c),
+                        status: "running".to_string(),
+                        phase: Some("rendering".to_string()),
+                        indeterminate: false,
+                        percent: pct,
+                        current_file: Some(display_name.clone()),
+                        completed: done,
+                        total,
+                        bytes_transferred: None,
+                        bytes_total: None,
+                        speed_bps: None,
+                        eta_seconds,
+                        elapsed_seconds: Some(elapsed.floor() as u64),
+                        current_file_bytes: Some(sz),
+                        current_file_total: Some(sz),
+                        current_file_percent: Some(100),
+                        message: format!("Rendered {}/{} edited preview(s)", done, total),
+                        log_entry: Some(JobLogEntry::now(
+                            "render",
+                            Some(display_name.clone()),
+                            format!("Rendered edited preview for {}", display_name),
+                            Some(sz),
+                            None,
+                            "done",
+                        )),
+                    });
+                    Ok(Some(display_name))
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    global_event_hub().publish(ServerEvent::JobProgress {
+                        job_id: job_id_c,
+                        kind: "render_previews".to_string(),
+                        album_id: Some(norm_c),
+                        status: "running".to_string(),
+                        phase: Some("rendering".to_string()),
+                        indeterminate: false,
+                        percent: pct,
+                        current_file: Some(display_name.clone()),
+                        completed: done,
+                        total,
+                        bytes_transferred: None,
+                        bytes_total: None,
+                        speed_bps: None,
+                        eta_seconds,
+                        elapsed_seconds: Some(elapsed.floor() as u64),
+                        current_file_bytes: None,
+                        current_file_total: None,
+                        current_file_percent: None,
+                        message: format!("Failed {} ({}/{})", display_name, done, total),
+                        log_entry: Some(JobLogEntry::now(
+                            "error",
+                            Some(display_name.clone()),
+                            format!("Failed to render {}: {}", display_name, err_msg),
+                            None,
+                            None,
+                            "error",
+                        )),
+                    });
+                    Err((display_name, err_msg))
+                }
+            }
+        });
+    }
+
+    let mut rendered_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut warnings = Vec::new();
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(Some(_))) => rendered_count += 1,
+            Ok(Ok(None)) => {}
+            Ok(Err((name, err))) => {
+                failed_count += 1;
+                warnings.push(format!("Failed to render {}: {}", name, err));
+            }
+            Err(join_err) => {
+                failed_count += 1;
+                warnings.push(format!("Render task failed: {}", join_err));
+            }
+        }
+    }
+
+    let cancelled = cancelled_hit.load(Ordering::SeqCst) || cancel_flag.load(Ordering::SeqCst);
+    let duration_ms = job_started.elapsed().as_millis() as u64;
+    let status = if cancelled || (failed_count > 0 && rendered_count == 0) {
+        "failed"
+    } else {
+        "completed"
+    };
+    let message = if cancelled {
+        format!(
+            "Cancelled after rendering {} of {} edited preview(s).",
+            rendered_count, total
+        )
+    } else if failed_count > 0 {
+        format!(
+            "Rendered {} preview(s) ({} failed, {} cached).",
+            rendered_count, failed_count, skipped_count
+        )
+    } else {
+        format!(
+            "Rendered {} edited preview(s) ({} already cached).",
+            rendered_count, skipped_count
+        )
+    };
+
+    hub.publish(ServerEvent::JobFinished {
+        job_id,
+        kind: "render_previews".to_string(),
+        album_id: Some(norm_id.clone()),
+        status: status.to_string(),
+        message,
+        transferred_count: Some(rendered_count),
+        bytes_transferred: None,
+        duration_ms: Some(duration_ms),
+        average_speed_bps: None,
+    });
+
+    emit_library_changed("edited_previews_rendered", Some(norm_id.clone()));
+
+    Ok(RenderAlbumPreviewsResult {
+        album_id: norm_id,
+        rendered_count,
+        skipped_count,
+        failed_count,
+        cancelled,
+        warnings,
+    })
+}
+
 /// Generates (if needed) and persists up to 3 grid WebP covers in redb so
 /// offloaded NAS-only albums retain offline cover thumbnails.
 pub fn warm_album_offline_covers(album_id: &str, local_dir: &Path, preview_filenames: &[String]) {
-    for (idx, filename) in preview_filenames.iter().take(3).enumerate() {
+    let entries: Vec<(String, Option<String>)> = preview_filenames
+        .iter()
+        .take(3)
+        .map(|name| (name.clone(), None))
+        .collect();
+    warm_album_offline_covers_with_edits(album_id, local_dir, &entries);
+}
+
+/// Like `warm_album_offline_covers`, preferring an already-cached RapidRAW edited
+/// grid WebP when `(source_name, Some(rrdata_name))` has one on disk. Never spawns CLI.
+pub fn warm_album_offline_covers_with_edits(
+    album_id: &str,
+    local_dir: &Path,
+    covers: &[(String, Option<String>)],
+) {
+    let thumbs_dir = get_thumbs_dir();
+    for (idx, (filename, rrdata_name)) in covers.iter().take(3).enumerate() {
         let path = local_dir.join(filename);
         if !path.is_file() {
             continue;
+        }
+        if let Some(rr_name) = rrdata_name {
+            let rr_path = local_dir.join(rr_name);
+            if rr_path.is_file() {
+                if let Ok(etag) =
+                    compute_edited_thumbnail_etag(&path, &rr_path, ThumbnailVariant::Grid)
+                {
+                    if let Ok(bytes) = std::fs::read(thumbs_dir.join(format!("{}.webp", etag))) {
+                        if !bytes.is_empty() {
+                            cache_db::put_album_cover(album_id, idx, &bytes);
+                            continue;
+                        }
+                    }
+                }
+            }
         }
         if let Ok(out) = get_or_create_thumbnail_with_etag(&path, ThumbnailVariant::Grid) {
             if out.content_type == "image/webp" && !out.bytes.is_empty() {
@@ -367,5 +954,68 @@ mod tests {
         assert_eq!(e1.len(), 32);
         assert_eq!(e1, e2);
         assert_ne!(e1, e3);
+    }
+
+    #[test]
+    fn edited_etag_invalidates_on_source_or_rrdata_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("IMG_001.DNG");
+        let rr = dir.path().join("IMG_001.DNG.rrdata");
+        std::fs::write(&src, b"raw-bytes-v1").unwrap();
+        std::fs::write(&rr, br#"{"exposure":0}"#).unwrap();
+
+        let p1 = compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Preview).unwrap();
+        let g1 = compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Grid).unwrap();
+        assert_eq!(p1.len(), 32);
+        assert_ne!(p1, g1);
+
+        std::fs::write(&rr, br#"{"exposure":1.25}"#).unwrap();
+        let p2 = compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Preview).unwrap();
+        assert_ne!(p1, p2);
+
+        std::fs::write(&src, b"raw-bytes-v2-longer").unwrap();
+        let p3 = compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Preview).unwrap();
+        assert_ne!(p2, p3);
+    }
+
+    #[test]
+    fn encodes_and_caches_both_edited_variants_from_single_jpeg() {
+        let thumbs_dir = tempfile::tempdir().unwrap();
+        let img_dir = tempfile::tempdir().unwrap();
+        let src = img_dir.path().join("IMG_002.DNG");
+        let rr = img_dir.path().join("IMG_002.DNG.rrdata");
+        std::fs::write(&src, b"src-placeholder").unwrap();
+        std::fs::write(&rr, br#"{"edit":true}"#).unwrap();
+
+        let preview_etag =
+            compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Preview).unwrap();
+        let grid_etag = compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Grid).unwrap();
+
+        let preview_path = thumbs_dir.path().join(format!("{}.webp", preview_etag));
+        let grid_path = thumbs_dir.path().join(format!("{}.webp", grid_etag));
+        assert!(!preview_path.is_file());
+        assert!(!grid_path.is_file());
+
+        let rgb = RgbImage::from_fn(200, 120, |_, _| image::Rgb([220, 40, 180]));
+        let mut jpeg_bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 90)
+            .encode(rgb.as_raw(), 200, 120, image::ExtendedColorType::Rgb8)
+            .unwrap();
+
+        let out = encode_and_cache_edited_variants_in_dir(
+            thumbs_dir.path(),
+            &jpeg_bytes,
+            &preview_etag,
+            &grid_etag,
+            ThumbnailVariant::Preview,
+        )
+        .unwrap();
+        assert_eq!(out.content_type, "image/webp");
+        assert_eq!(out.etag, preview_etag);
+        assert!(preview_path.is_file());
+        assert!(grid_path.is_file());
+
+        let grid_bytes = std::fs::read(&grid_path).unwrap();
+        assert!(grid_bytes.len() > 20);
     }
 }

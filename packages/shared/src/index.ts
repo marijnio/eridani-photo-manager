@@ -88,6 +88,10 @@ export interface PhotoUnit {
   location: 'local' | 'nas' | 'both';
   /** URL path for thumbnail preview if available */
   thumbnailUrl?: string;
+  /** URL path for RapidRAW-rendered edited preview if .rrdata exists */
+  editedThumbnailUrl?: string;
+  /** True when both Preview and Grid edited WebP variants are cached on disk */
+  editedPreviewCached?: boolean;
 }
 
 export interface AlbumSummary {
@@ -119,6 +123,16 @@ export interface AlbumSummary {
 
 export interface AlbumDetail extends AlbumSummary {
   photos: PhotoUnit[];
+  rapidRawCliAvailable?: boolean;
+}
+
+export interface RenderAlbumPreviewsResult {
+  albumId: string;
+  renderedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  cancelled: boolean;
+  warnings: string[];
 }
 
 export interface NasConnectionStatus {

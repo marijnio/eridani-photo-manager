@@ -9,6 +9,7 @@ import {
   CloudUpload,
   HardDrive,
   Send,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { LiveJobState } from '@eridani/shared';
@@ -28,6 +29,7 @@ const KIND_LABELS: Record<string, string> = {
   sync_offload: 'Offload from Mac',
   ingest: 'Camera Ingest',
   publish: 'Publish',
+  render_previews: 'Render Edits',
 };
 
 const PHASE_LABELS: Record<string, string> = {
@@ -53,6 +55,8 @@ function renderKindIcon(kind: string, status: string) {
       return <Camera size={15} color="var(--accent)" />;
     case 'publish':
       return <Send size={15} color="var(--accent)" />;
+    case 'render_previews':
+      return <Sparkles size={15} color="var(--accent)" />;
     default:
       return <CloudUpload size={15} color="var(--accent)" />;
   }

@@ -218,6 +218,10 @@ pub struct PhotoUnit {
     pub location: PhotoLocation,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edited_thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub edited_preview_cached: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +260,19 @@ pub struct AlbumDetail {
     #[serde(flatten)]
     pub summary: AlbumSummary,
     pub photos: Vec<PhotoUnit>,
+    #[serde(default)]
+    pub rapid_raw_cli_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderAlbumPreviewsResult {
+    pub album_id: String,
+    pub rendered_count: usize,
+    pub skipped_count: usize,
+    pub failed_count: usize,
+    pub cancelled: bool,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -13,6 +13,7 @@ import {
   PublishJobResult,
   PublishOverview,
   PublishSelectionMode,
+  RenderAlbumPreviewsResult,
   SandboxStatus,
   SyncDiffResult,
   SyncJobResult,
@@ -93,6 +94,11 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(patch),
       },
+    ),
+  renderAlbumPreviews: (albumId: string) =>
+    apiJson<RenderAlbumPreviewsResult>(
+      `/api/albums/${encodeURIComponent(albumId)}/render-previews`,
+      { method: 'POST' },
     ),
 
   cancelJob: (jobId: string) =>

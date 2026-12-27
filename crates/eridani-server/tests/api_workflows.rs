@@ -554,6 +554,232 @@ async fn end_to_end_phase1_and_phase2_workflows() {
     assert_eq!(raw_offload["transferredCount"], 6);
     assert!(raw_offload["bytesTransferred"].as_u64().unwrap() > 0);
 
+    // 8. RapidRAW edited DNG preview rendering, dual-variant caching, invalidation, batch job, and 503 fallback
+    let preview_album_id = "Personal/2026/20261227 RapidRAW Preview Test";
+    let preview_album_dir = std::path::Path::new(&local_root).join(preview_album_id);
+    let preview_raw_dir = preview_album_dir.join("Raw");
+    std::fs::create_dir_all(&preview_raw_dir).unwrap();
+
+    let mut analog_jpgs: Vec<std::path::PathBuf> = std::fs::read_dir(&src_analog_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("jpg"))
+                .unwrap_or(false)
+        })
+        .collect();
+    analog_jpgs.sort();
+    assert!(analog_jpgs.len() >= 2);
+    let orig_jpg_fixture = &analog_jpgs[0];
+    let edited_jpg_fixture = &analog_jpgs[1];
+
+    // Paired shot (root JPG + Raw/DNG + Raw/DNG.rrdata)
+    std::fs::copy(orig_jpg_fixture, preview_album_dir.join("PAIR01.JPG")).unwrap();
+    std::fs::copy(&sample_dng, preview_raw_dir.join("PAIR01.DNG")).unwrap();
+    let pair_rr_path = preview_raw_dir.join("PAIR01.DNG.rrdata");
+    std::fs::write(&pair_rr_path, r#"{"version":1,"exposure":0.75}"#).unwrap();
+
+    // Second edited DNG-only shot for batch render-previews test
+    std::fs::copy(&sample_dng, preview_album_dir.join("DNGONLY01.DNG")).unwrap();
+    std::fs::write(
+        preview_album_dir.join("DNGONLY01.DNG.rrdata"),
+        r#"{"version":1,"exposure":-0.5}"#,
+    )
+    .unwrap();
+
+    let preview_album_uri = format!("/api/albums/{}", urlencoding::encode(preview_album_id));
+
+    // 8a. With nonexistent RapidRAW CLI -> rapidRawCliAvailable: false & 503 on edited-preview
+    let (status, detail_no_cli) = send_json(&app, Method::GET, &preview_album_uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail_no_cli["rapidRawCliAvailable"], false);
+    let pair_no_cli = detail_no_cli["photos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "PAIR01")
+        .unwrap();
+    let pair_edited_url_v1 = pair_no_cli["editedThumbnailUrl"].as_str().unwrap().to_string();
+    assert!(pair_edited_url_v1.contains("?v="));
+    assert_eq!(pair_no_cli["editedPreviewCached"], false);
+
+    let (unavail_status, _, _) =
+        send_raw(&app, &format!("{}&variant=preview", pair_edited_url_v1)).await;
+    assert_eq!(unavail_status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 8b. Point rapidRawAppPath to a mock CLI script that records invoked source paths
+    let mock_dir = tempfile::TempDir::new().unwrap();
+    let calls_log = mock_dir.path().join("calls.log");
+    let mock_cli = mock_dir.path().join("mock-rapidraw");
+    let mock_script = format!(
+        "#!/bin/sh\n\
+         src=\"$2\"\n\
+         out=\"\"\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"--output\" ]; then\n\
+             out=\"$2\"\n\
+             shift 2\n\
+           else\n\
+             shift\n\
+           fi\n\
+         done\n\
+         printf '%s\\n' \"$src\" >> '{}'\n\
+         cp '{}' \"$out\"\n",
+        calls_log.display(),
+        edited_jpg_fixture.display()
+    );
+    std::fs::write(&mock_cli, mock_script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&mock_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_cli, perms).unwrap();
+    }
+
+    let (cfg_status, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(json!({ "rapidRawAppPath": mock_cli.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(cfg_status, StatusCode::OK);
+
+    let (status, detail_with_cli) = send_json(&app, Method::GET, &preview_album_uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail_with_cli["rapidRawCliAvailable"], true);
+
+    let pair_orig_thumb_url = detail_with_cli["photos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "PAIR01")
+        .unwrap()["thumbnailUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (orig_status, orig_ct, orig_bytes) =
+        send_raw(&app, &format!("{}?variant=preview", pair_orig_thumb_url)).await;
+    assert_eq!(orig_status, StatusCode::OK);
+    assert_eq!(orig_ct.as_deref(), Some("image/webp"));
+
+    // Request edited preview -> 200 WebP, distinct from unedited JPG, mock CLI invoked once with Raw/PAIR01.DNG
+    let req_ed = Request::builder()
+        .method(Method::GET)
+        .uri(format!("{}&variant=preview", pair_edited_url_v1))
+        .body(Body::empty())
+        .unwrap();
+    let res_ed = app.clone().oneshot(req_ed).await.unwrap();
+    assert_eq!(res_ed.status(), StatusCode::OK);
+    assert_eq!(
+        res_ed
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/webp")
+    );
+    let ed_etag = res_ed
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("Expected ETag on edited preview")
+        .to_string();
+    let ed_bytes = res_ed.into_body().collect().await.unwrap().to_bytes().to_vec();
+    assert_eq!(&ed_bytes[0..4], b"RIFF");
+    assert_eq!(&ed_bytes[8..12], b"WEBP");
+    assert_ne!(ed_bytes, orig_bytes);
+
+    let logged_calls: Vec<String> = std::fs::read_to_string(&calls_log)
+        .unwrap()
+        .lines()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(logged_calls.len(), 1);
+    assert!(
+        logged_calls[0].ends_with("Raw/PAIR01.DNG"),
+        "Expected Raw/PAIR01.DNG, got {}",
+        logged_calls[0]
+    );
+
+    // 8c. If-None-Match returns 304 without calling mock CLI
+    let req_ed_304 = Request::builder()
+        .method(Method::GET)
+        .uri(format!("{}&variant=preview", pair_edited_url_v1))
+        .header("if-none-match", &ed_etag)
+        .body(Body::empty())
+        .unwrap();
+    let res_ed_304 = app.clone().oneshot(req_ed_304).await.unwrap();
+    assert_eq!(res_ed_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 8d. Grid variant served directly from disk cache without re-invoking mock CLI
+    let (grid_status, grid_ct, grid_bytes) =
+        send_raw(&app, &format!("{}&variant=grid", pair_edited_url_v1)).await;
+    assert_eq!(grid_status, StatusCode::OK);
+    assert_eq!(grid_ct.as_deref(), Some("image/webp"));
+    assert_eq!(&grid_bytes[0..4], b"RIFF");
+    assert_eq!(&grid_bytes[8..12], b"WEBP");
+
+    let call_count_after_grid = std::fs::read_to_string(&calls_log).unwrap().lines().count();
+    assert_eq!(call_count_after_grid, 1);
+
+    let (_, detail_cached) = send_json(&app, Method::GET, &preview_album_uri, None).await;
+    let pair_cached = detail_cached["photos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "PAIR01")
+        .unwrap();
+    assert_eq!(pair_cached["editedPreviewCached"], true);
+
+    // 8e. Mutate .rrdata -> URL revision changes, editedPreviewCached flips to false, re-render invokes CLI once more
+    std::fs::write(&pair_rr_path, r#"{"version":1,"exposure":2.25,"contrast":10}"#).unwrap();
+    let future_rr = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&pair_rr_path)
+        .unwrap()
+        .set_modified(future_rr)
+        .unwrap();
+
+    let (_, detail_stale) = send_json(&app, Method::GET, &preview_album_uri, None).await;
+    let pair_stale = detail_stale["photos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "PAIR01")
+        .unwrap();
+    let pair_edited_url_v2 = pair_stale["editedThumbnailUrl"].as_str().unwrap().to_string();
+    assert_ne!(pair_edited_url_v1, pair_edited_url_v2);
+    assert_eq!(pair_stale["editedPreviewCached"], false);
+
+    let (v2_status, v2_ct, _) =
+        send_raw(&app, &format!("{}&variant=preview", pair_edited_url_v2)).await;
+    assert_eq!(v2_status, StatusCode::OK);
+    assert_eq!(v2_ct.as_deref(), Some("image/webp"));
+    let call_count_after_v2 = std::fs::read_to_string(&calls_log).unwrap().lines().count();
+    assert_eq!(call_count_after_v2, 2);
+
+    // 8f. Batch POST /api/albums/{albumId}/render-previews renders remaining uncached edited photo (DNGONLY01) and skips PAIR01
+    let (batch_status, batch_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("{}/render-previews", preview_album_uri),
+        None,
+    )
+    .await;
+    assert_eq!(batch_status, StatusCode::OK);
+    assert_eq!(batch_res["renderedCount"], 1);
+    assert_eq!(batch_res["skippedCount"], 1);
+    assert_eq!(batch_res["failedCount"], 0);
+    assert_eq!(batch_res["cancelled"], false);
+
+    let call_count_after_batch = std::fs::read_to_string(&calls_log).unwrap().lines().count();
+    assert_eq!(call_count_after_batch, 3);
+
     if let Some(p) = prev {
         std::env::set_var("ERIDANI_HOME", p);
     } else {

@@ -440,6 +440,60 @@ export function App() {
     }
   };
 
+  const handleRenderEditedPreviews = useCallback(
+    async (albumId: string) => {
+      setBusyAction(`render:${albumId}`);
+      try {
+        const res = await api.renderAlbumPreviews(albumId);
+        if (res.cancelled) {
+          notify(
+            `Cancelled preview render after ${res.renderedCount} photo(s).`,
+            'error',
+          );
+        } else if (res.failedCount > 0) {
+          notify(
+            `Rendered ${res.renderedCount} preview(s) (${res.failedCount} failed, ${res.skippedCount} cached).`,
+            'error',
+          );
+        } else {
+          notify(
+            `Rendered ${res.renderedCount} edited preview(s) (${res.skippedCount} already cached).`,
+            'success',
+          );
+        }
+        if (activeAlbumIdRef.current === albumId) {
+          const updated = await api.getAlbum(albumId).catch(() => null);
+          if (updated && activeAlbumIdRef.current === albumId) {
+            setActiveAlbum(updated);
+          }
+        }
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to render edited previews',
+          'error',
+        );
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [notify],
+  );
+
+  const handleMarkPhotoPreviewCached = useCallback((albumId: string, photoId: string) => {
+    setActiveAlbum((curr) => {
+      if (!curr || curr.id !== albumId) return curr;
+      let changed = false;
+      const nextPhotos = curr.photos.map((p) => {
+        if (p.id === photoId && !p.editedPreviewCached) {
+          changed = true;
+          return { ...p, editedPreviewCached: true };
+        }
+        return p;
+      });
+      return changed ? { ...curr, photos: nextPhotos } : curr;
+    });
+  }, []);
+
   const handleOpenExternal = async (
     albumId: string,
     action: 'rapidraw' | 'finder',
@@ -570,6 +624,8 @@ export function App() {
                 onPullAlbum={handlePullAlbum}
                 onOffloadAlbum={handleOffloadAlbum}
                 onRatePhoto={handleRatePhoto}
+                onRenderEditedPreviews={handleRenderEditedPreviews}
+                onEditedPreviewCached={handleMarkPhotoPreviewCached}
                 busyAction={busyAction}
               />
             ) : (

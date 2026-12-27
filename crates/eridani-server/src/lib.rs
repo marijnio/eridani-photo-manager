@@ -23,18 +23,20 @@ use eridani_core::{
         get_publish_overview, publish_album, publish_all_pending, unpublish_album,
         update_album_publish_rule,
     },
-    rapidraw::{open_in_rapidraw, reveal_in_file_manager},
+    rapidraw::{check_rapidraw_cli, open_in_rapidraw, reveal_in_file_manager},
     sandbox::{get_sandbox_status, initialize_sandbox},
     scanner::{
         get_album_detail, invalidate_nas_scan_cache, list_merged_albums_with_refresh,
+        resolve_rapidraw_edit_source,
     },
     sync::{
         list_recent_sync_jobs, offload_album_from_mac, preview_album_sync, run_album_sync,
         test_nas_connection,
     },
     thumbnails::{
-        compute_thumbnail_etag, get_or_create_thumbnail_dedup, warm_album_offline_covers,
-        ThumbnailVariant,
+        compute_edited_thumbnail_etag, compute_thumbnail_etag,
+        get_or_create_edited_thumbnail_dedup, get_or_create_thumbnail_dedup,
+        render_album_edited_previews, warm_album_offline_covers_with_edits, ThumbnailVariant,
     },
     watcher::notify_config_reloaded,
     xmp::write_xmp_cull_metadata,
@@ -220,21 +222,32 @@ async fn get_album_handler(AxumPath(album_id): AxumPath<String>) -> Response {
                     resolve_album_path(Path::new(&config.local_root), &detail.summary.id)
                 {
                     let norm_id = detail.summary.id.clone();
-                    let preview_names: Vec<String> = detail
+                    let preview_entries: Vec<(String, Option<String>)> = detail
                         .photos
                         .iter()
                         .filter_map(|u| {
+                            if u.edited_preview_cached {
+                                if let (Some(src), Some(rr)) =
+                                    (resolve_rapidraw_edit_source(u), u.rrdata_file.as_ref())
+                                {
+                                    return Some((src.name.clone(), Some(rr.name.clone())));
+                                }
+                            }
                             u.jpeg_file
                                 .as_ref()
                                 .or(u.other_image_file.as_ref())
                                 .or(u.raw_file.as_ref())
-                                .map(|f| f.name.clone())
+                                .map(|f| (f.name.clone(), None))
                         })
                         .take(3)
                         .collect();
-                    if !preview_names.is_empty() {
+                    if !preview_entries.is_empty() {
                         tokio::task::spawn_blocking(move || {
-                            warm_album_offline_covers(&norm_id, &local_dir, &preview_names);
+                            warm_album_offline_covers_with_edits(
+                                &norm_id,
+                                &local_dir,
+                                &preview_entries,
+                            );
                         });
                     }
                 }
@@ -354,6 +367,125 @@ async fn album_thumb_handler(
             .header(header::CACHE_CONTROL, "public, max-age=3600")
             .body(Body::from(out.bytes))
             .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Response error")),
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct EditedPreviewQuery {
+    variant: Option<String>,
+    #[serde(rename = "v")]
+    _v: Option<String>,
+}
+
+async fn photo_edited_preview_handler(
+    AxumPath((album_id, photo_id)): AxumPath<(String, String)>,
+    Query(query): Query<EditedPreviewQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let config = load_config();
+    let variant = if query.variant.as_deref() == Some("grid") {
+        ThumbnailVariant::Grid
+    } else {
+        ThumbnailVariant::Preview
+    };
+    let decoded_album = decode_param(&album_id);
+    let decoded_photo = decode_param(&photo_id);
+    let parsed = match parse_and_validate_album_id(&decoded_album) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    let cli = check_rapidraw_cli(&config);
+    if !cli.available {
+        return err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("RapidRAW CLI is not available at {}", cli.binary_path),
+        );
+    }
+
+    let detail = match get_album_detail(&config, &parsed.normalized_id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Album not found"),
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    let Some(photo) = detail.photos.iter().find(|p| p.id == decoded_photo) else {
+        return err_json(StatusCode::NOT_FOUND, "Photo not found");
+    };
+    let (Some(ref rr_meta), Some(src_meta)) =
+        (&photo.rrdata_file, resolve_rapidraw_edit_source(photo))
+    else {
+        return err_json(StatusCode::NOT_FOUND, "Photo has no RapidRAW .rrdata edit");
+    };
+
+    let mut resolved_pair: Option<(PathBuf, PathBuf)> = None;
+    let candidate_roots = [
+        Some(PathBuf::from(&config.local_root)),
+        (config.nas_mode == eridani_core::models::NasMode::Local
+            && !config.nas_local_path.trim().is_empty())
+        .then(|| PathBuf::from(&config.nas_local_path)),
+    ];
+    for root in candidate_roots.into_iter().flatten() {
+        if let Ok(album_dir) = resolve_album_path(&root, &parsed.normalized_id) {
+            let src_res = resolve_safe_album_file(&album_dir, &src_meta.name);
+            let rr_res = resolve_safe_album_file(&album_dir, &rr_meta.name);
+            if let (Ok(src_path), Ok(rr_path)) = (src_res, rr_res) {
+                if src_path.is_file() && rr_path.is_file() {
+                    resolved_pair = Some((src_path, rr_path));
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some((source_path, rrdata_path)) = resolved_pair else {
+        return err_json(StatusCode::NOT_FOUND, "Source or .rrdata file not found locally");
+    };
+
+    if let Ok(etag) = compute_edited_thumbnail_etag(&source_path, &rrdata_path, variant) {
+        if etag_matches(&headers, &etag) {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, format!("\"{}\"", etag))
+                .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                .body(Body::empty())
+                .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Response error"));
+        }
+    }
+
+    match get_or_create_edited_thumbnail_dedup(cli.binary_path, source_path, rrdata_path, variant)
+        .await
+    {
+        Ok(out) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, out.content_type)
+            .header(header::ETAG, format!("\"{}\"", out.etag))
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .body(Body::from(out.bytes))
+            .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Response error")),
+        Err(err) => err_json(StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+async fn render_album_previews_handler(AxumPath(album_id): AxumPath<String>) -> Response {
+    let config = load_config();
+    let decoded = decode_param(&album_id);
+    let parsed = match parse_and_validate_album_id(&decoded) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    let cli = check_rapidraw_cli(&config);
+    if !cli.available {
+        return err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("RapidRAW CLI is not available at {}", cli.binary_path),
+        );
+    }
+
+    match render_album_edited_previews(&config, &parsed.normalized_id).await {
+        Ok(res) => Json(res).into_response(),
         Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
@@ -794,6 +926,14 @@ pub fn build_router() -> Router {
         .route(
             "/api/albums/{albumId}/thumb/{filename}",
             get(album_thumb_handler),
+        )
+        .route(
+            "/api/albums/{albumId}/photos/{photoId}/edited-preview",
+            get(photo_edited_preview_handler),
+        )
+        .route(
+            "/api/albums/{albumId}/render-previews",
+            post(render_album_previews_handler),
         )
         .route(
             "/api/albums/{albumId}/photos/{photoId}/rating",

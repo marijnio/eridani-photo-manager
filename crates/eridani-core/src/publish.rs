@@ -1335,6 +1335,8 @@ mod tests {
             exif: None,
             location: PhotoLocation::Local,
             thumbnail_url: None,
+            edited_thumbnail_url: None,
+            edited_preview_cached: false,
         }
     }
 
