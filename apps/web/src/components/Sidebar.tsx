@@ -3,6 +3,7 @@ import {
   FolderOpen,
   HardDriveDownload,
   RefreshCw,
+  Send,
   Settings,
   Briefcase,
   User,
@@ -11,13 +12,14 @@ import {
 } from 'lucide-react';
 import { AlbumSummary, AppConfig, IngestDevice, PhotoCategory } from '@eridani/shared';
 
-export type ActiveTab = 'albums' | 'ingest' | 'sync' | 'settings';
+export type ActiveTab = 'albums' | 'ingest' | 'sync' | 'publish' | 'settings';
 
 interface SidebarProps {
   activeTab: ActiveTab;
   onSelectTab: (tab: ActiveTab) => void;
   albums: AlbumSummary[];
   devices: IngestDevice[];
+  publishPendingCount: number;
   selectedCategory: PhotoCategory | 'all';
   onSelectCategory: (cat: PhotoCategory | 'all') => void;
   selectedYear: string | 'all';
@@ -37,6 +39,7 @@ export function Sidebar({
   onSelectTab,
   albums,
   devices,
+  publishPendingCount,
   selectedCategory,
   onSelectCategory,
   selectedYear,
@@ -98,6 +101,20 @@ export function Sidebar({
             <span>Sync NAS</span>
           </span>
           {pendingCount > 0 && <span className="nav-count accent">{pendingCount}</span>}
+        </button>
+
+        <button
+          id="nav-publish"
+          className={`nav-item ${activeTab === 'publish' ? 'active' : ''}`}
+          onClick={() => onSelectTab('publish')}
+        >
+          <span className="nav-item-left">
+            <Send size={15} />
+            <span>Publish</span>
+          </span>
+          {publishPendingCount > 0 && (
+            <span className="nav-count accent">{publishPendingCount}</span>
+          )}
         </button>
 
         <button

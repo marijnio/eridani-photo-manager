@@ -6,6 +6,7 @@ import {
   AppConfig,
   IngestDevice,
   PhotoCategory,
+  PublishOverview,
   SandboxStatus,
 } from '@eridani/shared';
 import { api } from './api/client';
@@ -14,6 +15,7 @@ import { AlbumGrid } from './components/AlbumGrid';
 import { PhotoGrid } from './components/PhotoGrid';
 import { IngestView } from './components/IngestView';
 import { SyncView } from './components/SyncView';
+import { PublishView } from './components/PublishView';
 import { SettingsView } from './components/SettingsView';
 
 interface ToastState {
@@ -29,6 +31,7 @@ export function App() {
   const [nasReachable, setNasReachable] = useState(false);
   const [nasError, setNasError] = useState<string | undefined>();
   const [devices, setDevices] = useState<IngestDevice[]>([]);
+  const [publishOverview, setPublishOverview] = useState<PublishOverview | null>(null);
 
   const [selectedCategory, setSelectedCategory] = useState<PhotoCategory | 'all'>('all');
   const [selectedYear, setSelectedYear] = useState<string | 'all'>('all');
@@ -51,10 +54,11 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [cfgRes, albRes, devRes] = await Promise.all([
+      const [cfgRes, albRes, devRes, pubRes] = await Promise.all([
         api.getConfig(),
         api.listAlbums(),
         api.listDevices(),
+        api.getPublishStatus().catch(() => null),
       ]);
       setConfig(cfgRes.config);
       setSandbox(cfgRes.sandbox);
@@ -62,6 +66,7 @@ export function App() {
       setNasReachable(albRes.nasReachable);
       setNasError(albRes.nasError);
       setDevices(devRes.devices);
+      if (pubRes) setPublishOverview(pubRes);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to load workspace', 'error');
     } finally {
@@ -206,11 +211,22 @@ export function App() {
         subtitle: 'Inspect rsync diffs, push edits, pull archived shoots, and safely offload from Mac',
       };
     }
+    if (activeTab === 'publish') {
+      return {
+        title: 'Publish to Synology Photos',
+        subtitle: 'One-way web JPEG export via RapidRAW CLI with automatic stale-edit detection',
+      };
+    }
     return {
       title: 'Settings',
       subtitle: 'Configure local archive paths, Synology SSH + rsync, and RapidRAW',
     };
   })();
+
+  const publishPendingCount =
+    publishOverview?.albums.filter(
+      (a) => a.enabled && (a.status === 'unpublished' || a.status === 'stale'),
+    ).length ?? 0;
 
   return (
     <div className="app-shell">
@@ -222,6 +238,7 @@ export function App() {
         }}
         albums={albums}
         devices={devices}
+        publishPendingCount={publishPendingCount}
         selectedCategory={selectedCategory}
         onSelectCategory={(cat) => {
           setSelectedCategory(cat);
@@ -311,6 +328,14 @@ export function App() {
               onOffloadAlbum={handleOffloadAlbum}
               onOpenAlbum={openAlbum}
               busyAction={busyAction}
+              onNotify={notify}
+            />
+          ) : activeTab === 'publish' ? (
+            <PublishView
+              overview={publishOverview}
+              onRefresh={refreshAll}
+              onOpenAlbum={openAlbum}
+              onGoSettings={() => setActiveTab('settings')}
               onNotify={notify}
             />
           ) : (

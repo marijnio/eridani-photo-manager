@@ -1,10 +1,61 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import { AppConfig } from '@eridani/shared';
 
 const execFileAsync = promisify(execFile);
+
+export function resolveRapidRawCliPath(config: AppConfig): string {
+  const configured = (config.rapidRawAppPath || '').trim();
+  if (!configured) {
+    return '/Applications/RapidRAW.app/Contents/MacOS/RapidRAW';
+  }
+  if (configured.toLowerCase().endsWith('.app')) {
+    return path.join(configured, 'Contents', 'MacOS', 'RapidRAW');
+  }
+  return configured;
+}
+
+export async function checkRapidRawCli(
+  config: AppConfig,
+): Promise<{ available: boolean; binaryPath: string }> {
+  const binaryPath = resolveRapidRawCliPath(config);
+  try {
+    await fs.access(binaryPath, fs.constants.X_OK);
+    return { available: true, binaryPath };
+  } catch {
+    return { available: false, binaryPath };
+  }
+}
+
+export async function renderWithRapidRawCli(
+  binaryPath: string,
+  sourceFile: string,
+  outputFile: string,
+  quality = 95,
+): Promise<void> {
+  await execFileAsync(
+    binaryPath,
+    [
+      'export',
+      sourceFile,
+      '--output',
+      outputFile,
+      '--format',
+      'jpg',
+      '--quality',
+      String(quality),
+      '--color-space',
+      'srgb',
+      '--keep-metadata',
+      '--on-conflict',
+      'overwrite',
+    ],
+    { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 },
+  );
+}
 
 export async function openInRapidRaw(
   config: AppConfig,

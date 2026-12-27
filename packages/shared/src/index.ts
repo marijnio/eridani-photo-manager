@@ -23,6 +23,12 @@ export interface AppConfig {
   nasRemotePath: string;
   /** Phase 2 target: Synology Photos published root (e.g. /volume1/photo/Published) */
   synologyPhotosRemotePath: string;
+  /** Used when nasMode === 'local' (mounted SMB share or local sandbox published folder) */
+  synologyPhotosLocalPath: string;
+  /** Max long edge in pixels for published web JPEGs (0 = full resolution) */
+  publishMaxEdgePx: number;
+  /** JPEG quality (60-100) for published web JPEGs */
+  publishJpegQuality: number;
   /** Additional local folders to watch as ingest devices (e.g. sandbox SD card) */
   extraDevicePaths: string[];
   /** Path to RapidRAW app or binary on macOS */
@@ -226,3 +232,80 @@ export interface SandboxStatus {
   sandboxRoot: string;
   exists: boolean;
 }
+
+export type PublishSelectionMode = 'all_non_rejected' | 'picks_only' | 'min_rating';
+
+export type AlbumPublishStatus =
+  | 'disabled'
+  | 'unpublished'
+  | 'stale'
+  | 'published'
+  | 'needs_local_pull';
+
+export interface PublishedPhotoRecord {
+  outputFileName: string;
+  fingerprint: string;
+  sizeBytes: number;
+}
+
+export interface AlbumPublishRule {
+  albumId: string;
+  enabled: boolean;
+  selectionMode: PublishSelectionMode;
+  minRating: number;
+  lastPublishedAt?: string;
+  lastRenderer?: 'rapidraw' | 'fallback' | 'mixed';
+  publishedPhotos: Record<string, PublishedPhotoRecord>;
+}
+
+export interface AlbumPublishSummary {
+  albumId: string;
+  category: PhotoCategory;
+  year: string;
+  title: string;
+  folderName: string;
+  datePrefix?: string;
+  coverThumbnail?: string;
+  status: AlbumPublishStatus;
+  enabled: boolean;
+  selectionMode: PublishSelectionMode;
+  minRating: number;
+  totalPhotos: number;
+  eligibleCount: number;
+  editedCount: number;
+  publishedCount: number;
+  toRenderCount: number;
+  toRemoveCount: number;
+  publishedBytes: number;
+  lastPublishedAt?: string;
+  lastRenderer?: 'rapidraw' | 'fallback' | 'mixed';
+  canRenderLocally: boolean;
+}
+
+export interface PublishJobResult {
+  jobId: string;
+  albumId: string;
+  status: 'completed' | 'failed';
+  startedAt: string;
+  finishedAt: string;
+  renderedCount: number;
+  skippedCount: number;
+  removedCount: number;
+  bytesPublished: number;
+  renderer: 'rapidraw' | 'fallback' | 'mixed' | 'none';
+  targetPath: string;
+  message: string;
+  warnings: string[];
+}
+
+export interface PublishOverview {
+  targetPath: string;
+  targetConfigured: boolean;
+  rapidRawCli: {
+    available: boolean;
+    binaryPath: string;
+  };
+  albums: AlbumPublishSummary[];
+  recentJobs: PublishJobResult[];
+}
+

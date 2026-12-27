@@ -24,6 +24,14 @@ export function getSandboxRoot(): string {
   return path.join(getEridaniHome(), 'sandbox');
 }
 
+export function getPublishStatePath(): string {
+  return path.join(getEridaniHome(), 'publish-state.json');
+}
+
+export function getPublishStagingDir(): string {
+  return path.join(getCacheDir(), 'publish-staging');
+}
+
 export function defaultConfig(): AppConfig {
   return {
     localRoot: path.join(os.homedir(), 'Pictures', 'EridaniArchive'),
@@ -35,6 +43,9 @@ export function defaultConfig(): AppConfig {
     nasSshKeyPath: path.join(os.homedir(), '.ssh', 'id_ed25519'),
     nasRemotePath: '/volume1/PhotoArchive',
     synologyPhotosRemotePath: '/volume1/photo/Published',
+    synologyPhotosLocalPath: '',
+    publishMaxEdgePx: 2560,
+    publishJpegQuality: 85,
     extraDevicePaths: [],
     rapidRawAppPath: '/Applications/RapidRAW.app',
     categories: [...PHOTO_CATEGORIES],
@@ -52,6 +63,9 @@ export const AppConfigSchema = z.object({
   nasSshKeyPath: z.string(),
   nasRemotePath: z.string(),
   synologyPhotosRemotePath: z.string(),
+  synologyPhotosLocalPath: z.string().default(''),
+  publishMaxEdgePx: z.number().int().min(0).max(12000).default(2560),
+  publishJpegQuality: z.number().int().min(60).max(100).default(85),
   extraDevicePaths: z.array(z.string()),
   rapidRawAppPath: z.string(),
   categories: z.array(z.enum(['Work', 'Personal', 'Analog'])).min(1),
@@ -78,6 +92,7 @@ export async function loadConfig(): Promise<AppConfig> {
       ...validated,
       localRoot: expandTilde(validated.localRoot),
       nasLocalPath: expandTilde(validated.nasLocalPath),
+      synologyPhotosLocalPath: expandTilde(validated.synologyPhotosLocalPath),
       nasSshKeyPath: expandTilde(validated.nasSshKeyPath),
       extraDevicePaths: validated.extraDevicePaths.map(expandTilde),
     };
@@ -100,6 +115,7 @@ export async function saveConfig(next: Partial<AppConfig>): Promise<AppConfig> {
     ...merged,
     localRoot: expandTilde(merged.localRoot),
     nasLocalPath: expandTilde(merged.nasLocalPath),
+    synologyPhotosLocalPath: expandTilde(merged.synologyPhotosLocalPath),
     nasSshKeyPath: expandTilde(merged.nasSshKeyPath),
     extraDevicePaths: merged.extraDevicePaths.map(expandTilde),
   };

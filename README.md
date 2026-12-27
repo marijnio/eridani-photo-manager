@@ -28,13 +28,18 @@ Preview exact `rsync` dry-run diffs before moving a byte, push new shoots or `.r
 
 ![Synology NAS Sync with Dry-Run Diff](docs/screenshots/sync.png)
 
+### One-Way Publish to Synology Photos
+Keep `Work/` private by default and publish `Personal/` and `Analog/` albums (or only picks / 3★+ / 4★+ / 5★) as resized, metadata-preserving web JPEGs to `/volume1/photo/Published`. Edits saved in RapidRAW `.rrdata` sidecars are rendered headlessly via RapidRAW CLI (with automatic fallback preview when running without the CLI) and tracked incrementally by fingerprint so only changed photos re-render and pruned shots are removed cleanly with `rsync --delete`.
+
+![Publish to Synology Photos](docs/screenshots/publish.png)
+
 ---
 
 ## Core Design Principles
 
 1. **Filesystem as Source of Truth:** Your folders are your albums. All caches (thumbnails and EXIF summaries in `~/.eridani/cache`) are disposable and rebuildable from disk at any time.
 2. **One Logical Photo Unit:** RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, RapidRAW `.rrdata` sidecars, and `.xmp` metadata travel and display together.
-3. **Master Archive vs. Gallery Separation:** Keep one canonical master archive (`PhotoArchive/{Work,Personal,Analog}`) outside Synology Photos indexing so professional shoots and heavy RAWs stay private and duplicate-free, while Phase 2 adds one-way web-JPEG publishing to `/volume1/photo/Published`.
+3. **Master Archive vs. Gallery Separation:** Keep one canonical master archive (`PhotoArchive/{Work,Personal,Analog}`) outside Synology Photos indexing so professional shoots and heavy RAWs stay private and duplicate-free, while the **Publish** tab maintains a derived one-way web-JPEG mirror in `/volume1/photo/Published`.
 4. **Safe by Default:** Every `rsync` operation supports dry-run inspection, and offloading an album from your Mac is blocked unless `rsync --checksum` confirms an identical copy exists on the NAS.
 
 ---
@@ -92,7 +97,7 @@ SSH + `rsync` with key authentication is faster, more reliable over Wi-Fi, and c
 ```text
 eridani-photo-manager/
 ├── packages/shared/       # Shared TypeScript domain models
-├── apps/server/           # Fastify API (scanner, XMP, EXIF, DNG preview, thumbnails, ingest, rsync)
+├── apps/server/           # Fastify API (scanner, XMP, EXIF, DNG preview, thumbnails, ingest, rsync, publish)
 ├── apps/web/              # React + Vite + Vanilla CSS darkroom web UI
 └── docs/screenshots/      # UI screenshots
 ```
@@ -104,12 +109,12 @@ eridani-photo-manager/
 | `npm run dev` | Run Fastify API (`:3847`) and Vite UI (`:5173`) concurrently |
 | `npm run build` | Compile shared types, server, and production web bundle |
 | `npm run start` | Serve the production build on `http://127.0.0.1:3847` |
-| `npm run test` | Run unit & end-to-end Vitest suite (scanner, XMP, DNG preview, rsync, ingest) |
+| `npm run test` | Run unit & end-to-end Vitest suite (scanner, XMP, DNG preview, rsync, ingest, publish) |
 | `npm run typecheck` | Strict TypeScript check across all workspaces |
 
 ---
 
 ## Roadmap
 
-- **Phase 1 (Current):** Core workspace architecture, unified Local + NAS album browser, RAW+JPEG+sidecar grouping, RapidRAW/Finder integration, SD card ingest with duplicate detection, `rsync` dry-run/push/pull/checksum-verified offload, and Safe Local Sandbox.
-- **Phase 2 (Next):** One-way **Publish to Synology Photos** — select `Personal/` and `Analog/` albums (or rated picks), render edited `.rrdata` photos headlessly via RapidRAW CLI, and publish web-sized JPEGs cleanly to `/volume1/photo/Published` with automatic stale-edit detection.
+- **Phase 1 (Done):** Core workspace architecture, unified Local + NAS album browser, RAW+JPEG+sidecar grouping, RapidRAW/Finder integration, SD card ingest with duplicate detection, `rsync` dry-run/push/pull/checksum-verified offload, and Safe Local Sandbox.
+- **Phase 2 (Done):** One-way **Publish to Synology Photos** — per-album publish rules (`All non-rejected`, `Picks only`, `3★+` / `4★+` / `5★`), `Work/` hidden and private by default, RapidRAW CLI headless rendering with `sharp` resize + metadata preservation, deterministic fingerprint stale detection, incremental re-publish, and `rsync --delete` pruning/unpublish.

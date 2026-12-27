@@ -1,5 +1,6 @@
 import {
   AlbumDetail,
+  AlbumPublishSummary,
   AlbumSummary,
   AppConfig,
   IngestDevice,
@@ -8,6 +9,9 @@ import {
   IngestScanResult,
   NasConnectionStatus,
   PhotoCategory,
+  PublishJobResult,
+  PublishOverview,
+  PublishSelectionMode,
   SandboxStatus,
   SyncDiffResult,
   SyncJobResult,
@@ -90,5 +94,31 @@ export const api = {
     apiJson<SyncJobResult>('/api/sync/offload', {
       method: 'POST',
       body: JSON.stringify({ albumId }),
+    }),
+
+  getPublishStatus: () => apiJson<PublishOverview>('/api/publish/status'),
+  updatePublishRule: (
+    albumId: string,
+    patch: { enabled?: boolean; selectionMode?: PublishSelectionMode; minRating?: number },
+  ) =>
+    apiJson<AlbumPublishSummary>(`/api/publish/albums/${encodeURIComponent(albumId)}/rule`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  publishAlbum: (albumId: string) =>
+    apiJson<PublishJobResult>(`/api/publish/albums/${encodeURIComponent(albumId)}/run`, {
+      method: 'POST',
+    }),
+  unpublishAlbum: (albumId: string, deleteRemote = true) =>
+    apiJson<{ ok: boolean; albumId: string; message: string }>(
+      `/api/publish/albums/${encodeURIComponent(albumId)}/unpublish`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ deleteRemote }),
+      },
+    ),
+  publishAllPending: () =>
+    apiJson<{ jobs: PublishJobResult[] }>('/api/publish/run-all', {
+      method: 'POST',
     }),
 };

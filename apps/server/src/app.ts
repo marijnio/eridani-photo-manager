@@ -26,6 +26,13 @@ import {
 } from './services/sync.js';
 import { openInRapidRaw, revealInFileManager } from './services/rapidraw.js';
 import { getSandboxStatus, initializeSandbox } from './services/sandbox.js';
+import {
+  getPublishOverview,
+  publishAlbum,
+  publishAllPending,
+  unpublishAlbum,
+  updateAlbumPublishRule,
+} from './services/publish.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -270,6 +277,66 @@ export async function buildApp(): Promise<FastifyInstance> {
     if (!parsed.success) return reply.code(400).send({ error: 'Invalid albumId' });
     const config = await loadConfig();
     return offloadAlbumFromMac(config, parsed.data.albumId);
+  });
+
+  // Publish (Phase 2: One-way Synology Photos target)
+  app.get('/api/publish/status', async () => {
+    const config = await loadConfig();
+    return getPublishOverview(config);
+  });
+
+  app.put<{ Params: { albumId: string } }>(
+    '/api/publish/albums/:albumId/rule',
+    async (req, reply) => {
+      const schema = z.object({
+        enabled: z.boolean().optional(),
+        selectionMode: z.enum(['all_non_rejected', 'picks_only', 'min_rating']).optional(),
+        minRating: z.number().int().min(1).max(5).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return reply.code(400).send({ error: parsed.error.flatten() });
+      }
+      const config = await loadConfig();
+      try {
+        return await updateAlbumPublishRule(config, req.params.albumId, parsed.data);
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  app.post<{ Params: { albumId: string } }>(
+    '/api/publish/albums/:albumId/run',
+    async (req, reply) => {
+      const config = await loadConfig();
+      try {
+        return await publishAlbum(config, req.params.albumId);
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  app.post<{ Params: { albumId: string }; Body: { deleteRemote?: boolean } }>(
+    '/api/publish/albums/:albumId/unpublish',
+    async (req, reply) => {
+      const config = await loadConfig();
+      try {
+        return await unpublishAlbum(
+          config,
+          req.params.albumId,
+          req.body?.deleteRemote !== false,
+        );
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  app.post('/api/publish/run-all', async () => {
+    const config = await loadConfig();
+    return publishAllPending(config);
   });
 
   // Serve built web frontend in production if present

@@ -2,8 +2,19 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { AppConfig, SandboxStatus } from '@eridani/shared';
-import { getSandboxRoot, loadConfig, saveConfig } from '../config.js';
+import {
+  getPublishStagingDir,
+  getPublishStatePath,
+  getSandboxRoot,
+  loadConfig,
+  saveConfig,
+} from '../config.js';
 import { resetExifMemoryCache } from './exif.js';
+import {
+  clearRecentPublishJobs,
+  publishAlbum,
+  updateAlbumPublishRule,
+} from './publish.js';
 
 interface SceneSpec {
   skyTop: string;
@@ -516,14 +527,36 @@ export async function initializeSandbox(): Promise<{ config: AppConfig; status: 
     await writeWithTime(path.join(sdRoot, 'DCIM', '100LEICA', `${shot.stem}.JPG`), jpg, shot.date);
   }
 
+  const synologyPhotosRoot = path.join(sandboxRoot, 'synology-photos', 'Published');
+  await fs.mkdir(synologyPhotosRoot, { recursive: true });
+  await fs.rm(getPublishStatePath(), { force: true }).catch(() => {});
+  await fs.rm(getPublishStagingDir(), { recursive: true, force: true }).catch(() => {});
+  clearRecentPublishJobs();
+
   resetExifMemoryCache();
 
   const updated = await saveConfig({
     localRoot,
     nasMode: 'local',
     nasLocalPath: nasRoot,
+    synologyPhotosLocalPath: synologyPhotosRoot,
     extraDevicePaths: [sdRoot],
     sandboxActive: true,
+  });
+
+  // Seed Phase 2 publish state:
+  // - Analog/2026/20260712 Portra 400 Amsterdam: already published (3 JPEGs)
+  // - Personal/2026/20260821 Tschengla: enabled & ready to publish (4 eligible, 2 edited .rrdata)
+  // - Work/2026/20260904 Studio Noord: left disabled (private by default)
+  await updateAlbumPublishRule(updated, 'Analog/2026/20260712 Portra 400 Amsterdam', {
+    enabled: true,
+    selectionMode: 'all_non_rejected',
+  });
+  await publishAlbum(updated, 'Analog/2026/20260712 Portra 400 Amsterdam');
+
+  await updateAlbumPublishRule(updated, 'Personal/2026/20260821 Tschengla', {
+    enabled: true,
+    selectionMode: 'all_non_rejected',
   });
 
   return {

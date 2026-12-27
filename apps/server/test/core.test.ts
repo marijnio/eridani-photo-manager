@@ -10,6 +10,10 @@ import {
   parseRsyncListOutput,
 } from '../src/services/scanner.js';
 import { parseRsyncItemizedOutput } from '../src/services/sync.js';
+import {
+  computePhotoPublishFingerprint,
+  selectEligiblePhotos,
+} from '../src/services/publish.js';
 import { buildApp } from '../src/app.js';
 
 describe('Domain unit tests', () => {
@@ -223,6 +227,139 @@ describe('End-to-end API workflows (sandbox, thumbnails, rsync sync, offload, in
     expect(ingestRes.statusCode).toBe(200);
     expect(ingestRes.json().copiedPhotos).toBe(3);
     expect(ingestRes.json().copiedFiles).toBe(6); // 3 DNG + 3 JPG
+
+    await app.close();
+  });
+
+  it('selects eligible photos and computes deterministic publish fingerprints', () => {
+    const basePhoto = (id: string, rating?: number, pickFlag: 'pick' | 'reject' | 'none' = 'none') => ({
+      id,
+      albumId: 'Personal/2026/20260821 Tschengla',
+      displayName: id,
+      rawFile: { name: `${id}.DNG`, size: 1000, mtimeMs: 1000, kind: 'raw' as const },
+      jpegFile: { name: `${id}.JPG`, size: 500, mtimeMs: 1000, kind: 'jpeg' as const },
+      rrdataFile: { name: `${id}.DNG.rrdata`, size: 120, mtimeMs: 2000, kind: 'rrdata' as const },
+      xmpFile: { name: `${id}.DNG.xmp`, size: 200, mtimeMs: 2000, kind: 'xmp' as const },
+      hasRapidRawEdits: true,
+      totalBytes: 1820,
+      mtimeMs: 2000,
+      location: 'local' as const,
+      xmp: { rating, pickFlag, keywords: [] },
+    });
+
+    const photos = [
+      basePhoto('P1', 5, 'pick'),
+      basePhoto('P2', 4, 'pick'),
+      basePhoto('P3', 2, 'none'),
+      basePhoto('P4', 5, 'reject'),
+    ];
+
+    expect(selectEligiblePhotos(photos, { selectionMode: 'all_non_rejected', minRating: 3 }).map((p) => p.id)).toEqual(['P1', 'P2', 'P3']);
+    expect(selectEligiblePhotos(photos, { selectionMode: 'picks_only', minRating: 3 }).map((p) => p.id)).toEqual(['P1', 'P2']);
+    expect(selectEligiblePhotos(photos, { selectionMode: 'min_rating', minRating: 5 }).map((p) => p.id)).toEqual(['P1']);
+
+    const fp1 = computePhotoPublishFingerprint(photos[0], 2560, 85);
+    const edited = { ...photos[0], rrdataFile: { ...photos[0].rrdataFile!, mtimeMs: 9999 } };
+    const fpEdited = computePhotoPublishFingerprint(edited, 2560, 85);
+    const fpQuality = computePhotoPublishFingerprint(photos[0], 2560, 92);
+    const fpSize = computePhotoPublishFingerprint(photos[0], 1920, 85);
+    expect(fpEdited).not.toBe(fp1);
+    expect(fpQuality).not.toBe(fp1);
+    expect(fpSize).not.toBe(fp1);
+  });
+
+  it('publishes to Synology Photos target, detects stale .rrdata edits, updates incrementally, prunes via rsync --delete, and unpublishes', async () => {
+    const app = await buildApp();
+
+    // Re-init fresh sandbox with Phase 2 publish state
+    const initRes = await app.inject({ method: 'POST', url: '/api/sandbox/init' });
+    expect(initRes.statusCode).toBe(200);
+    const cfg = initRes.json().config;
+    const pubRoot = cfg.synologyPhotosLocalPath;
+
+    // 1. Check initial seeded publish status
+    const status1 = (await app.inject({ method: 'GET', url: '/api/publish/status' })).json();
+    const map1 = new Map<string, any>(status1.albums.map((a: any) => [a.albumId, a]));
+    expect(map1.get('Analog/2026/20260712 Portra 400 Amsterdam').status).toBe('published');
+    expect(map1.get('Personal/2026/20260821 Tschengla').status).toBe('unpublished');
+    expect(map1.get('Work/2026/20260904 Studio Noord').status).toBe('disabled');
+
+    // 2. Publish Tschengla -> 4 JPEGs written
+    const pubTschengla = (
+      await app.inject({
+        method: 'POST',
+        url: `/api/publish/albums/${encodeURIComponent('Personal/2026/20260821 Tschengla')}/run`,
+      })
+    ).json();
+    expect(pubTschengla.status).toBe('completed');
+    expect(pubTschengla.renderedCount).toBe(4);
+    expect(pubTschengla.skippedCount).toBe(0);
+
+    const tschenglaPubDir = path.join(pubRoot, 'Personal/2026/20260821 Tschengla');
+    const filesAfterPublish = (await fs.readdir(tschenglaPubDir)).sort();
+    expect(filesAfterPublish).toEqual(['L1004210.jpg', 'L1004211.jpg', 'L1004212.jpg', 'L1004213.jpg']);
+
+    // 3. Mutate L1004210.DNG.rrdata locally -> album must become stale with toRenderCount: 1
+    const rrdataPath = path.join(cfg.localRoot, 'Personal/2026/20260821 Tschengla/L1004210.DNG.rrdata');
+    const prevContent = await fs.readFile(rrdataPath, 'utf8');
+    await fs.writeFile(rrdataPath, prevContent + '\n');
+    const newer = new Date(Date.now() + 5000);
+    await fs.utimes(rrdataPath, newer, newer);
+
+    const status2 = (await app.inject({ method: 'GET', url: '/api/publish/status' })).json();
+    const tschengla2 = status2.albums.find((a: any) => a.albumId === 'Personal/2026/20260821 Tschengla');
+    expect(tschengla2.status).toBe('stale');
+    expect(tschengla2.toRenderCount).toBe(1);
+
+    // 4. Re-publish incrementally -> 1 rendered, 3 skipped
+    const repub = (
+      await app.inject({
+        method: 'POST',
+        url: `/api/publish/albums/${encodeURIComponent('Personal/2026/20260821 Tschengla')}/run`,
+      })
+    ).json();
+    expect(repub.status).toBe('completed');
+    expect(repub.renderedCount).toBe(1);
+    expect(repub.skippedCount).toBe(3);
+
+    // 5. Switch filter to min_rating: 5 -> toRemoveCount: 3 -> re-publish prunes via rsync --delete
+    const ruleRes = (
+      await app.inject({
+        method: 'PUT',
+        url: `/api/publish/albums/${encodeURIComponent('Personal/2026/20260821 Tschengla')}/rule`,
+        payload: { selectionMode: 'min_rating', minRating: 5 },
+      })
+    ).json();
+    expect(ruleRes.status).toBe('stale');
+    expect(ruleRes.toRemoveCount).toBe(3);
+
+    const pruned = (
+      await app.inject({
+        method: 'POST',
+        url: `/api/publish/albums/${encodeURIComponent('Personal/2026/20260821 Tschengla')}/run`,
+      })
+    ).json();
+    expect(pruned.status).toBe('completed');
+    expect(pruned.removedCount).toBe(3);
+
+    const filesAfterPrune = await fs.readdir(tschenglaPubDir);
+    expect(filesAfterPrune).toEqual(['L1004210.jpg']);
+
+    // 6. Unpublish removes target folder and disables rule
+    const unpub = (
+      await app.inject({
+        method: 'POST',
+        url: `/api/publish/albums/${encodeURIComponent('Personal/2026/20260821 Tschengla')}/unpublish`,
+        payload: { deleteRemote: true },
+      })
+    ).json();
+    expect(unpub.ok).toBe(true);
+    await expect(fs.access(tschenglaPubDir)).rejects.toThrow();
+
+    const status3 = (await app.inject({ method: 'GET', url: '/api/publish/status' })).json();
+    const tschengla3 = status3.albums.find((a: any) => a.albumId === 'Personal/2026/20260821 Tschengla');
+    expect(tschengla3.status).toBe('disabled');
+    expect(tschengla3.publishedCount).toBe(0);
 
     await app.close();
   });

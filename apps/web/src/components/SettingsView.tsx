@@ -175,7 +175,7 @@ export function SettingsView({
             </div>
 
             <div className="field">
-              <label htmlFor="cfg-photos-path">Synology Photos Published Target (Phase 2)</label>
+              <label htmlFor="cfg-photos-path">Synology Photos Published Target</label>
               <input
                 id="cfg-photos-path"
                 className="input mono"
@@ -186,16 +186,29 @@ export function SettingsView({
             </div>
           </>
         ) : (
-          <div className="field">
-            <label htmlFor="cfg-nas-local">Mounted NAS / Local Archive Path</label>
-            <input
-              id="cfg-nas-local"
-              className="input mono"
-              placeholder="/Volumes/PhotoArchive"
-              value={form.nasLocalPath}
-              onChange={(e) => setForm({ ...form, nasLocalPath: e.target.value })}
-            />
-          </div>
+          <>
+            <div className="field">
+              <label htmlFor="cfg-nas-local">Mounted NAS / Local Archive Path</label>
+              <input
+                id="cfg-nas-local"
+                className="input mono"
+                placeholder="/Volumes/PhotoArchive"
+                value={form.nasLocalPath}
+                onChange={(e) => setForm({ ...form, nasLocalPath: e.target.value })}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="cfg-photos-local">Synology Photos Published Path (Local / Mounted)</label>
+              <input
+                id="cfg-photos-local"
+                className="input mono"
+                placeholder="/Volumes/photo/Published"
+                value={form.synologyPhotosLocalPath}
+                onChange={(e) => setForm({ ...form, synologyPhotosLocalPath: e.target.value })}
+              />
+            </div>
+          </>
         )}
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -219,6 +232,46 @@ export function SettingsView({
               {testResult.latencyMs !== undefined ? ` (${testResult.latencyMs}ms)` : ''}
             </span>
           )}
+        </div>
+      </section>
+
+      <section className="panel-card">
+        <h2>Synology Photos Publish Export</h2>
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor="cfg-publish-max-edge">Max Long Edge (px)</label>
+            <input
+              id="cfg-publish-max-edge"
+              type="number"
+              min={0}
+              max={12000}
+              className="input mono"
+              value={form.publishMaxEdgePx}
+              onChange={(e) =>
+                setForm({ ...form, publishMaxEdgePx: Math.max(0, Number(e.target.value) || 0) })
+              }
+            />
+            <span className="field-hint">
+              Recommended: <span className="mono">2560</span>. Set <span className="mono">0</span> for full resolution.
+            </span>
+          </div>
+          <div className="field">
+            <label htmlFor="cfg-publish-quality">JPEG Quality (60–100)</label>
+            <input
+              id="cfg-publish-quality"
+              type="number"
+              min={60}
+              max={100}
+              className="input mono"
+              value={form.publishJpegQuality}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  publishJpegQuality: Math.min(100, Math.max(60, Number(e.target.value) || 85)),
+                })
+              }
+            />
+          </div>
         </div>
       </section>
 
