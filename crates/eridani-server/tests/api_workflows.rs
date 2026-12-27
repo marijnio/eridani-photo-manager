@@ -61,6 +61,15 @@ async fn end_to_end_phase1_and_phase2_workflows() {
     // 1. Initialize sandbox
     let (status, init) = send_json(&app, Method::POST, "/api/sandbox/init", None).await;
     assert_eq!(status, StatusCode::OK);
+    // Isolate test from any RapidRAW.app installed on the host so synthetic sandbox DNGs use the embedded preview renderer.
+    let (cfg_status, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(json!({ "rapidRawAppPath": "/nonexistent/RapidRAW" })),
+    )
+    .await;
+    assert_eq!(cfg_status, StatusCode::OK);
     let cfg = init["config"].clone();
     let local_root = cfg["localRoot"].as_str().unwrap().to_string();
     let pub_root = cfg["synologyPhotosLocalPath"].as_str().unwrap().to_string();
@@ -222,7 +231,7 @@ async fn end_to_end_phase1_and_phase2_workflows() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(pub_res["status"], "completed");
+    assert_eq!(pub_res["status"], "completed", "pub_res={}", pub_res);
     assert_eq!(pub_res["renderedCount"], 4);
     assert_eq!(pub_res["skippedCount"], 0);
 

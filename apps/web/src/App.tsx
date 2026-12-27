@@ -146,27 +146,140 @@ export function App() {
           scheduleRefresh(ev.albumId);
         } else if (ev.type === 'devices_changed') {
           setDevices(ev.devices);
+        } else if (ev.type === 'job_snapshot') {
+          setLiveJobs((prev) => {
+            const existingById = new Map(prev.map((j) => [j.jobId, j]));
+            const hydrated: LiveJobState[] = ev.jobs.map((snap) => {
+              const completedPaths: Record<string, 'done' | 'error'> = {};
+              for (const entry of snap.logs) {
+                if (entry.path && (entry.status === 'done' || entry.status === 'error')) {
+                  completedPaths[entry.path] = entry.status;
+                }
+              }
+              return {
+                jobId: snap.jobId,
+                kind: snap.kind,
+                albumId: snap.albumId,
+                status: snap.status,
+                phase: snap.phase,
+                indeterminate: snap.indeterminate,
+                percent: snap.percent,
+                currentFile: snap.currentFile,
+                completed: snap.completed,
+                total: snap.total,
+                bytesTransferred: snap.bytesTransferred,
+                bytesTotal: snap.bytesTotal,
+                speedBps: snap.speedBps,
+                etaSeconds: snap.etaSeconds,
+                elapsedSeconds: snap.elapsedSeconds,
+                currentFileBytes: snap.currentFileBytes,
+                currentFileTotal: snap.currentFileTotal,
+                currentFilePercent: snap.currentFilePercent,
+                message: snap.message,
+                logs: snap.logs,
+                completedPaths,
+              };
+            });
+            const hydratedIds = new Set(hydrated.map((j) => j.jobId));
+            const keepFinished = Array.from(existingById.values()).filter(
+              (j) => j.status !== 'running' && !hydratedIds.has(j.jobId),
+            );
+            return [...hydrated, ...keepFinished];
+          });
         } else if (ev.type === 'job_progress') {
           setLiveJobs((prev) => {
+            const idx = prev.findIndex((j) => j.jobId === ev.jobId);
+            const existing = idx === -1 ? undefined : prev[idx];
+            const logs = existing ? existing.logs.slice() : [];
+            const completedPaths = existing ? { ...existing.completedPaths } : {};
+            if (ev.logEntry) {
+              logs.push(ev.logEntry);
+              if (logs.length > 200) {
+                logs.splice(0, logs.length - 200);
+              }
+              if (
+                ev.logEntry.path &&
+                (ev.logEntry.status === 'done' || ev.logEntry.status === 'error')
+              ) {
+                completedPaths[ev.logEntry.path] = ev.logEntry.status;
+              }
+            }
             const next: LiveJobState = {
               jobId: ev.jobId,
               kind: ev.kind,
               albumId: ev.albumId,
               status: ev.status,
+              phase: ev.phase ?? existing?.phase,
+              indeterminate: ev.indeterminate ?? false,
               percent: ev.percent,
               currentFile: ev.currentFile,
               completed: ev.completed,
               total: ev.total,
+              bytesTransferred: ev.bytesTransferred ?? existing?.bytesTransferred,
+              bytesTotal: ev.bytesTotal ?? existing?.bytesTotal,
+              speedBps: ev.speedBps,
+              etaSeconds: ev.etaSeconds,
+              elapsedSeconds: ev.elapsedSeconds ?? existing?.elapsedSeconds,
+              currentFileBytes: ev.currentFileBytes,
+              currentFileTotal: ev.currentFileTotal,
+              currentFilePercent: ev.currentFilePercent,
               message: ev.message,
+              logs,
+              completedPaths,
             };
-            const idx = prev.findIndex((j) => j.jobId === ev.jobId);
             if (idx === -1) return [...prev, next];
             const copy = prev.slice();
             copy[idx] = next;
             return copy;
           });
         } else if (ev.type === 'job_finished') {
-          setLiveJobs((prev) => prev.filter((j) => j.jobId !== ev.jobId));
+          setLiveJobs((prev) => {
+            const idx = prev.findIndex((j) => j.jobId === ev.jobId);
+            const isOk = ev.status === 'completed';
+            if (idx === -1) {
+              return [
+                ...prev,
+                {
+                  jobId: ev.jobId,
+                  kind: ev.kind,
+                  albumId: ev.albumId,
+                  status: ev.status,
+                  indeterminate: false,
+                  percent: isOk ? 100 : 0,
+                  completed: ev.transferredCount ?? 0,
+                  total: ev.transferredCount ?? 0,
+                  bytesTransferred: ev.bytesTransferred,
+                  message: ev.message,
+                  logs: [],
+                  completedPaths: {},
+                  finishedAt: Date.now(),
+                  transferredCount: ev.transferredCount,
+                  durationMs: ev.durationMs,
+                  averageSpeedBps: ev.averageSpeedBps,
+                },
+              ];
+            }
+            const copy = prev.slice();
+            const existing = copy[idx];
+            copy[idx] = {
+              ...existing,
+              status: ev.status,
+              indeterminate: false,
+              percent: isOk ? 100 : existing.percent,
+              currentFile: undefined,
+              currentFileBytes: undefined,
+              currentFileTotal: undefined,
+              currentFilePercent: undefined,
+              etaSeconds: undefined,
+              bytesTransferred: ev.bytesTransferred ?? existing.bytesTransferred,
+              transferredCount: ev.transferredCount ?? existing.transferredCount,
+              durationMs: ev.durationMs,
+              averageSpeedBps: ev.averageSpeedBps,
+              message: ev.message,
+              finishedAt: Date.now(),
+            };
+            return copy;
+          });
           scheduleRefresh(ev.albumId);
         }
       };
@@ -191,6 +304,10 @@ export function App() {
     },
     [notify],
   );
+
+  const handleDismissJob = useCallback((jobId: string) => {
+    setLiveJobs((prev) => prev.filter((j) => j.jobId !== jobId));
+  }, []);
 
   const openAlbum = useCallback(
     async (albumId: string) => {
@@ -433,7 +550,7 @@ export function App() {
           </div>
         </header>
 
-        <LiveJobBar jobs={liveJobs} onCancel={handleCancelJob} />
+        <LiveJobBar jobs={liveJobs} onCancel={handleCancelJob} onDismiss={handleDismissJob} />
 
         <div className="scroll-body" ref={scrollBodyRef}>
           {loading ? (
@@ -484,6 +601,8 @@ export function App() {
               albums={albums}
               nasReachable={nasReachable}
               nasError={nasError}
+              liveJobs={liveJobs}
+              onCancelJob={handleCancelJob}
               onRefresh={() => refreshAll(true)}
               onPushAlbum={handlePushAlbum}
               onPullAlbum={handlePullAlbum}

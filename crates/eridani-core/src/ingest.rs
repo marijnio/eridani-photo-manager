@@ -1,5 +1,5 @@
 use crate::config::{parse_and_validate_album_id, resolve_album_path};
-use crate::events::{global_event_hub, ServerEvent};
+use crate::events::{global_event_hub, JobLogEntry, ServerEvent};
 use crate::exif::read_exif_summary;
 use crate::models::{
     AppConfig, FileKind, IngestCandidateFile, IngestCandidatePhoto, IngestDateGroup, IngestDevice,
@@ -13,9 +13,11 @@ use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -267,6 +269,123 @@ pub async fn scan_ingest_device(
     }
 }
 
+fn format_ingest_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val >= 10.0 || idx == 0 {
+        format!("{:.0} {}", val, UNITS[idx])
+    } else {
+        format!("{:.1} {}", val, UNITS[idx])
+    }
+}
+
+enum ChunkCopyOutcome {
+    Copied,
+    Cancelled,
+}
+
+fn copy_file_with_progress(
+    src: &Path,
+    dst: &Path,
+    file_name: &str,
+    file_total: u64,
+    mtime_ms: f64,
+    cancel_flag: &AtomicBool,
+    job_id: &str,
+    album_id: &str,
+    completed_files: usize,
+    total_files: usize,
+    bytes_before: u64,
+    total_bytes: u64,
+    job_started: Instant,
+    last_emit: &mut Instant,
+) -> std::io::Result<ChunkCopyOutcome> {
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::File::create(dst)?;
+    let mut buf = vec![0u8; 1024 * 1024]; // 1 MiB chunks
+    let mut file_done = 0u64;
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            drop(writer);
+            let _ = std::fs::remove_file(dst);
+            return Ok(ChunkCopyOutcome::Cancelled);
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        file_done += n as u64;
+
+        if last_emit.elapsed() >= Duration::from_millis(150) {
+            *last_emit = Instant::now();
+            let agg_bytes = bytes_before + file_done;
+            let eff_total = total_bytes.max(agg_bytes);
+            let elapsed_f = job_started.elapsed().as_secs_f64().max(0.001);
+            let speed_f = agg_bytes as f64 / elapsed_f;
+            let eta = if eff_total > agg_bytes && speed_f > 1024.0 {
+                Some(((eff_total - agg_bytes) as f64 / speed_f).ceil() as u64)
+            } else {
+                None
+            };
+            let pct = if eff_total > 0 {
+                ((agg_bytes as f64 / eff_total as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 99.0) as u8
+            } else {
+                0
+            };
+            let cur_pct = if file_total > 0 {
+                ((file_done as f64 / file_total as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8
+            } else {
+                0
+            };
+            global_event_hub().publish(ServerEvent::JobProgress {
+                job_id: job_id.to_string(),
+                kind: "ingest".to_string(),
+                album_id: Some(album_id.to_string()),
+                status: "running".to_string(),
+                phase: Some("transferring".to_string()),
+                indeterminate: false,
+                percent: pct,
+                current_file: Some(file_name.to_string()),
+                completed: completed_files,
+                total: total_files,
+                bytes_transferred: Some(agg_bytes),
+                bytes_total: (eff_total > 0).then_some(eff_total),
+                speed_bps: (speed_f > 1.0).then_some(speed_f.round() as u64),
+                eta_seconds: eta,
+                elapsed_seconds: Some(elapsed_f.floor() as u64),
+                current_file_bytes: Some(file_done),
+                current_file_total: (file_total > 0).then_some(file_total),
+                current_file_percent: Some(cur_pct),
+                message: format!("Copying {}/{} file(s)", completed_files, total_files),
+                log_entry: None,
+            });
+        }
+    }
+
+    drop(writer);
+    let secs = (mtime_ms / 1000.0).floor().max(0.0) as u64;
+    let nsecs = (((mtime_ms % 1000.0).max(0.0)) * 1_000_000.0) as u32;
+    let sys_time = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsecs);
+    if let Ok(fh) = std::fs::OpenOptions::new().write(true).open(dst) {
+        let _ = fh.set_modified(sys_time);
+    }
+    Ok(ChunkCopyOutcome::Copied)
+}
+
 pub async fn run_ingest(
     config: &AppConfig,
     device: &IngestDevice,
@@ -291,35 +410,12 @@ pub async fn run_ingest(
 
     std::fs::create_dir_all(&dest_path)?;
 
-    let mut copied_files = 0usize;
-    let mut copied_photos = 0usize;
+    // Pre-compute total files & bytes across selected non-skipped photos
+    let mut selected_candidates: Vec<IngestCandidatePhoto> = Vec::new();
     let mut skipped_photos = 0usize;
-    let mut bytes_copied = 0u64;
-    let mut errors = Vec::new();
-    let total = request.photo_ids.len();
-    let job_id = Uuid::new_v4().to_string()[..8].to_string();
-    let hub = global_event_hub();
-    let cancel_flag = hub.register_job(&job_id);
-    let mut cancelled = false;
-
-    hub.publish(ServerEvent::JobProgress {
-        job_id: job_id.clone(),
-        kind: "ingest".to_string(),
-        album_id: Some(parsed.normalized_id.clone()),
-        status: "running".to_string(),
-        percent: 0,
-        current_file: None,
-        completed: 0,
-        total,
-        message: format!("Importing {} shot(s)...", total),
-    });
-
-    for (idx, photo_id) in request.photo_ids.iter().enumerate() {
-        if cancel_flag.load(Ordering::SeqCst) {
-            cancelled = true;
-            errors.push("Ingest cancelled by user.".to_string());
-            break;
-        }
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    for photo_id in &request.photo_ids {
         let Some(candidate) = by_id.get(photo_id) else {
             continue;
         };
@@ -327,71 +423,254 @@ pub async fn run_ingest(
             skipped_photos += 1;
             continue;
         }
-
-        let mut photo_copied_any = false;
         for f in &candidate.files {
-            let target_file = dest_path.join(&f.name);
-            if let Ok(existing) = std::fs::metadata(&target_file) {
-                if existing.len() == f.size {
-                    continue;
-                }
-            }
-            match std::fs::copy(&f.absolute_path, &target_file) {
-                Ok(_) => {
-                    let secs = (f.mtime_ms / 1000.0).floor().max(0.0) as u64;
-                    let nsecs = (((f.mtime_ms % 1000.0).max(0.0)) * 1_000_000.0) as u32;
-                    let sys_time = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsecs);
-                    if let Ok(fh) = std::fs::OpenOptions::new().write(true).open(&target_file) {
-                        let _ = fh.set_modified(sys_time);
-                    }
-                    copied_files += 1;
-                    bytes_copied += f.size;
-                    photo_copied_any = true;
-                }
-                Err(err) => {
-                    errors.push(format!("Failed to copy {}: {}", f.name, err));
-                }
-            }
+            total_files += 1;
+            total_bytes += f.size;
         }
-
-        if photo_copied_any {
-            copied_photos += 1;
-        } else {
-            skipped_photos += 1;
-        }
-
-        let done = idx + 1;
-        let pct = if total > 0 {
-            ((done as f64 / total as f64) * 100.0).round() as u8
-        } else {
-            100
-        };
-        hub.publish(ServerEvent::JobProgress {
-            job_id: job_id.clone(),
-            kind: "ingest".to_string(),
-            album_id: Some(parsed.normalized_id.clone()),
-            status: "running".to_string(),
-            percent: pct,
-            current_file: Some(candidate.stem.clone()),
-            completed: done,
-            total,
-            message: format!("Imported {}/{} shot(s)", done, total),
-        });
+        selected_candidates.push(candidate.clone());
     }
 
+    let job_id = Uuid::new_v4().to_string()[..8].to_string();
+    let job_started = Instant::now();
+    let hub = global_event_hub();
+    let cancel_flag = hub.register_job(&job_id);
+    let norm_id = parsed.normalized_id.clone();
+
+    hub.publish(ServerEvent::JobProgress {
+        job_id: job_id.clone(),
+        kind: "ingest".to_string(),
+        album_id: Some(norm_id.clone()),
+        status: "running".to_string(),
+        phase: Some("transferring".to_string()),
+        indeterminate: total_files == 0,
+        percent: 0,
+        current_file: None,
+        completed: 0,
+        total: total_files,
+        bytes_transferred: Some(0),
+        bytes_total: (total_bytes > 0).then_some(total_bytes),
+        speed_bps: None,
+        eta_seconds: None,
+        elapsed_seconds: Some(0),
+        current_file_bytes: None,
+        current_file_total: None,
+        current_file_percent: None,
+        message: format!("Importing {} file(s)...", total_files),
+        log_entry: Some(JobLogEntry::now(
+            "info",
+            None,
+            format!(
+                "Import plan: {} shot(s), {} file(s) ({})",
+                selected_candidates.len(),
+                total_files,
+                format_ingest_bytes(total_bytes)
+            ),
+            (total_bytes > 0).then_some(total_bytes),
+            None,
+            "info",
+        )),
+    });
+
+    let cancel_clone = Arc::clone(&cancel_flag);
+    let dest_owned = dest_path.clone();
+    let job_id_owned = job_id.clone();
+    let norm_owned = norm_id.clone();
+
+    let (copied_files, copied_photos, skipped_extra, bytes_copied, errors, cancelled) =
+        tokio::task::spawn_blocking(move || {
+            let mut copied_files = 0usize;
+            let mut copied_photos = 0usize;
+            let mut skipped_extra = 0usize;
+            let mut bytes_copied = 0u64;
+            let mut completed_files = 0usize;
+            let mut errors = Vec::new();
+            let mut cancelled = false;
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+            for candidate in &selected_candidates {
+                if cancel_clone.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    errors.push("Ingest cancelled by user.".to_string());
+                    break;
+                }
+
+                let mut photo_copied_any = false;
+                for f in &candidate.files {
+                    if cancel_clone.load(Ordering::SeqCst) {
+                        cancelled = true;
+                        errors.push("Ingest cancelled by user.".to_string());
+                        break;
+                    }
+                    let target_file = dest_owned.join(&f.name);
+                    if let Ok(existing) = std::fs::metadata(&target_file) {
+                        if existing.len() == f.size {
+                            completed_files += 1;
+                            bytes_copied += f.size;
+                            continue;
+                        }
+                    }
+
+                    match copy_file_with_progress(
+                        Path::new(&f.absolute_path),
+                        &target_file,
+                        &f.name,
+                        f.size,
+                        f.mtime_ms,
+                        &cancel_clone,
+                        &job_id_owned,
+                        &norm_owned,
+                        completed_files,
+                        total_files,
+                        bytes_copied,
+                        total_bytes,
+                        job_started,
+                        &mut last_emit,
+                    ) {
+                        Ok(ChunkCopyOutcome::Copied) => {
+                            copied_files += 1;
+                            completed_files += 1;
+                            bytes_copied += f.size;
+                            photo_copied_any = true;
+                            let elapsed_f = job_started.elapsed().as_secs_f64().max(0.001);
+                            let speed_f = bytes_copied as f64 / elapsed_f;
+                            let eff_total = total_bytes.max(bytes_copied);
+                            let eta = if eff_total > bytes_copied && speed_f > 1024.0 {
+                                Some(((eff_total - bytes_copied) as f64 / speed_f).ceil() as u64)
+                            } else {
+                                None
+                            };
+                            let pct = if eff_total > 0 {
+                                ((bytes_copied as f64 / eff_total as f64) * 100.0)
+                                    .round()
+                                    .clamp(0.0, 99.0) as u8
+                            } else if total_files > 0 {
+                                ((completed_files as f64 / total_files as f64) * 100.0)
+                                    .round()
+                                    .clamp(0.0, 99.0) as u8
+                            } else {
+                                99
+                            };
+                            last_emit = Instant::now();
+                            global_event_hub().publish(ServerEvent::JobProgress {
+                                job_id: job_id_owned.clone(),
+                                kind: "ingest".to_string(),
+                                album_id: Some(norm_owned.clone()),
+                                status: "running".to_string(),
+                                phase: Some("transferring".to_string()),
+                                indeterminate: false,
+                                percent: pct,
+                                current_file: Some(f.name.clone()),
+                                completed: completed_files,
+                                total: total_files,
+                                bytes_transferred: Some(bytes_copied),
+                                bytes_total: (eff_total > 0).then_some(eff_total),
+                                speed_bps: (speed_f > 1.0).then_some(speed_f.round() as u64),
+                                eta_seconds: eta,
+                                elapsed_seconds: Some(elapsed_f.floor() as u64),
+                                current_file_bytes: Some(f.size),
+                                current_file_total: Some(f.size),
+                                current_file_percent: Some(100),
+                                message: format!("Imported {}/{} file(s)", completed_files, total_files),
+                                log_entry: Some(JobLogEntry::now(
+                                    "copy",
+                                    Some(f.name.clone()),
+                                    format!("Copied {} ({})", f.name, format_ingest_bytes(f.size)),
+                                    Some(f.size),
+                                    (speed_f > 1.0).then_some(speed_f.round() as u64),
+                                    "done",
+                                )),
+                            });
+                        }
+                        Ok(ChunkCopyOutcome::Cancelled) => {
+                            cancelled = true;
+                            errors.push("Ingest cancelled by user.".to_string());
+                            break;
+                        }
+                        Err(err) => {
+                            errors.push(format!("Failed to copy {}: {}", f.name, err));
+                            global_event_hub().publish(ServerEvent::JobProgress {
+                                job_id: job_id_owned.clone(),
+                                kind: "ingest".to_string(),
+                                album_id: Some(norm_owned.clone()),
+                                status: "running".to_string(),
+                                phase: Some("transferring".to_string()),
+                                indeterminate: false,
+                                percent: 0,
+                                current_file: Some(f.name.clone()),
+                                completed: completed_files,
+                                total: total_files,
+                                bytes_transferred: Some(bytes_copied),
+                                bytes_total: (total_bytes > 0).then_some(total_bytes),
+                                speed_bps: None,
+                                eta_seconds: None,
+                                elapsed_seconds: Some(job_started.elapsed().as_secs()),
+                                current_file_bytes: None,
+                                current_file_total: Some(f.size),
+                                current_file_percent: None,
+                                message: format!("Error copying {}", f.name),
+                                log_entry: Some(JobLogEntry::now(
+                                    "error",
+                                    Some(f.name.clone()),
+                                    format!("Failed to copy {}: {}", f.name, err),
+                                    Some(f.size),
+                                    None,
+                                    "error",
+                                )),
+                            });
+                        }
+                    }
+                }
+
+                if cancelled {
+                    break;
+                }
+                if photo_copied_any {
+                    copied_photos += 1;
+                } else {
+                    skipped_extra += 1;
+                }
+            }
+
+            (
+                copied_files,
+                copied_photos,
+                skipped_extra,
+                bytes_copied,
+                errors,
+                cancelled,
+            )
+        })
+        .await?;
+
+    skipped_photos += skipped_extra;
     hub.unregister_job(&job_id);
     invalidate_nas_scan_cache();
+    let duration_ms = job_started.elapsed().as_millis() as u64;
+    let avg_speed = if duration_ms > 0 && bytes_copied > 0 {
+        Some(((bytes_copied as f64) / (duration_ms as f64 / 1000.0)).round() as u64)
+    } else {
+        None
+    };
     let finish_msg = if cancelled {
         format!("Ingest cancelled after {} photo(s).", copied_photos)
     } else {
-        format!("Imported {} photo(s) ({} files).", copied_photos, copied_files)
+        format!(
+            "Imported {} photo(s) ({} files, {}).",
+            copied_photos,
+            copied_files,
+            format_ingest_bytes(bytes_copied)
+        )
     };
     hub.publish(ServerEvent::JobFinished {
         job_id,
         kind: "ingest".to_string(),
-        album_id: Some(parsed.normalized_id.clone()),
+        album_id: Some(norm_id),
         status: if cancelled { "failed" } else { "completed" }.to_string(),
         message: finish_msg,
+        transferred_count: Some(copied_files),
+        bytes_transferred: Some(bytes_copied),
+        duration_ms: Some(duration_ms),
+        average_speed_bps: avg_speed,
     });
 
     Ok(IngestResult {

@@ -109,6 +109,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  listSyncJobs: () => apiJson<{ jobs: SyncJobResult[] }>('/api/sync/jobs'),
   previewDiff: (albumId: string, direction: 'push' | 'pull') =>
     apiJson<SyncDiffResult>('/api/sync/diff', {
       method: 'POST',

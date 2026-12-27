@@ -1,5 +1,5 @@
 use crate::config::{parse_and_validate_album_id, resolve_album_path};
-use crate::events::{global_event_hub, ServerEvent};
+use crate::events::{global_event_hub, JobLogEntry, ServerEvent};
 use crate::models::{
     AppConfig, NasConnectionStatus, NasMode, SyncAction, SyncDiffItem, SyncDiffResult,
     SyncDirection, SyncJobAction, SyncJobResult, SyncJobStatus,
@@ -12,12 +12,12 @@ use crate::thumbnails::warm_album_offline_covers;
 use anyhow::Result;
 use chrono::Utc;
 use regex::Regex;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -203,8 +203,12 @@ pub async fn test_nas_connection(config: &AppConfig) -> NasConnectionStatus {
 }
 
 pub fn parse_rsync_itemized_output(stdout: &str, direction: SyncDirection) -> Vec<SyncDiffItem> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^([<>ch.*][fdLDS][.+a-zA-Z?]{7,9})\s+(.+)$").unwrap());
+    static RE_WITH_SIZE: OnceLock<Regex> = OnceLock::new();
+    static RE_LEGACY: OnceLock<Regex> = OnceLock::new();
+    let re_with_size = RE_WITH_SIZE
+        .get_or_init(|| Regex::new(r"^([<>ch.*][fdLDS][.+a-zA-Z?]{7,9})\s+(\d+)\s+(.+)$").unwrap());
+    let re_legacy =
+        RE_LEGACY.get_or_init(|| Regex::new(r"^([<>ch.*][fdLDS][.+a-zA-Z?]{7,9})\s+(.+)$").unwrap());
     let mut items = Vec::new();
 
     for raw_line in stdout.lines() {
@@ -224,11 +228,15 @@ pub fn parse_rsync_itemized_output(stdout: &str, direction: SyncDirection) -> Ve
             }
             continue;
         }
-        let Some(cap) = re.captures(line) else {
+        let (code, size_bytes, rel_path) = if let Some(cap) = re_with_size.captures(line) {
+            let size = cap[2].parse::<u64>().ok();
+            (cap[1].to_string(), size, cap[3].trim().to_string())
+        } else if let Some(cap) = re_legacy.captures(line) {
+            (cap[1].to_string(), None, cap[2].trim().to_string())
+        } else {
             continue;
         };
-        let code = &cap[1];
-        let rel_path = cap[2].trim();
+
         if code.as_bytes().get(1) != Some(&b'f') {
             continue;
         }
@@ -247,10 +255,10 @@ pub fn parse_rsync_itemized_output(stdout: &str, direction: SyncDirection) -> Ve
             }
         };
         items.push(SyncDiffItem {
-            relative_path: rel_path.to_string(),
+            relative_path: rel_path,
             action,
-            itemize_code: code.to_string(),
-            size_bytes: None,
+            itemize_code: code,
+            size_bytes,
         });
     }
 
@@ -344,16 +352,71 @@ async fn ensure_destination_directory(
     ensure_ssh_dir(config, &remote_dir).await
 }
 
+pub const RSYNC_OUT_FORMAT_ARG: &str = "--out-format=%i %l %n";
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val >= 10.0 || idx == 0 {
+        format!("{:.0} {}", val, UNITS[idx])
+    } else {
+        format!("{:.1} {}", val, UNITS[idx])
+    }
+}
+
+fn action_to_str(action: SyncAction) -> &'static str {
+    match action {
+        SyncAction::Upload => "upload",
+        SyncAction::Update => "update",
+        SyncAction::Delete => "delete",
+        SyncAction::Download => "download",
+        SyncAction::Unchanged => "info",
+    }
+}
+
+fn action_verb(action: SyncAction) -> &'static str {
+    match action {
+        SyncAction::Upload => "Uploaded",
+        SyncAction::Update => "Updated",
+        SyncAction::Delete => "Deleted",
+        SyncAction::Download => "Downloaded",
+        SyncAction::Unchanged => "Checked",
+    }
+}
+
 pub async fn preview_album_sync(
     config: &AppConfig,
     album_id: &str,
     direction: SyncDirection,
     use_checksum: bool,
 ) -> Result<SyncDiffResult> {
+    preview_album_sync_cancellable(config, album_id, direction, use_checksum, None, Duration::from_secs(30)).await
+}
+
+pub async fn preview_album_sync_cancellable(
+    config: &AppConfig,
+    album_id: &str,
+    direction: SyncDirection,
+    use_checksum: bool,
+    cancel_flag: Option<&AtomicBool>,
+    timeout: Duration,
+) -> Result<SyncDiffResult> {
     let parsed = parse_and_validate_album_id(album_id)?;
     let (src, dst, extra_args) = build_rsync_endpoints(config, &parsed.normalized_id, direction)?;
 
-    let mut args = vec!["-a".to_string(), "-i".to_string(), "--dry-run".to_string()];
+    let mut args = vec![
+        "-a".to_string(),
+        RSYNC_OUT_FORMAT_ARG.to_string(),
+        "--dry-run".to_string(),
+    ];
     if use_checksum {
         args.push("--checksum".to_string());
     }
@@ -365,11 +428,56 @@ pub async fn preview_album_sync(
     args.push(dst);
 
     let command_preview = format!("rsync {}", args.join(" "));
-    let out = tokio::time::timeout(
-        Duration::from_secs(30),
-        Command::new("rsync").args(&args).output(),
-    )
-    .await??;
+    let out = if let Some(flag) = cancel_flag {
+        let mut child = Command::new("rsync")
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdout_handle = child.stdout.take();
+        let stderr_handle = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stdout_handle {
+                let _ = r.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr_handle {
+                let _ = r.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let deadline = Instant::now() + timeout;
+        let mut poll = tokio::time::interval(Duration::from_millis(200));
+        let status = loop {
+            if flag.load(Ordering::SeqCst) {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                anyhow::bail!("Cancelled by user");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                anyhow::bail!("rsync dry-run timed out after {}s", timeout.as_secs());
+            }
+            tokio::select! {
+                res = child.wait() => break res?,
+                _ = poll.tick() => {}
+            }
+        };
+        let stdout = stdout_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.unwrap_or_default();
+        std::process::Output {
+            status,
+            stdout,
+            stderr,
+        }
+    } else {
+        tokio::time::timeout(timeout, Command::new("rsync").args(&args).output()).await??
+    };
 
     if !out.status.success() {
         if config.nas_mode == NasMode::Local {
@@ -400,7 +508,7 @@ pub async fn preview_album_sync(
                             relative_path: name,
                             action,
                             itemize_code: code.to_string(),
-                            size_bytes: None,
+                            size_bytes: e.metadata().ok().map(|m| m.len()),
                         });
                     } else if ft.is_dir() && is_raw_subfolder(&name) {
                         if let Ok(raw_entries) = std::fs::read_dir(e.path()) {
@@ -416,7 +524,7 @@ pub async fn preview_album_sync(
                                     relative_path: format!("{}/{}", name, rname),
                                     action,
                                     itemize_code: code.to_string(),
-                                    size_bytes: None,
+                                    size_bytes: re.metadata().ok().map(|m| m.len()),
                                 });
                             }
                         }
@@ -426,16 +534,25 @@ pub async fn preview_album_sync(
             items.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
             let raw_output = items
                 .iter()
-                .map(|i| format!("{} {}", i.itemize_code, i.relative_path))
+                .map(|i| {
+                    format!(
+                        "{} {} {}",
+                        i.itemize_code,
+                        i.size_bytes.unwrap_or(0),
+                        i.relative_path
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             let total_changes = items.len();
+            let total_bytes: u64 = items.iter().filter_map(|i| i.size_bytes).sum();
             return Ok(SyncDiffResult {
                 album_id: parsed.normalized_id,
                 direction,
                 command_preview,
                 items,
                 total_changes,
+                total_bytes,
                 raw_output,
             });
         }
@@ -448,55 +565,522 @@ pub async fn preview_album_sync(
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let items = parse_rsync_itemized_output(&stdout, direction);
     let total_changes = items.len();
+    let total_bytes: u64 = items.iter().filter_map(|i| i.size_bytes).sum();
     Ok(SyncDiffResult {
         album_id: parsed.normalized_id,
         direction,
         command_preview,
         items,
         total_changes,
+        total_bytes,
         raw_output: stdout.trim().to_string(),
     })
 }
 
-async fn rsync_supports_progress2() -> bool {
-    static SUPPORTS: OnceLock<bool> = OnceLock::new();
-    if let Some(&v) = SUPPORTS.get() {
-        return v;
+pub async fn run_rsync_dry_run_preflight(args_no_dry_run: &[String], direction: SyncDirection) -> (usize, u64) {
+    let mut preflight_args = Vec::with_capacity(args_no_dry_run.len() + 1);
+    preflight_args.push("--dry-run".to_string());
+    for arg in args_no_dry_run {
+        if arg == "--progress" || arg == "-P" || arg == "--info=progress2" {
+            continue;
+        }
+        preflight_args.push(arg.clone());
     }
-    let detected = match tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new("rsync").arg("--version").output(),
+    match tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new("rsync").args(&preflight_args).output(),
     )
     .await
     {
-        Ok(Ok(out)) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if text.to_ascii_lowercase().contains("openrsync") {
-                false
-            } else {
-                static VER_RE: OnceLock<Regex> = OnceLock::new();
-                let re = VER_RE.get_or_init(|| Regex::new(r"version\s+(\d+)\.(\d+)").unwrap());
-                if let Some(cap) = re.captures(&text) {
-                    let maj: u32 = cap[1].parse().unwrap_or(0);
-                    let min: u32 = cap[2].parse().unwrap_or(0);
-                    maj > 3 || (maj == 3 && min >= 1)
-                } else {
-                    false
-                }
-            }
+        Ok(Ok(out)) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let items = parse_rsync_itemized_output(&stdout, direction);
+            let files = items.iter().filter(|i| i.action != SyncAction::Delete).count();
+            let bytes: u64 = items
+                .iter()
+                .filter(|i| i.action != SyncAction::Delete)
+                .filter_map(|i| i.size_bytes)
+                .sum();
+            (files, bytes)
         }
-        _ => false,
-    };
-    let _ = SUPPORTS.set(detected);
-    detected
+        _ => (0, 0),
+    }
 }
 
-fn parse_progress2_percent(line: &str) -> Option<u8> {
-    static PCT_RE: OnceLock<Regex> = OnceLock::new();
-    let re = PCT_RE.get_or_init(|| Regex::new(r"\b(\d{1,3})%").unwrap());
-    let cap = re.captures_iter(line).last()?;
-    let val: u8 = cap[1].parse().ok()?;
-    Some(val.min(100))
+#[derive(Debug, Clone, PartialEq)]
+pub struct RsyncProgressChunk {
+    pub bytes_done: u64,
+    pub file_percent: u8,
+    pub speed_bps: u64,
+    pub is_file_complete: bool,
+    pub to_check_remaining: Option<usize>,
+    pub to_check_total: Option<usize>,
+}
+
+pub fn parse_rsync_progress_line(line: &str) -> Option<RsyncProgressChunk> {
+    static PROG_RE: OnceLock<Regex> = OnceLock::new();
+    static CHECK_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PROG_RE.get_or_init(|| {
+        Regex::new(r"^\s*([\d,]+)\s+(\d{1,3})%\s+([\d.]+)\s*([kKMGT]?B/s)\s+\d+:\d{2}:\d{2}(.*)$")
+            .unwrap()
+    });
+    let check_re =
+        CHECK_RE.get_or_init(|| Regex::new(r"to-ch(?:eck|k)=(\d+)/(\d+)").unwrap());
+
+    let cap = re.captures(line)?;
+    let bytes_str = cap[1].replace(',', "");
+    let bytes_done = bytes_str.parse::<u64>().ok()?;
+    let file_percent = cap[2].parse::<u8>().ok()?.min(100);
+    let speed_val = cap[3].parse::<f64>().ok()?;
+    let unit = cap[4].to_ascii_lowercase();
+    let mult = match unit.as_str() {
+        "b/s" => 1.0,
+        "kb/s" => 1024.0,
+        "mb/s" => 1024.0 * 1024.0,
+        "gb/s" => 1024.0 * 1024.0 * 1024.0,
+        "tb/s" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => 1.0,
+    };
+    let speed_bps = (speed_val * mult).round().max(0.0) as u64;
+    let trail = &cap[5];
+    let is_file_complete = trail.contains("xfer#") || trail.contains("xfr#");
+    let (to_check_remaining, to_check_total) = if let Some(cc) = check_re.captures(trail) {
+        (cc[1].parse::<usize>().ok(), cc[2].parse::<usize>().ok())
+    } else {
+        (None, None)
+    };
+
+    Some(RsyncProgressChunk {
+        bytes_done,
+        file_percent,
+        speed_bps,
+        is_file_complete,
+        to_check_remaining,
+        to_check_total,
+    })
+}
+
+pub struct RsyncTransferOptions<'a> {
+    pub args: Vec<String>,
+    pub direction: SyncDirection,
+    pub job_id: &'a str,
+    pub kind: &'a str,
+    pub album_id: Option<&'a str>,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub preflight_files: usize,
+    pub preflight_bytes: u64,
+    pub percent_range: (u8, u8),
+    pub job_started: Instant,
+    pub timeout: Duration,
+}
+
+pub struct RsyncTransferResult {
+    pub items: Vec<SyncDiffItem>,
+    pub transferred_count: usize,
+    pub bytes_transferred: u64,
+    pub output: String,
+}
+
+struct ActiveRsyncFile {
+    path: String,
+    action: SyncAction,
+    total_bytes: u64,
+    transferred_bytes: u64,
+    last_speed_bps: u64,
+}
+
+pub async fn run_rsync_transfer(opts: RsyncTransferOptions<'_>) -> Result<RsyncTransferResult> {
+    let hub = global_event_hub();
+    let mut child = Command::new("rsync")
+        .args(&opts.args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_handle = child.stdout.take();
+    let stderr_handle = child.stderr.take().map(BufReader::new);
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(mut reader) = stderr_handle {
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line).await {
+                if n == 0 {
+                    break;
+                }
+                buf.push_str(&line);
+                line.clear();
+            }
+        }
+        buf
+    });
+
+    let mut stdout_lines = Vec::new();
+    let mut completed_files = 0usize;
+    let mut completed_bytes = 0u64;
+    let mut active_file: Option<ActiveRsyncFile> = None;
+    let mut fallback_total_files = opts.preflight_files;
+    let mut ema_speed_bps: Option<f64> = None;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let transfer_started = Instant::now();
+    let deadline = transfer_started + opts.timeout;
+    let mut poll = tokio::time::interval(Duration::from_millis(200));
+
+    let map_percent = |fraction: f64| -> u8 {
+        let (lo, hi) = opts.percent_range;
+        let span = hi.saturating_sub(lo) as f64;
+        let clamped = fraction.clamp(0.0, 1.0);
+        (lo as f64 + clamped * span).round().clamp(0.0, 100.0) as u8
+    };
+
+    let emit_state = |completed_files: usize,
+                      completed_bytes: u64,
+                      fallback_total_files: usize,
+                      active: &Option<ActiveRsyncFile>,
+                      ema_speed_bps: Option<f64>,
+                      log_entry: Option<JobLogEntry>| {
+        let active_bytes = active.as_ref().map(|f| f.transferred_bytes).unwrap_or(0);
+        let aggregate_bytes = completed_bytes + active_bytes;
+        let effective_total_bytes = opts.preflight_bytes.max(aggregate_bytes);
+        let total_files = fallback_total_files.max(completed_files + usize::from(active.is_some()));
+
+        let elapsed_secs_f = transfer_started.elapsed().as_secs_f64().max(0.001);
+        let job_elapsed_secs = opts.job_started.elapsed().as_secs();
+        let rolling_speed = aggregate_bytes as f64 / elapsed_secs_f;
+        let speed_f = ema_speed_bps.unwrap_or(rolling_speed);
+        let speed_bps = if speed_f > 1.0 {
+            Some(speed_f.round() as u64)
+        } else {
+            None
+        };
+
+        let indeterminate = effective_total_bytes == 0 && total_files == 0;
+        let fraction = if opts.preflight_bytes > 0 {
+            aggregate_bytes as f64 / effective_total_bytes.max(1) as f64
+        } else if total_files > 0 {
+            completed_files as f64 / total_files as f64
+        } else {
+            0.0
+        };
+        let percent = if indeterminate {
+            opts.percent_range.0
+        } else {
+            map_percent(fraction)
+        };
+
+        let eta_seconds = if opts.preflight_bytes > aggregate_bytes && speed_f > 1024.0 {
+            let remaining = (opts.preflight_bytes - aggregate_bytes) as f64;
+            Some((remaining / speed_f).ceil() as u64)
+        } else {
+            None
+        };
+
+        let (current_file, cur_bytes, cur_total, cur_pct) = match active {
+            Some(f) => {
+                let pct = if f.total_bytes > 0 {
+                    ((f.transferred_bytes as f64 / f.total_bytes as f64) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u8
+                } else {
+                    0
+                };
+                (
+                    Some(f.path.clone()),
+                    Some(f.transferred_bytes),
+                    (f.total_bytes > 0).then_some(f.total_bytes),
+                    Some(pct),
+                )
+            }
+            None => (None, None, None, None),
+        };
+
+        let verb = match opts.direction {
+            SyncDirection::Push => "Syncing",
+            SyncDirection::Pull => "Pulling",
+        };
+        let message = if total_files > 0 {
+            format!("{} {}/{} file(s)", verb, completed_files, total_files)
+        } else {
+            format!("{} {} file(s)...", verb, completed_files)
+        };
+
+        hub.publish(ServerEvent::JobProgress {
+            job_id: opts.job_id.to_string(),
+            kind: opts.kind.to_string(),
+            album_id: opts.album_id.map(|s| s.to_string()),
+            status: "running".to_string(),
+            phase: Some("transferring".to_string()),
+            indeterminate,
+            percent,
+            current_file,
+            completed: completed_files,
+            total: total_files,
+            bytes_transferred: Some(aggregate_bytes),
+            bytes_total: (effective_total_bytes > 0).then_some(effective_total_bytes),
+            speed_bps,
+            eta_seconds,
+            elapsed_seconds: Some(job_elapsed_secs),
+            current_file_bytes: cur_bytes,
+            current_file_total: cur_total,
+            current_file_percent: cur_pct,
+            message,
+            log_entry,
+        });
+    };
+
+    let finalize_active = |active_file: &mut Option<ActiveRsyncFile>,
+                           completed_files: &mut usize,
+                           completed_bytes: &mut u64,
+                           fallback_total_files: usize,
+                           ema_speed_bps: Option<f64>,
+                           last_emit: &mut Instant| {
+        if let Some(f) = active_file.take() {
+            let final_size = f.total_bytes.max(f.transferred_bytes);
+            *completed_files += 1;
+            *completed_bytes += final_size;
+            let spd = if f.last_speed_bps > 0 {
+                Some(f.last_speed_bps)
+            } else {
+                ema_speed_bps.map(|v| v.round() as u64)
+            };
+            let entry = JobLogEntry::now(
+                action_to_str(f.action),
+                Some(f.path.clone()),
+                format!("{} {} ({})", action_verb(f.action), f.path, format_bytes_human(final_size)),
+                Some(final_size),
+                spd,
+                "done",
+            );
+            *last_emit = Instant::now();
+            emit_state(
+                *completed_files,
+                *completed_bytes,
+                fallback_total_files,
+                active_file,
+                ema_speed_bps,
+                Some(entry),
+            );
+        }
+    };
+
+    let cancelled = if let Some(mut reader) = stdout_handle {
+        let mut raw_buf = vec![0u8; 4096];
+        let mut pending = Vec::<u8>::new();
+        let mut was_cancelled = false;
+
+        let process_record = |record: &str,
+                              stdout_lines: &mut Vec<String>,
+                              active_file: &mut Option<ActiveRsyncFile>,
+                              completed_files: &mut usize,
+                              completed_bytes: &mut u64,
+                              fallback_total_files: &mut usize,
+                              ema_speed_bps: &mut Option<f64>,
+                              last_emit: &mut Instant| {
+            let trimmed = record.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(chunk) = parse_rsync_progress_line(trimmed) {
+                if let Some(to_check_total) = chunk.to_check_total {
+                    if *fallback_total_files == 0 && to_check_total > 0 {
+                        *fallback_total_files = to_check_total;
+                    }
+                }
+                if chunk.speed_bps > 0 {
+                    *ema_speed_bps = Some(match *ema_speed_bps {
+                        Some(prev) => 0.35 * (chunk.speed_bps as f64) + 0.65 * prev,
+                        None => chunk.speed_bps as f64,
+                    });
+                }
+                if let Some(ref mut f) = active_file {
+                    f.transferred_bytes = chunk.bytes_done;
+                    f.last_speed_bps = chunk.speed_bps;
+                    if chunk.file_percent == 100 && f.total_bytes == 0 {
+                        f.total_bytes = chunk.bytes_done;
+                    }
+                }
+                if chunk.is_file_complete {
+                    finalize_active(
+                        active_file,
+                        completed_files,
+                        completed_bytes,
+                        *fallback_total_files,
+                        *ema_speed_bps,
+                        last_emit,
+                    );
+                } else if last_emit.elapsed() >= Duration::from_millis(150) {
+                    *last_emit = Instant::now();
+                    emit_state(
+                        *completed_files,
+                        *completed_bytes,
+                        *fallback_total_files,
+                        active_file,
+                        *ema_speed_bps,
+                        None,
+                    );
+                }
+                return;
+            }
+
+            stdout_lines.push(trimmed.to_string());
+            let parsed = parse_rsync_itemized_output(trimmed, opts.direction);
+            if let Some(item) = parsed.into_iter().next() {
+                if item.action == SyncAction::Delete {
+                    let entry = JobLogEntry::now(
+                        "delete",
+                        Some(item.relative_path.clone()),
+                        format!("Deleted {}", item.relative_path),
+                        item.size_bytes,
+                        None,
+                        "done",
+                    );
+                    *last_emit = Instant::now();
+                    emit_state(
+                        *completed_files,
+                        *completed_bytes,
+                        *fallback_total_files,
+                        active_file,
+                        *ema_speed_bps,
+                        Some(entry),
+                    );
+                } else {
+                    if active_file.is_some() {
+                        finalize_active(
+                            active_file,
+                            completed_files,
+                            completed_bytes,
+                            *fallback_total_files,
+                            *ema_speed_bps,
+                            last_emit,
+                        );
+                    }
+                    *active_file = Some(ActiveRsyncFile {
+                        path: item.relative_path,
+                        action: item.action,
+                        total_bytes: item.size_bytes.unwrap_or(0),
+                        transferred_bytes: 0,
+                        last_speed_bps: 0,
+                    });
+                    *last_emit = Instant::now();
+                    emit_state(
+                        *completed_files,
+                        *completed_bytes,
+                        *fallback_total_files,
+                        active_file,
+                        *ema_speed_bps,
+                        None,
+                    );
+                }
+            }
+        };
+
+        loop {
+            if opts.cancel_flag.load(Ordering::SeqCst) {
+                was_cancelled = true;
+                let _ = child.kill().await;
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill().await;
+                anyhow::bail!("rsync timed out after {}s", opts.timeout.as_secs());
+            }
+            tokio::select! {
+                read_res = reader.read(&mut raw_buf) => {
+                    match read_res {
+                        Ok(0) => {
+                            if !pending.is_empty() {
+                                let rec = String::from_utf8_lossy(&pending).into_owned();
+                                pending.clear();
+                                process_record(
+                                    &rec,
+                                    &mut stdout_lines,
+                                    &mut active_file,
+                                    &mut completed_files,
+                                    &mut completed_bytes,
+                                    &mut fallback_total_files,
+                                    &mut ema_speed_bps,
+                                    &mut last_emit,
+                                );
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            for &b in &raw_buf[..n] {
+                                if b == b'\r' || b == b'\n' {
+                                    if !pending.is_empty() {
+                                        let rec = String::from_utf8_lossy(&pending).into_owned();
+                                        pending.clear();
+                                        process_record(
+                                            &rec,
+                                            &mut stdout_lines,
+                                            &mut active_file,
+                                            &mut completed_files,
+                                            &mut completed_bytes,
+                                            &mut fallback_total_files,
+                                            &mut ema_speed_bps,
+                                            &mut last_emit,
+                                        );
+                                    }
+                                } else {
+                                    pending.push(b);
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                _ = poll.tick() => {}
+            }
+        }
+        if !was_cancelled && active_file.is_some() {
+            finalize_active(
+                &mut active_file,
+                &mut completed_files,
+                &mut completed_bytes,
+                fallback_total_files,
+                ema_speed_bps,
+                &mut last_emit,
+            );
+        }
+        was_cancelled
+    } else {
+        false
+    };
+
+    let status = child.wait().await?;
+    let stderr = stderr_task.await.unwrap_or_default();
+
+    if cancelled {
+        anyhow::bail!("Cancelled by user");
+    }
+    if !status.success() {
+        anyhow::bail!("rsync failed: {}", stderr.trim());
+    }
+
+    let stdout = stdout_lines.join("\n");
+    let items = parse_rsync_itemized_output(&stdout, opts.direction);
+    let transferred_count = items
+        .iter()
+        .filter(|i| i.action != SyncAction::Delete)
+        .count();
+    let parsed_bytes: u64 = items
+        .iter()
+        .filter(|i| i.action != SyncAction::Delete)
+        .filter_map(|i| i.size_bytes)
+        .sum();
+    let bytes_transferred = completed_bytes.max(parsed_bytes);
+    let combined = [stdout.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Ok(RsyncTransferResult {
+        items,
+        transferred_count,
+        bytes_transferred,
+        output: combined,
+    })
 }
 
 pub async fn run_album_sync(
@@ -509,6 +1093,7 @@ pub async fn run_album_sync(
         .unwrap_or_else(|_| album_id.to_string());
     let job_id = Uuid::new_v4().to_string()[..8].to_string();
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let job_started = Instant::now();
     let hub = global_event_hub();
     let cancel_flag = hub.register_job(&job_id);
     let kind_str = match direction {
@@ -528,10 +1113,9 @@ pub async fn run_album_sync(
         finished_at: None,
         transferred_count: 0,
         bytes_transferred: 0,
-        message: match direction {
-            SyncDirection::Push => "Syncing album to NAS...".to_string(),
-            SyncDirection::Pull => "Pulling album to Mac...".to_string(),
-        },
+        duration_ms: None,
+        average_speed_bps: None,
+        message: "Calculating transfer plan...".to_string(),
         output: String::new(),
     };
 
@@ -540,21 +1124,130 @@ pub async fn run_album_sync(
         kind: kind_str.to_string(),
         album_id: Some(normalized.clone()),
         status: "running".to_string(),
+        phase: Some("scanning".to_string()),
+        indeterminate: true,
         percent: 0,
         current_file: None,
         completed: 0,
         total: 0,
-        message: job.message.clone(),
+        bytes_transferred: Some(0),
+        bytes_total: None,
+        speed_bps: None,
+        eta_seconds: None,
+        elapsed_seconds: Some(0),
+        current_file_bytes: None,
+        current_file_total: None,
+        current_file_percent: None,
+        message: "Calculating transfer plan...".to_string(),
+        log_entry: Some(JobLogEntry::now(
+            "info",
+            None,
+            format!(
+                "Preparing {} for {}...",
+                match direction {
+                    SyncDirection::Push => "upload to NAS",
+                    SyncDirection::Pull => "download to Mac",
+                },
+                normalized
+            ),
+            None,
+            None,
+            "info",
+        )),
     });
 
-    let result: Result<(usize, String)> = async {
+    let result: Result<RsyncTransferResult> = async {
         ensure_destination_directory(config, &normalized, direction).await?;
-        let (src, dst, extra_args) = build_rsync_endpoints(config, &normalized, direction)?;
-        let use_progress2 = rsync_supports_progress2().await;
-        let mut args = vec!["-a".to_string(), "-i".to_string()];
-        if use_progress2 {
-            args.push("--info=progress2".to_string());
+        if cancel_flag.load(Ordering::SeqCst) {
+            anyhow::bail!("Cancelled by user");
         }
+
+        // Phase 1: Dry-run preflight to discover exact file count & total bytes
+        let (preflight_files, preflight_bytes) = match preview_album_sync_cancellable(
+            config,
+            &normalized,
+            direction,
+            false,
+            Some(&cancel_flag),
+            Duration::from_secs(30),
+        )
+        .await
+        {
+            Ok(diff) => {
+                let files = diff
+                    .items
+                    .iter()
+                    .filter(|i| i.action != SyncAction::Delete)
+                    .count();
+                (files, diff.total_bytes)
+            }
+            Err(err) if err.to_string().contains("Cancelled by user") => {
+                return Err(err);
+            }
+            Err(_) => (0, 0),
+        };
+
+        let plan_detail = if preflight_files > 0 {
+            format!(
+                "Transfer plan: {} file{} ({})",
+                preflight_files,
+                if preflight_files == 1 { "" } else { "s" },
+                format_bytes_human(preflight_bytes)
+            )
+        } else {
+            "Transfer plan calculated — starting rsync...".to_string()
+        };
+
+        hub.publish(ServerEvent::JobProgress {
+            job_id: job_id.clone(),
+            kind: kind_str.to_string(),
+            album_id: Some(normalized.clone()),
+            status: "running".to_string(),
+            phase: Some("transferring".to_string()),
+            indeterminate: preflight_files == 0 && preflight_bytes == 0,
+            percent: 0,
+            current_file: None,
+            completed: 0,
+            total: preflight_files,
+            bytes_transferred: Some(0),
+            bytes_total: (preflight_bytes > 0).then_some(preflight_bytes),
+            speed_bps: None,
+            eta_seconds: None,
+            elapsed_seconds: Some(job_started.elapsed().as_secs()),
+            current_file_bytes: None,
+            current_file_total: None,
+            current_file_percent: None,
+            message: if preflight_files > 0 {
+                format!(
+                    "{} 0/{} file(s)",
+                    match direction {
+                        SyncDirection::Push => "Syncing",
+                        SyncDirection::Pull => "Pulling",
+                    },
+                    preflight_files
+                )
+            } else {
+                match direction {
+                    SyncDirection::Push => "Syncing album to NAS...".to_string(),
+                    SyncDirection::Pull => "Pulling album to Mac...".to_string(),
+                }
+            },
+            log_entry: Some(JobLogEntry::now(
+                "info",
+                None,
+                plan_detail,
+                (preflight_bytes > 0).then_some(preflight_bytes),
+                None,
+                "info",
+            )),
+        });
+
+        let (src, dst, extra_args) = build_rsync_endpoints(config, &normalized, direction)?;
+        let mut args = vec![
+            "-a".to_string(),
+            RSYNC_OUT_FORMAT_ARG.to_string(),
+            "--progress".to_string(),
+        ];
         for ex in COMMON_EXCLUDES {
             args.push((*ex).to_string());
         }
@@ -562,137 +1255,57 @@ pub async fn run_album_sync(
         args.push(src);
         args.push(dst);
 
-        let mut child = Command::new("rsync")
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        let stdout_handle = child.stdout.take().map(BufReader::new);
-        let stderr_handle = child.stderr.take().map(BufReader::new);
-
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = String::new();
-            if let Some(mut reader) = stderr_handle {
-                let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line).await {
-                    if n == 0 {
-                        break;
-                    }
-                    buf.push_str(&line);
-                    line.clear();
-                }
-            }
-            buf
-        });
-
-        let mut stdout_lines = Vec::new();
-        let mut itemized_count = 0usize;
-        let mut last_percent = 0u8;
-        let mut last_emit = Instant::now() - Duration::from_secs(1);
-        let mut poll = tokio::time::interval(Duration::from_millis(200));
-
-        let cancelled = if let Some(mut reader) = stdout_handle {
-            let mut line = String::new();
-            let mut was_cancelled = false;
-            let deadline = Instant::now() + Duration::from_secs(600);
-            loop {
-                if cancel_flag.load(Ordering::SeqCst) {
-                    was_cancelled = true;
-                    let _ = child.kill().await;
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    let _ = child.kill().await;
-                    anyhow::bail!("rsync timed out after 600s");
-                }
-                tokio::select! {
-                    read_res = reader.read_line(&mut line) => {
-                        match read_res {
-                            Ok(0) => break,
-                            Ok(_) => {
-                                let trimmed = line.trim().to_string();
-                                if !trimmed.is_empty() {
-                                    if let Some(pct) = parse_progress2_percent(&trimmed) {
-                                        last_percent = pct;
-                                    } else {
-                                        if let Some(first_tok) = trimmed.split_whitespace().next() {
-                                            if (7..=12).contains(&first_tok.len())
-                                                && (first_tok.starts_with('<')
-                                                    || first_tok.starts_with('>')
-                                                    || first_tok.starts_with('c'))
-                                            {
-                                                itemized_count += 1;
-                                            }
-                                        }
-                                        stdout_lines.push(trimmed.clone());
-                                    }
-                                    if last_emit.elapsed() >= Duration::from_millis(120) {
-                                        last_emit = Instant::now();
-                                        let current = trimmed.split_whitespace().last().map(|s| s.to_string());
-                                        hub.publish(ServerEvent::JobProgress {
-                                            job_id: job_id.clone(),
-                                            kind: kind_str.to_string(),
-                                            album_id: Some(normalized.clone()),
-                                            status: "running".to_string(),
-                                            percent: last_percent,
-                                            current_file: current,
-                                            completed: itemized_count,
-                                            total: 0,
-                                            message: format!("Synced {} item(s)...", itemized_count),
-                                        });
-                                    }
-                                }
-                                line.clear();
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    _ = poll.tick() => {}
-                }
-            }
-            was_cancelled
-        } else {
-            false
-        };
-
-        let status = child.wait().await?;
-        let stderr = stderr_task.await.unwrap_or_default();
-
-        if cancelled {
-            anyhow::bail!("Cancelled by user");
-        }
-        if !status.success() {
-            anyhow::bail!("rsync failed: {}", stderr.trim());
-        }
-
-        let stdout = stdout_lines.join("\n");
-        let items = parse_rsync_itemized_output(&stdout, direction);
-        let combined = [stdout.trim(), stderr.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok((items.len(), combined))
+        run_rsync_transfer(RsyncTransferOptions {
+            args,
+            direction,
+            job_id: &job_id,
+            kind: kind_str,
+            album_id: Some(&normalized),
+            cancel_flag: Arc::clone(&cancel_flag),
+            preflight_files,
+            preflight_bytes,
+            percent_range: (0, 99),
+            job_started,
+            timeout: Duration::from_secs(600),
+        })
+        .await
     }
     .await;
 
     hub.unregister_job(&job_id);
     invalidate_nas_scan_cache();
 
+    let duration_ms = job_started.elapsed().as_millis() as u64;
+    job.duration_ms = Some(duration_ms);
     job.finished_at = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     match result {
-        Ok((count, output)) => {
+        Ok(res) => {
             job.status = SyncJobStatus::Completed;
-            job.transferred_count = count;
-            job.output = output;
-            job.message = if count == 0 {
+            job.transferred_count = res.transferred_count;
+            job.bytes_transferred = res.bytes_transferred;
+            job.average_speed_bps = if duration_ms > 0 && res.bytes_transferred > 0 {
+                Some(((res.bytes_transferred as f64) / (duration_ms as f64 / 1000.0)).round() as u64)
+            } else {
+                None
+            };
+            job.output = res.output;
+            job.message = if res.transferred_count == 0 {
                 "Already up to date.".to_string()
             } else {
-                let s = if count == 1 { "" } else { "s" };
+                let s = if res.transferred_count == 1 { "" } else { "s" };
                 match direction {
-                    SyncDirection::Push => format!("Synced {} file{} to NAS.", count, s),
-                    SyncDirection::Pull => format!("Pulled {} file{} to Mac.", count, s),
+                    SyncDirection::Push => format!(
+                        "Synced {} file{} ({}) to NAS.",
+                        res.transferred_count,
+                        s,
+                        format_bytes_human(res.bytes_transferred)
+                    ),
+                    SyncDirection::Pull => format!(
+                        "Pulled {} file{} ({}) to Mac.",
+                        res.transferred_count,
+                        s,
+                        format_bytes_human(res.bytes_transferred)
+                    ),
                 }
             };
         }
@@ -713,6 +1326,10 @@ pub async fn run_album_sync(
         }
         .to_string(),
         message: job.message.clone(),
+        transferred_count: Some(job.transferred_count),
+        bytes_transferred: Some(job.bytes_transferred),
+        duration_ms: job.duration_ms,
+        average_speed_bps: job.average_speed_bps,
     });
     record_job(&job);
     job
@@ -726,8 +1343,11 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
         .unwrap_or_else(|| album_id.to_string());
     let job_id = Uuid::new_v4().to_string()[..8].to_string();
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let job_started = Instant::now();
+    let hub = global_event_hub();
+    let cancel_flag = hub.register_job(&job_id);
     let mut job = SyncJobResult {
-        job_id,
+        job_id: job_id.clone(),
         album_id: normalized.clone(),
         action: SyncJobAction::Offload,
         status: SyncJobStatus::Running,
@@ -735,6 +1355,8 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
         finished_at: None,
         transferred_count: 0,
         bytes_transferred: 0,
+        duration_ms: None,
+        average_speed_bps: None,
         message: "Verifying checksums against NAS before offloading...".to_string(),
         output: String::new(),
     };
@@ -745,13 +1367,110 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
             anyhow::bail!("Local album directory does not exist: {}", local_dir.display());
         }
 
-        let verify = preview_album_sync(config, &normalized, SyncDirection::Push, true).await?;
-        if verify.total_changes > 0 {
-            return Ok((0, 0, verify.raw_output, Some(format!(
-                "Cannot offload: {} file(s) are not yet synced identically to the NAS. Push to NAS first.",
-                verify.total_changes
-            ))));
+        let mut local_files: Vec<(PathBuf, String, u64)> = Vec::new();
+        let mut total_bytes = 0u64;
+        for entry in WalkDir::new(&local_dir).into_iter().flatten() {
+            if entry.file_type().is_file() {
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let rel = entry
+                    .path()
+                    .strip_prefix(&local_dir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| entry.file_name().to_string_lossy().into_owned());
+                total_bytes += sz;
+                local_files.push((entry.path().to_path_buf(), rel, sz));
+            }
         }
+        let total_files = local_files.len();
+
+        hub.publish(ServerEvent::JobProgress {
+            job_id: job_id.clone(),
+            kind: "sync_offload".to_string(),
+            album_id: Some(normalized.clone()),
+            status: "running".to_string(),
+            phase: Some("verifying".to_string()),
+            indeterminate: true,
+            percent: 0,
+            current_file: None,
+            completed: 0,
+            total: total_files,
+            bytes_transferred: Some(0),
+            bytes_total: (total_bytes > 0).then_some(total_bytes),
+            speed_bps: None,
+            eta_seconds: None,
+            elapsed_seconds: Some(job_started.elapsed().as_secs()),
+            current_file_bytes: None,
+            current_file_total: None,
+            current_file_percent: None,
+            message: format!(
+                "Verifying checksums against NAS ({} files, {})...",
+                total_files,
+                format_bytes_human(total_bytes)
+            ),
+            log_entry: Some(JobLogEntry::now(
+                "verify",
+                None,
+                format!(
+                    "Checking {} file(s) ({}) against NAS with rsync --checksum",
+                    total_files,
+                    format_bytes_human(total_bytes)
+                ),
+                (total_bytes > 0).then_some(total_bytes),
+                None,
+                "info",
+            )),
+        });
+
+        let verify = preview_album_sync_cancellable(
+            config,
+            &normalized,
+            SyncDirection::Push,
+            true,
+            Some(&cancel_flag),
+            Duration::from_secs(300),
+        )
+        .await?;
+        if verify.total_changes > 0 {
+            return Ok((
+                0,
+                0,
+                verify.raw_output,
+                Some(format!(
+                    "Cannot offload: {} file(s) are not yet synced identically to the NAS. Push to NAS first.",
+                    verify.total_changes
+                )),
+            ));
+        }
+
+        hub.publish(ServerEvent::JobProgress {
+            job_id: job_id.clone(),
+            kind: "sync_offload".to_string(),
+            album_id: Some(normalized.clone()),
+            status: "running".to_string(),
+            phase: Some("finalizing".to_string()),
+            indeterminate: true,
+            percent: 0,
+            current_file: None,
+            completed: 0,
+            total: total_files,
+            bytes_transferred: Some(0),
+            bytes_total: (total_bytes > 0).then_some(total_bytes),
+            speed_bps: None,
+            eta_seconds: None,
+            elapsed_seconds: Some(job_started.elapsed().as_secs()),
+            current_file_bytes: None,
+            current_file_total: None,
+            current_file_percent: None,
+            message: "Caching offline cover previews...".to_string(),
+            log_entry: Some(JobLogEntry::now(
+                "verify",
+                None,
+                "Checksum verification passed — caching offline cover previews",
+                None,
+                None,
+                "done",
+            )),
+        });
 
         // Persist up to 3 WebP cover thumbnails in redb before removing the local copy
         if let Some(ref parsed) = parsed_opt {
@@ -779,18 +1498,56 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
             .await;
         }
 
+        // Remove files individually while reporting progress, then remove empty directories
         let mut reclaimed_bytes = 0u64;
         let mut removed_files = 0usize;
-        for entry in WalkDir::new(&local_dir).into_iter().flatten() {
-            if entry.file_type().is_file() {
-                if let Ok(m) = entry.metadata() {
-                    reclaimed_bytes += m.len();
-                    removed_files += 1;
-                }
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+        for (idx, (path, rel, sz)) in local_files.iter().enumerate() {
+            if std::fs::remove_file(path).is_ok() {
+                reclaimed_bytes += *sz;
+                removed_files += 1;
+            }
+            if last_emit.elapsed() >= Duration::from_millis(100) || idx + 1 == total_files {
+                last_emit = Instant::now();
+                let pct = if total_files > 0 {
+                    (((idx + 1) as f64 / total_files as f64) * 100.0).round() as u8
+                } else {
+                    100
+                };
+                hub.publish(ServerEvent::JobProgress {
+                    job_id: job_id.clone(),
+                    kind: "sync_offload".to_string(),
+                    album_id: Some(normalized.clone()),
+                    status: "running".to_string(),
+                    phase: Some("removing".to_string()),
+                    indeterminate: false,
+                    percent: pct.min(99),
+                    current_file: Some(rel.clone()),
+                    completed: removed_files,
+                    total: total_files,
+                    bytes_transferred: Some(reclaimed_bytes),
+                    bytes_total: (total_bytes > 0).then_some(total_bytes),
+                    speed_bps: None,
+                    eta_seconds: None,
+                    elapsed_seconds: Some(job_started.elapsed().as_secs()),
+                    current_file_bytes: Some(*sz),
+                    current_file_total: Some(*sz),
+                    current_file_percent: Some(100),
+                    message: format!("Removing local copy ({}/{})", removed_files, total_files),
+                    log_entry: Some(JobLogEntry::now(
+                        "delete",
+                        Some(rel.clone()),
+                        format!("Removed {} ({})", rel, format_bytes_human(*sz)),
+                        Some(*sz),
+                        None,
+                        "done",
+                    )),
+                });
             }
         }
 
-        std::fs::remove_dir_all(&local_dir)?;
+        let _ = std::fs::remove_dir_all(&local_dir);
         if let Some(year_dir) = local_dir.parent() {
             if let Ok(mut rd) = std::fs::read_dir(year_dir) {
                 if rd.next().is_none() {
@@ -808,7 +1565,10 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
     }
     .await;
 
+    hub.unregister_job(&job_id);
     invalidate_nas_scan_cache();
+    let duration_ms = job_started.elapsed().as_millis() as u64;
+    job.duration_ms = Some(duration_ms);
     job.finished_at = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     match result {
         Ok((_, _, raw, Some(refusal))) => {
@@ -821,8 +1581,9 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
             job.transferred_count = removed;
             job.bytes_transferred = reclaimed;
             job.message = format!(
-                "Verified on NAS and offloaded {} local file(s) from Mac.",
-                removed
+                "Verified on NAS and offloaded {} local file(s) ({}) from Mac.",
+                removed,
+                format_bytes_human(reclaimed)
             );
             job.output = output;
         }
@@ -832,6 +1593,22 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
             job.output = job.message.clone();
         }
     }
+    hub.publish(ServerEvent::JobFinished {
+        job_id: job.job_id.clone(),
+        kind: "sync_offload".to_string(),
+        album_id: Some(normalized),
+        status: match job.status {
+            SyncJobStatus::Completed => "completed",
+            SyncJobStatus::Failed => "failed",
+            SyncJobStatus::Running => "running",
+        }
+        .to_string(),
+        message: job.message.clone(),
+        transferred_count: Some(job.transferred_count),
+        bytes_transferred: Some(job.bytes_transferred),
+        duration_ms: job.duration_ms,
+        average_speed_bps: job.average_speed_bps,
+    });
     record_job(&job);
     job
 }
@@ -873,5 +1650,168 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parses_rsync_out_format_with_sizes_spaces_and_deletions() {
+        let out = [
+            ">f+++++++++ 14500123 Raw/My Photo 01.DNG",
+            "<f.st...... 2048 R0000861.JPG",
+            "*deleting old/unused.jpg",
+            ".d..t...... 64 ./",
+        ]
+        .join("\n");
+        let push_items = parse_rsync_itemized_output(&out, SyncDirection::Push);
+        assert_eq!(
+            push_items,
+            vec![
+                SyncDiffItem {
+                    relative_path: "Raw/My Photo 01.DNG".to_string(),
+                    action: SyncAction::Upload,
+                    itemize_code: ">f+++++++++".to_string(),
+                    size_bytes: Some(14_500_123),
+                },
+                SyncDiffItem {
+                    relative_path: "R0000861.JPG".to_string(),
+                    action: SyncAction::Update,
+                    itemize_code: "<f.st......".to_string(),
+                    size_bytes: Some(2048),
+                },
+                SyncDiffItem {
+                    relative_path: "old/unused.jpg".to_string(),
+                    action: SyncAction::Delete,
+                    itemize_code: "*deleting".to_string(),
+                    size_bytes: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_openrsync_and_gnu_rsync_progress_lines() {
+        // macOS openrsync mid-file
+        let open_mid = "         655360  44%  638.01KB/s   00:00:01";
+        let c1 = parse_rsync_progress_line(open_mid).expect("should parse openrsync mid-file");
+        assert_eq!(c1.bytes_done, 655_360);
+        assert_eq!(c1.file_percent, 44);
+        assert_eq!(c1.speed_bps, (638.01 * 1024.0_f64).round() as u64);
+        assert!(!c1.is_file_complete);
+        assert_eq!(c1.to_check_remaining, None);
+
+        // macOS openrsync completion
+        let open_done = "        3000000 100%    1.43MB/s   00:00:02 (xfer#2, to-check=2/3)";
+        let c2 = parse_rsync_progress_line(open_done).expect("should parse openrsync completion");
+        assert_eq!(c2.bytes_done, 3_000_000);
+        assert_eq!(c2.file_percent, 100);
+        assert_eq!(c2.speed_bps, (1.43 * 1024.0 * 1024.0_f64).round() as u64);
+        assert!(c2.is_file_complete);
+        assert_eq!(c2.to_check_remaining, Some(2));
+        assert_eq!(c2.to_check_total, Some(3));
+
+        // GNU rsync 3.x comma-formatted bytes + kB/s + xfr#/to-chk
+        let gnu_done = "      1,048,576  78%   12.34MB/s    0:00:01 (xfr#1, to-chk=4/10)";
+        let c3 = parse_rsync_progress_line(gnu_done).expect("should parse GNU rsync line");
+        assert_eq!(c3.bytes_done, 1_048_576);
+        assert_eq!(c3.file_percent, 78);
+        assert!(c3.is_file_complete);
+        assert_eq!(c3.to_check_remaining, Some(4));
+        assert_eq!(c3.to_check_total, Some(10));
+
+        assert!(parse_rsync_progress_line(">f+++++++++ 1024 foo.jpg").is_none());
+    }
+
+    #[tokio::test]
+    async fn streams_local_rsync_progress_events_with_totals_and_logs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let data_a = vec![42u8; 400_000];
+        let data_b = vec![7u8; 600_000];
+        std::fs::write(src.join("alpha.bin"), &data_a).unwrap();
+        std::fs::write(src.join("beta.bin"), &data_b).unwrap();
+
+        let src_arg = format!("{}/", src.to_string_lossy().trim_end_matches('/'));
+        let dst_arg = format!("{}/", dst.to_string_lossy().trim_end_matches('/'));
+        let args = vec![
+            "-a".to_string(),
+            RSYNC_OUT_FORMAT_ARG.to_string(),
+            "--progress".to_string(),
+            src_arg,
+            dst_arg,
+        ];
+
+        let (preflight_files, preflight_bytes) =
+            run_rsync_dry_run_preflight(&args, SyncDirection::Push).await;
+        assert_eq!(preflight_files, 2);
+        assert_eq!(preflight_bytes, 1_000_000);
+
+        let hub = global_event_hub();
+        let mut rx = hub.subscribe();
+        let job_id = format!("test-{}", Uuid::new_v4().to_string()[..8].to_string());
+        let cancel_flag = hub.register_job(&job_id);
+
+        let res = run_rsync_transfer(RsyncTransferOptions {
+            args,
+            direction: SyncDirection::Push,
+            job_id: &job_id,
+            kind: "sync_push",
+            album_id: Some("Personal/2026/Test"),
+            cancel_flag,
+            preflight_files,
+            preflight_bytes,
+            percent_range: (0, 99),
+            job_started: Instant::now(),
+            timeout: Duration::from_secs(30),
+        })
+        .await
+        .expect("rsync transfer should succeed");
+
+        hub.unregister_job(&job_id);
+        hub.publish(ServerEvent::JobFinished {
+            job_id: job_id.clone(),
+            kind: "sync_push".to_string(),
+            album_id: Some("Personal/2026/Test".to_string()),
+            status: "completed".to_string(),
+            message: "done".to_string(),
+            transferred_count: Some(res.transferred_count),
+            bytes_transferred: Some(res.bytes_transferred),
+            duration_ms: Some(10),
+            average_speed_bps: None,
+        });
+
+        assert_eq!(res.transferred_count, 2);
+        assert_eq!(res.bytes_transferred, 1_000_000);
+
+        let mut saw_positive_percent = false;
+        let mut done_logs = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let ServerEvent::JobProgress {
+                job_id: ev_job,
+                percent,
+                bytes_total,
+                bytes_transferred,
+                log_entry,
+                ..
+            } = ev
+            {
+                if ev_job != job_id {
+                    continue;
+                }
+                assert_eq!(bytes_total, Some(1_000_000));
+                if percent > 0 && bytes_transferred.unwrap_or(0) > 0 {
+                    saw_positive_percent = true;
+                }
+                if let Some(entry) = log_entry {
+                    if entry.status == "done" {
+                        done_logs.push(entry);
+                    }
+                }
+            }
+        }
+        assert!(saw_positive_percent, "expected determinate progress event with percent > 0");
+        assert_eq!(done_logs.len(), 2, "expected 2 completed file log entries");
     }
 }

@@ -143,6 +143,7 @@ export interface SyncDiffResult {
   commandPreview: string;
   items: SyncDiffItem[];
   totalChanges: number;
+  totalBytes?: number;
   rawOutput: string;
 }
 
@@ -155,6 +156,8 @@ export interface SyncJobResult {
   finishedAt?: string;
   transferredCount: number;
   bytesTransferred: number;
+  durationMs?: number;
+  averageSpeedBps?: number;
   message: string;
   output: string;
 }
@@ -314,6 +317,47 @@ export interface PhotoRatingPatch {
   pickFlag?: 'pick' | 'reject' | 'none';
 }
 
+export type JobPhase =
+  | 'scanning'
+  | 'transferring'
+  | 'verifying'
+  | 'rendering'
+  | 'removing'
+  | 'finalizing';
+
+export interface JobLogEntry {
+  timestamp: string;
+  action: string;
+  path?: string;
+  detail: string;
+  sizeBytes?: number;
+  speedBps?: number;
+  status: 'info' | 'done' | 'error';
+}
+
+export interface ActiveJobSnapshot {
+  jobId: string;
+  kind: string;
+  albumId?: string;
+  status: string;
+  phase?: JobPhase | string;
+  indeterminate: boolean;
+  percent: number;
+  currentFile?: string;
+  completed: number;
+  total: number;
+  bytesTransferred?: number;
+  bytesTotal?: number;
+  speedBps?: number;
+  etaSeconds?: number;
+  elapsedSeconds?: number;
+  currentFileBytes?: number;
+  currentFileTotal?: number;
+  currentFilePercent?: number;
+  message: string;
+  logs: JobLogEntry[];
+}
+
 export type ServerEvent =
   | {
       type: 'library_changed';
@@ -330,11 +374,22 @@ export type ServerEvent =
       kind: string;
       albumId?: string;
       status: string;
+      phase?: JobPhase | string;
+      indeterminate?: boolean;
       percent: number;
       currentFile?: string;
       completed: number;
       total: number;
+      bytesTransferred?: number;
+      bytesTotal?: number;
+      speedBps?: number;
+      etaSeconds?: number;
+      elapsedSeconds?: number;
+      currentFileBytes?: number;
+      currentFileTotal?: number;
+      currentFilePercent?: number;
       message: string;
+      logEntry?: JobLogEntry;
     }
   | {
       type: 'job_finished';
@@ -343,6 +398,14 @@ export type ServerEvent =
       albumId?: string;
       status: string;
       message: string;
+      transferredCount?: number;
+      bytesTransferred?: number;
+      durationMs?: number;
+      averageSpeedBps?: number;
+    }
+  | {
+      type: 'job_snapshot';
+      jobs: ActiveJobSnapshot[];
     };
 
 export interface LiveJobState {
@@ -350,11 +413,27 @@ export interface LiveJobState {
   kind: string;
   albumId?: string;
   status: string;
+  phase?: JobPhase | string;
+  indeterminate?: boolean;
   percent: number;
   currentFile?: string;
   completed: number;
   total: number;
+  bytesTransferred?: number;
+  bytesTotal?: number;
+  speedBps?: number;
+  etaSeconds?: number;
+  elapsedSeconds?: number;
+  currentFileBytes?: number;
+  currentFileTotal?: number;
+  currentFilePercent?: number;
   message: string;
+  logs: JobLogEntry[];
+  completedPaths: Record<string, 'done' | 'error'>;
+  finishedAt?: number;
+  transferredCount?: number;
+  durationMs?: number;
+  averageSpeedBps?: number;
 }
 
 

@@ -16,7 +16,7 @@ use eridani_core::{
         save_config,
     },
     devices::list_ingest_devices,
-    events::{emit_library_changed, global_event_hub},
+    events::{emit_library_changed, global_event_hub, ServerEvent},
     ingest::{run_ingest, scan_ingest_device},
     models::{AppConfigPatch, IngestRequest, PhotoCategory, PickFlag, PublishRulePatch, SyncDirection},
     publish::{
@@ -86,7 +86,9 @@ async fn health() -> impl IntoResponse {
 
 async fn events_handler(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let rx = global_event_hub().subscribe();
+    let hub = global_event_hub();
+    let rx = hub.subscribe();
+    let snapshots = hub.active_job_snapshots();
     let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
         Ok(ev) => {
             let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
@@ -94,10 +96,17 @@ async fn events_handler(
         }
         Err(_) => None,
     });
-    // Send an immediate connected comment/event so clients confirm the stream is live.
-    let initial = stream::once(async {
-        Ok::<Event, Infallible>(Event::default().comment("eridani-connected"))
-    });
+    // Send an immediate connected comment/event so clients confirm the stream is live,
+    // and replay any active job snapshots so reloads recover in-flight progress.
+    let mut initial_events = vec![Ok::<Event, Infallible>(
+        Event::default().comment("eridani-connected"),
+    )];
+    if !snapshots.is_empty() {
+        let payload = serde_json::to_string(&ServerEvent::JobSnapshot { jobs: snapshots })
+            .unwrap_or_else(|_| "{}".to_string());
+        initial_events.push(Ok(Event::default().data(payload)));
+    }
+    let initial = stream::iter(initial_events);
     Sse::new(initial.chain(stream)).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))

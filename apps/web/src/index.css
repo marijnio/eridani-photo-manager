@@ -938,12 +938,164 @@ button {
   gap: 12px;
   font-family: var(--font-mono);
   font-size: 12px;
-  padding: 4px 0;
+  padding: 5px 8px;
+  margin: 0 -8px;
+  border-radius: 4px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  transition: background var(--transition-fast);
 }
 
 .diff-item:last-child {
   border-bottom: none;
+}
+
+.diff-item.is-active {
+  background: var(--accent-soft);
+}
+
+.diff-item.is-done {
+  opacity: 0.72;
+}
+
+.diff-item-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.diff-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.diff-item-size {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.sync-inline-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--accent-border);
+}
+
+.sync-inline-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sync-inline-msg {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.sync-inline-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+
+.sync-inline-file {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sync-history-section {
+  margin-top: 22px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.sync-history-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sync-history-toggle:hover {
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-primary);
+}
+
+.sync-history-list {
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+}
+
+.sync-history-row {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.sync-history-row:last-child {
+  border-bottom: none;
+}
+
+.sync-history-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  cursor: pointer;
+  flex-wrap: wrap;
+}
+
+.sync-history-row-main:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.sync-history-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.sync-history-detail {
+  padding: 0 16px 12px;
+  font-size: 11.5px;
+}
+
+.sync-history-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 /* Ingest Layout */
@@ -1201,61 +1353,96 @@ button {
   background: #12100d;
 }
 
-/* Live SSE Job Progress Bar */
+/* Live SSE Job Progress Center */
 .live-job-bar {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 24px;
-  background: rgba(20, 20, 23, 0.92);
+  gap: 10px;
+  padding: 12px 28px;
+  background: rgba(18, 19, 22, 0.96);
   border-bottom: 1px solid var(--border-subtle);
   backdrop-filter: blur(10px);
+  flex-shrink: 0;
 }
 
-.live-job-item {
+.live-job-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+}
+
+.live-job-card.is-completed {
+  border-color: rgba(79, 184, 135, 0.42);
+}
+
+.live-job-card.is-failed {
+  border-color: rgba(217, 107, 107, 0.48);
+}
+
+.live-job-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
   flex-wrap: wrap;
 }
 
 .live-job-meta {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: 13px;
+  flex-wrap: wrap;
 }
 
 .live-job-kind {
   font-weight: 600;
-  color: var(--accent);
-  white-space: nowrap;
-}
-
-.live-job-msg {
   color: var(--text-primary);
   white-space: nowrap;
 }
 
-.live-job-file {
-  color: var(--text-muted);
-  font-size: 11.5px;
+.live-job-album {
+  color: var(--text-secondary);
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 240px;
+  max-width: 280px;
 }
 
-.live-job-right {
+.live-job-phase-pill {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.live-job-phase-pill.done {
+  background: var(--status-synced-bg);
+  color: var(--status-synced);
+}
+
+.live-job-phase-pill.error {
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+}
+
+.live-job-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
 }
 
-.live-job-track {
-  width: 140px;
+.live-job-track-full {
+  width: 100%;
   height: 6px;
   border-radius: 99px;
   background: rgba(255, 255, 255, 0.08);
@@ -1270,26 +1457,236 @@ button {
   transition: width 160ms ease;
 }
 
+.live-job-fill.completed {
+  background: var(--status-synced);
+}
+
+.live-job-fill.failed {
+  background: var(--status-danger);
+}
+
 .live-job-fill.indeterminate {
-  width: 40%;
+  width: 35%;
   position: absolute;
   animation: eridani-indeterminate 1.2s ease-in-out infinite;
 }
 
 @keyframes eridani-indeterminate {
   0% {
-    left: -40%;
+    left: -35%;
   }
   100% {
     left: 100%;
   }
 }
 
-.live-job-pct {
-  width: 34px;
-  text-align: right;
+.live-job-telemetry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   font-size: 11.5px;
+  flex-wrap: wrap;
+}
+
+.live-job-stats {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+
+.live-job-pct-strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.live-job-speed {
+  color: var(--accent);
+}
+
+.live-job-muted {
+  color: var(--text-muted);
+}
+
+.live-job-msg-inline {
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+}
+
+.live-job-current {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+  max-width: 320px;
+  min-width: 0;
+}
+
+.live-job-current-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-job-current-pct {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.live-job-drawer {
+  margin-top: 2px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.live-job-active-file {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--accent-border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.live-job-active-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.live-job-active-label {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.live-job-active-path {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.live-job-active-meta {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.live-job-subtrack {
+  width: 100%;
+  height: 4px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.live-job-subfill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 140ms ease;
+}
+
+.live-job-log-list {
+  max-height: 210px;
+  overflow-y: auto;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+}
+
+.live-job-log-empty {
+  color: var(--text-muted);
+  padding: 8px 4px;
+  text-align: center;
+}
+
+.live-job-log-row {
+  display: grid;
+  grid-template-columns: 60px 68px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: 3px;
+}
+
+.live-job-log-row:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.live-job-log-row.is-error {
+  background: var(--status-danger-bg);
+}
+
+.live-job-log-time {
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.live-job-log-action {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 3px;
+  text-align: center;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+}
+
+.live-job-log-action.act-upload,
+.live-job-log-action.act-copy {
+  background: var(--status-local-bg);
+  color: var(--status-local);
+}
+
+.live-job-log-action.act-download,
+.live-job-log-action.act-render {
+  background: var(--status-synced-bg);
+  color: var(--status-synced);
+}
+
+.live-job-log-action.act-update,
+.live-job-log-action.act-verify {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.live-job-log-action.act-delete,
+.live-job-log-action.act-error {
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+}
+
+.live-job-log-detail {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.live-job-log-meta {
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-size: 10.5px;
 }
 
 /* Lightbox Keyboard Culling Controls */

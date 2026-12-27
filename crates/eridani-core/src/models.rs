@@ -315,6 +315,8 @@ pub struct SyncDiffResult {
     pub command_preview: String,
     pub items: Vec<SyncDiffItem>,
     pub total_changes: usize,
+    #[serde(default)]
+    pub total_bytes: u64,
     pub raw_output: String,
 }
 
@@ -346,6 +348,10 @@ pub struct SyncJobResult {
     pub finished_at: Option<String>,
     pub transferred_count: usize,
     pub bytes_transferred: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_speed_bps: Option<u64>,
     pub message: String,
     pub output: String,
 }

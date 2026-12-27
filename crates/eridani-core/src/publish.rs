@@ -3,12 +3,13 @@ use crate::config::{
     resolve_album_path,
 };
 use crate::dng_preview::{extract_embedded_jpeg_from_raw, DEFAULT_MAX_BYTES_TO_SCAN};
-use crate::events::{global_event_hub, ServerEvent};
+use crate::events::{global_event_hub, JobLogEntry, ServerEvent};
 use crate::exif::read_exif_orientation_from_bytes;
 use crate::models::{
     AlbumDetail, AlbumPublishRule, AlbumPublishStatus, AlbumPublishSummary, AppConfig,
     FileEntryMeta, NasMode, PhotoUnit, PickFlag, PublishedPhotoRecord, PublishJobResult,
     PublishJobStatus, PublishOverview, PublishRenderer, PublishRulePatch, PublishSelectionMode,
+    SyncDirection,
 };
 use crate::rapidraw::{check_rapidraw_cli, render_with_rapidraw_cli};
 use crate::scanner::{
@@ -16,7 +17,10 @@ use crate::scanner::{
     invalidate_nas_scan_cache, list_merged_albums_from_scans, quote_remote_shell_path,
     scan_local_root,
 };
-use crate::sync::{ensure_ssh_dir, shell_single_quote};
+use crate::sync::{
+    ensure_ssh_dir, run_rsync_dry_run_preflight, run_rsync_transfer, shell_single_quote,
+    RsyncTransferOptions, RSYNC_OUT_FORMAT_ARG,
+};
 use crate::thumbnails::{apply_exif_orientation, resize_image_inside};
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
@@ -30,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -409,6 +413,7 @@ pub async fn update_album_publish_rule(
 
 pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResult {
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let job_started = Instant::now();
     let job_id = Uuid::new_v4().to_string()[..8].to_string();
     let normalized = parse_and_validate_album_id(album_id)
         .map(|p| p.normalized_id)
@@ -424,6 +429,10 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
             album_id: Some(normalized.clone()),
             status: "failed".to_string(),
             message: msg.clone(),
+            transferred_count: None,
+            bytes_transferred: None,
+            duration_ms: Some(job_started.elapsed().as_millis() as u64),
+            average_speed_bps: None,
         });
         let job = PublishJobResult {
             job_id: job_id.clone(),
@@ -526,11 +535,29 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         kind: "publish".to_string(),
         album_id: Some(normalized.clone()),
         status: "running".to_string(),
+        phase: Some("rendering".to_string()),
+        indeterminate: total_eligible == 0,
         percent: 0,
         current_file: None,
         completed: 0,
         total: total_eligible,
+        bytes_transferred: None,
+        bytes_total: None,
+        speed_bps: None,
+        eta_seconds: None,
+        elapsed_seconds: Some(0),
+        current_file_bytes: None,
+        current_file_total: None,
+        current_file_percent: None,
         message: format!("Preparing {} photo(s) to publish...", total_eligible),
+        log_entry: Some(JobLogEntry::now(
+            "info",
+            None,
+            format!("Preparing {} photo(s) to publish for {}", total_eligible, normalized),
+            None,
+            None,
+            "info",
+        )),
     });
 
     let mut rust_tasks: Vec<(PhotoUnit, String, String)> = Vec::new();
@@ -675,20 +702,46 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
 
                     let done = progress_clone.fetch_add(1, Ordering::SeqCst) + 1;
                     let pct = if total_eligible > 0 {
-                        ((done as f64 / total_eligible as f64) * 90.0).round() as u8
+                        ((done as f64 / total_eligible as f64) * 75.0).round() as u8
                     } else {
-                        90
+                        75
                     };
+                    let elapsed = job_started.elapsed().as_secs_f64();
+                    let eta_seconds = if done > 0 && total_eligible > done && elapsed > 0.2 {
+                        let rate = done as f64 / elapsed;
+                        Some(((total_eligible - done) as f64 / rate).ceil() as u64)
+                    } else {
+                        None
+                    };
+                    let rendered_len = rendered_bytes.len() as u64;
                     global_event_hub().publish(ServerEvent::JobProgress {
                         job_id: job_id_clone.clone(),
                         kind: "publish".to_string(),
                         album_id: Some(norm_clone.clone()),
                         status: "running".to_string(),
+                        phase: Some("rendering".to_string()),
+                        indeterminate: false,
                         percent: pct,
                         current_file: Some(photo.display_name.clone()),
                         completed: done,
                         total: total_eligible,
+                        bytes_transferred: None,
+                        bytes_total: None,
+                        speed_bps: None,
+                        eta_seconds,
+                        elapsed_seconds: Some(elapsed.floor() as u64),
+                        current_file_bytes: Some(rendered_len),
+                        current_file_total: Some(rendered_len),
+                        current_file_percent: Some(100),
                         message: format!("Rendered {}/{} photo(s)", done, total_eligible),
+                        log_entry: Some(JobLogEntry::now(
+                            "render",
+                            Some(output_file_name.clone()),
+                            format!("Rendered preview JPEG {}", output_file_name),
+                            Some(rendered_len),
+                            None,
+                            "done",
+                        )),
                     });
 
                     RustRenderOutcome::Rendered(
@@ -779,6 +832,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
                 let _ = std::fs::remove_file(&rr_tmp);
                 let display_name = photo.display_name.clone();
                 let photo_id = photo.id.clone();
+                let out_name_for_task = output_file_name.clone();
                 let staged_path = staging_c.join(&output_file_name);
                 let rendered_len = tokio::task::spawn_blocking(move || -> Result<u64, String> {
                     let rendered =
@@ -787,7 +841,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
                                 format!("Failed to resize RapidRAW output for {}: {}", display_name, e)
                             })?;
                     std::fs::write(&staged_path, &rendered).map_err(|e| {
-                        format!("Failed to write staged file {}: {}", output_file_name, e)
+                        format!("Failed to write staged file {}: {}", out_name_for_task, e)
                     })?;
                     write_preserved_mtime(&staged_path, &photo);
                     Ok(rendered.len() as u64)
@@ -797,20 +851,45 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
 
                 let done = progress_c.fetch_add(1, Ordering::SeqCst) + 1;
                 let pct = if total_eligible > 0 {
-                    ((done as f64 / total_eligible as f64) * 90.0).round() as u8
+                    ((done as f64 / total_eligible as f64) * 75.0).round() as u8
                 } else {
-                    90
+                    75
+                };
+                let elapsed = job_started.elapsed().as_secs_f64();
+                let eta_seconds = if done > 0 && total_eligible > done && elapsed > 0.2 {
+                    let rate = done as f64 / elapsed;
+                    Some(((total_eligible - done) as f64 / rate).ceil() as u64)
+                } else {
+                    None
                 };
                 global_event_hub().publish(ServerEvent::JobProgress {
                     job_id: job_id_c,
                     kind: "publish".to_string(),
                     album_id: Some(norm_c),
                     status: "running".to_string(),
+                    phase: Some("rendering".to_string()),
+                    indeterminate: false,
                     percent: pct,
                     current_file: Some(src_name.clone()),
                     completed: done,
                     total: total_eligible,
+                    bytes_transferred: None,
+                    bytes_total: None,
+                    speed_bps: None,
+                    eta_seconds,
+                    elapsed_seconds: Some(elapsed.floor() as u64),
+                    current_file_bytes: Some(rendered_len),
+                    current_file_total: Some(rendered_len),
+                    current_file_percent: Some(100),
                     message: format!("Rendered {}/{} photo(s) via RapidRAW", done, total_eligible),
+                    log_entry: Some(JobLogEntry::now(
+                        "render",
+                        Some(output_file_name.clone()),
+                        format!("Rendered via RapidRAW {}", output_file_name),
+                        Some(rendered_len),
+                        None,
+                        "done",
+                    )),
                 });
 
                 Ok(Some((
@@ -849,19 +928,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         }
     }
 
-    hub.publish(ServerEvent::JobProgress {
-        job_id: job_id.clone(),
-        kind: "publish".to_string(),
-        album_id: Some(normalized.clone()),
-        status: "running".to_string(),
-        percent: 92,
-        current_file: None,
-        completed: total_eligible,
-        total: total_eligible,
-        message: "Syncing published JPEGs to Synology Photos...".to_string(),
-    });
-
-    // One-way sync staging -> Synology Photos target via rsync -a --delete
+    // One-way sync staging -> Synology Photos target via streaming rsync -a --delete
     let album_target_path = if config.nas_mode == NasMode::Local {
         let local_target_dir = match resolve_album_path(
             Path::new(&config.synology_photos_local_path),
@@ -875,26 +942,73 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         }
         let src = format!("{}/", staging_dir.to_string_lossy().trim_end_matches('/'));
         let dst = format!("{}/", local_target_dir.to_string_lossy().trim_end_matches('/'));
-        let out = tokio::time::timeout(
-            Duration::from_secs(600),
-            Command::new("rsync")
-                .args(["-a", "--delete", &src, &dst])
-                .output(),
-        )
-        .await;
-        match out {
-            Ok(Ok(o)) if o.status.success() => local_target_dir.to_string_lossy().into_owned(),
-            Ok(Ok(o)) => {
+        let args = vec![
+            "-a".to_string(),
+            "--delete".to_string(),
+            RSYNC_OUT_FORMAT_ARG.to_string(),
+            "--progress".to_string(),
+            src,
+            dst,
+        ];
+        let (preflight_files, preflight_bytes) =
+            run_rsync_dry_run_preflight(&args, SyncDirection::Push).await;
+        hub.publish(ServerEvent::JobProgress {
+            job_id: job_id.clone(),
+            kind: "publish".to_string(),
+            album_id: Some(normalized.clone()),
+            status: "running".to_string(),
+            phase: Some("transferring".to_string()),
+            indeterminate: preflight_files == 0 && preflight_bytes == 0,
+            percent: 75,
+            current_file: None,
+            completed: 0,
+            total: preflight_files,
+            bytes_transferred: Some(0),
+            bytes_total: (preflight_bytes > 0).then_some(preflight_bytes),
+            speed_bps: None,
+            eta_seconds: None,
+            elapsed_seconds: Some(job_started.elapsed().as_secs()),
+            current_file_bytes: None,
+            current_file_total: None,
+            current_file_percent: None,
+            message: format!(
+                "Syncing {} published JPEG(s) to Synology Photos...",
+                preflight_files
+            ),
+            log_entry: Some(JobLogEntry::now(
+                "info",
+                None,
+                format!(
+                    "Syncing {} file(s) to Synology Photos",
+                    preflight_files
+                ),
+                (preflight_bytes > 0).then_some(preflight_bytes),
+                None,
+                "info",
+            )),
+        });
+        match run_rsync_transfer(RsyncTransferOptions {
+            args,
+            direction: SyncDirection::Push,
+            job_id: &job_id,
+            kind: "publish",
+            album_id: Some(&normalized),
+            cancel_flag: Arc::clone(&cancel_flag),
+            preflight_files,
+            preflight_bytes,
+            percent_range: (75, 99),
+            job_started,
+            timeout: Duration::from_secs(600),
+        })
+        .await
+        {
+            Ok(_) => local_target_dir.to_string_lossy().into_owned(),
+            Err(err) => {
                 return fail(
-                    format!(
-                        "Failed to sync published JPEGs: {}",
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    ),
+                    format!("Failed to sync published JPEGs: {}", err),
                     warnings,
                 );
             }
-            Ok(Err(err)) => return fail(format!("Failed to spawn rsync: {}", err), warnings),
-            Err(_) => return fail("rsync publish timed out.".to_string(), warnings),
         }
     } else {
         let remote_dir = format!(
@@ -919,34 +1033,76 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
             quote_remote_shell_path(&remote_path_with_slash)
         );
         let src = format!("{}/", staging_dir.to_string_lossy().trim_end_matches('/'));
-        let out = tokio::time::timeout(
-            Duration::from_secs(600),
-            Command::new("rsync")
-                .args([
-                    "-a",
-                    "-z",
-                    "--delete",
-                    "-e",
-                    &build_ssh_rsh_arg(config),
-                    &src,
-                    &remote_spec,
-                ])
-                .output(),
-        )
-        .await;
-        match out {
-            Ok(Ok(o)) if o.status.success() => remote_display,
-            Ok(Ok(o)) => {
+        let args = vec![
+            "-a".to_string(),
+            "-z".to_string(),
+            "--delete".to_string(),
+            RSYNC_OUT_FORMAT_ARG.to_string(),
+            "--progress".to_string(),
+            "-e".to_string(),
+            build_ssh_rsh_arg(config),
+            src,
+            remote_spec,
+        ];
+        let (preflight_files, preflight_bytes) =
+            run_rsync_dry_run_preflight(&args, SyncDirection::Push).await;
+        hub.publish(ServerEvent::JobProgress {
+            job_id: job_id.clone(),
+            kind: "publish".to_string(),
+            album_id: Some(normalized.clone()),
+            status: "running".to_string(),
+            phase: Some("transferring".to_string()),
+            indeterminate: preflight_files == 0 && preflight_bytes == 0,
+            percent: 75,
+            current_file: None,
+            completed: 0,
+            total: preflight_files,
+            bytes_transferred: Some(0),
+            bytes_total: (preflight_bytes > 0).then_some(preflight_bytes),
+            speed_bps: None,
+            eta_seconds: None,
+            elapsed_seconds: Some(job_started.elapsed().as_secs()),
+            current_file_bytes: None,
+            current_file_total: None,
+            current_file_percent: None,
+            message: format!(
+                "Uploading {} published JPEG(s) to Synology Photos...",
+                preflight_files
+            ),
+            log_entry: Some(JobLogEntry::now(
+                "info",
+                None,
+                format!(
+                    "Uploading {} file(s) to Synology Photos over SSH",
+                    preflight_files
+                ),
+                (preflight_bytes > 0).then_some(preflight_bytes),
+                None,
+                "info",
+            )),
+        });
+        match run_rsync_transfer(RsyncTransferOptions {
+            args,
+            direction: SyncDirection::Push,
+            job_id: &job_id,
+            kind: "publish",
+            album_id: Some(&normalized),
+            cancel_flag: Arc::clone(&cancel_flag),
+            preflight_files,
+            preflight_bytes,
+            percent_range: (75, 99),
+            job_started,
+            timeout: Duration::from_secs(600),
+        })
+        .await
+        {
+            Ok(_) => remote_display,
+            Err(err) => {
                 return fail(
-                    format!(
-                        "Failed to sync published JPEGs over SSH: {}",
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    ),
+                    format!("Failed to sync published JPEGs over SSH: {}", err),
                     warnings,
                 );
             }
-            Ok(Err(err)) => return fail(format!("Failed to spawn rsync: {}", err), warnings),
-            Err(_) => return fail("SSH rsync publish timed out.".to_string(), warnings),
         }
     };
 
@@ -996,12 +1152,22 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
 
     hub.unregister_job(&job_id);
     invalidate_nas_scan_cache();
+    let duration_ms = job_started.elapsed().as_millis() as u64;
+    let avg_speed = if duration_ms > 0 && bytes_published > 0 {
+        Some(((bytes_published as f64) / (duration_ms as f64 / 1000.0)).round() as u64)
+    } else {
+        None
+    };
     hub.publish(ServerEvent::JobFinished {
         job_id: job_id.clone(),
         kind: "publish".to_string(),
         album_id: Some(normalized.clone()),
         status: "completed".to_string(),
         message: message.clone(),
+        transferred_count: Some(rendered_count + skipped_count),
+        bytes_transferred: Some(bytes_published),
+        duration_ms: Some(duration_ms),
+        average_speed_bps: avg_speed,
     });
 
     let job = PublishJobResult {
