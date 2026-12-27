@@ -14,7 +14,7 @@ import {
 } from '@eridani/shared';
 import { parseAndValidateAlbumId, resolveAlbumPath } from '../config.js';
 import { readExifSummary } from './exif.js';
-import { readXmpFile } from './xmp.js';
+import { mergeSidecarMetadata, readRrdataMetadata, readXmpFile } from './xmp.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -577,14 +577,20 @@ export async function getAlbumDetail(config: AppConfig, albumId: string): Promis
     nasReadableLocally,
   );
 
-  // Enrich with XMP ratings/flags and cached EXIF metadata for locally readable files
+  // Enrich with XMP / RapidRAW .rrdata ratings/flags and cached EXIF metadata for locally readable files
   const readableDir = localScanned ? localDir : nasDir;
   if (readableDir) {
     await Promise.all(
       units.map(async (unit) => {
-        if (unit.xmpFile) {
-          unit.xmp = await readXmpFile(path.join(readableDir, unit.xmpFile.name));
-        }
+        const [xmpMeta, rrdataMeta] = await Promise.all([
+          unit.xmpFile ? readXmpFile(path.join(readableDir, unit.xmpFile.name)) : Promise.resolve(undefined),
+          unit.rrdataFile ? readRrdataMetadata(path.join(readableDir, unit.rrdataFile.name)) : Promise.resolve(undefined),
+        ]);
+        const prefer =
+          unit.rrdataFile && unit.xmpFile && unit.rrdataFile.mtimeMs > unit.xmpFile.mtimeMs
+            ? 'rrdata'
+            : 'xmp';
+        unit.xmp = mergeSidecarMetadata(xmpMeta, rrdataMeta, prefer);
         const exifSource = unit.jpegFile ?? unit.rawFile ?? unit.otherImageFile;
         if (exifSource) {
           const exif = await readExifSummary(

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseAndValidateAlbumId, resolveSafeAlbumFile } from '../src/config.js';
-import { parseXmpContent } from '../src/services/xmp.js';
+import { mergeSidecarMetadata, parseRrdataMetadata, parseXmpContent } from '../src/services/xmp.js';
 import {
   extractLogicalStem,
   parseAlbumFolderName,
@@ -80,6 +80,40 @@ describe('Domain unit tests', () => {
     expect(parseXmpContent(rejectXml)).toMatchObject({
       rating: undefined,
       pickFlag: 'reject',
+    });
+  });
+
+  it('parses RapidRAW .rrdata JSON metadata and merges with XMP sidecars', () => {
+    const meta = parseRrdataMetadata(
+      JSON.stringify({ version: 1, rating: 4, tags: null, adjustments: {} }),
+    );
+    expect(meta).toMatchObject({
+      rating: 4,
+      pickFlag: 'none',
+      keywords: [],
+    });
+
+    const rejected = parseRrdataMetadata(
+      JSON.stringify({ version: 1, rating: -1, tags: ['Discard'] }),
+    );
+    expect(rejected).toMatchObject({
+      rating: undefined,
+      pickFlag: 'reject',
+      keywords: ['Discard'],
+    });
+
+    expect(parseRrdataMetadata('not json')).toBeUndefined();
+    expect(parseRrdataMetadata(JSON.stringify({ version: 1, tags: null }))).toBeUndefined();
+
+    const merged = mergeSidecarMetadata(
+      { rating: 3, pickFlag: 'pick', keywords: ['Family'] },
+      { rating: 4, pickFlag: 'none', keywords: ['Christmas'] },
+      'rrdata',
+    );
+    expect(merged).toMatchObject({
+      rating: 4,
+      pickFlag: 'pick',
+      keywords: ['Christmas', 'Family'],
     });
   });
 
@@ -409,8 +443,12 @@ describe('End-to-end API workflows (sandbox, thumbnails, rsync sync, offload, in
       '<rdf:Description xmp:Rating="4" digiKam:PickLabel="3" />',
     );
 
-    // RAW-only shot inside Raw/: Raw/R0001324.DNG
+    // RAW-only shot inside Raw/: Raw/R0001324.DNG + .rrdata rating only (no .xmp)
     await fs.copyFile(path.join(srcWorkDir, sampleDng), path.join(rawDir, 'R0001324.DNG'));
+    await fs.writeFile(
+      path.join(rawDir, 'R0001324.DNG.rrdata'),
+      JSON.stringify({ version: 1, rating: 4, tags: ['Christmas'], adjustments: {} }),
+    );
 
     const detailRes = await app.inject({
       method: 'GET',
@@ -421,7 +459,7 @@ describe('End-to-end API workflows (sandbox, thumbnails, rsync sync, offload, in
     expect(detail.photos).toHaveLength(2);
     expect(detail.rawCount).toBe(2);
     expect(detail.jpegCount).toBe(1);
-    expect(detail.editedCount).toBe(1);
+    expect(detail.editedCount).toBe(2);
 
     const paired = detail.photos.find((p: any) => p.id === 'R0001323');
     expect(paired.rawFile.name).toBe('Raw/R0001323.DNG');
@@ -435,6 +473,8 @@ describe('End-to-end API workflows (sandbox, thumbnails, rsync sync, offload, in
     const rawOnly = detail.photos.find((p: any) => p.id === 'R0001324');
     expect(rawOnly.rawFile.name).toBe('Raw/R0001324.DNG');
     expect(rawOnly.jpegFile).toBeUndefined();
+    expect(rawOnly.xmp.rating).toBe(4);
+    expect(rawOnly.xmp.keywords).toEqual(['Christmas']);
 
     // Verify thumbnail serving works for Raw/R0001324.DNG (%2F in URL)
     const rawThumbRes = await app.inject({ method: 'GET', url: rawOnly.thumbnailUrl });
@@ -456,15 +496,16 @@ describe('End-to-end API workflows (sandbox, thumbnails, rsync sync, offload, in
       'Raw/R0001323.DNG.rrdata',
       'Raw/R0001323.DNG.xmp',
       'Raw/R0001324.DNG',
+      'Raw/R0001324.DNG.rrdata',
     ]);
 
-    // Verify push + offload counts all 5 files including Raw/
+    // Verify push + offload counts all 6 files including Raw/
     const pushRes = await app.inject({ method: 'POST', url: '/api/sync/push', payload: { albumId } });
     expect(pushRes.json().status).toBe('completed');
 
     const offloadRes = await app.inject({ method: 'POST', url: '/api/sync/offload', payload: { albumId } });
     expect(offloadRes.json().status).toBe('completed');
-    expect(offloadRes.json().transferredCount).toBe(5);
+    expect(offloadRes.json().transferredCount).toBe(6);
     expect(offloadRes.json().bytesTransferred).toBeGreaterThan(0);
 
     await app.close();
