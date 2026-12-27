@@ -107,10 +107,88 @@ async fn end_to_end_phase1_and_phase2_workflows() {
         .find(|p| p.get("rawFile").is_some() && p.get("jpegFile").is_none())
         .expect("Expected a DNG-only photo in Studio Noord");
     let thumb_url = dng_only["thumbnailUrl"].as_str().unwrap();
-    let (t_status, t_ct, t_bytes) = send_raw(&app, thumb_url).await;
-    assert_eq!(t_status, StatusCode::OK);
-    assert_eq!(t_ct.as_deref(), Some("image/webp"));
+    let req_t = Request::builder()
+        .method(Method::GET)
+        .uri(thumb_url)
+        .body(Body::empty())
+        .unwrap();
+    let res_t = app.clone().oneshot(req_t).await.unwrap();
+    assert_eq!(res_t.status(), StatusCode::OK);
+    assert_eq!(
+        res_t.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("image/webp")
+    );
+    let etag = res_t
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("Expected ETag header on thumbnail")
+        .to_string();
+    let t_bytes = res_t.into_body().collect().await.unwrap().to_bytes().to_vec();
     assert!(t_bytes.len() > 200);
+
+    // Second request with If-None-Match should return 304 Not Modified
+    let req_304 = Request::builder()
+        .method(Method::GET)
+        .uri(thumb_url)
+        .header("if-none-match", &etag)
+        .body(Body::empty())
+        .unwrap();
+    let res_304 = app.clone().oneshot(req_304).await.unwrap();
+    assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 3b. Atomic .xmp rating / flag endpoint
+    let dng_photo_id = dng_only["id"].as_str().unwrap();
+    let rate_uri = format!(
+        "/api/albums/{}/photos/{}/rating",
+        urlencoding::encode("Work/2026/20260904 Studio Noord"),
+        urlencoding::encode(dng_photo_id)
+    );
+    let (r_status, r_json) = send_json(
+        &app,
+        Method::POST,
+        &rate_uri,
+        Some(json!({ "rating": 4, "pickFlag": "pick" })),
+    )
+    .await;
+    assert_eq!(r_status, StatusCode::OK);
+    assert_eq!(r_json["ok"], true);
+    assert_eq!(r_json["xmp"]["rating"], 4);
+    assert_eq!(r_json["xmp"]["pickFlag"], "pick");
+    let (_, work_after_rate) = send_json(&app, Method::GET, &work_uri, None).await;
+    let rated_photo = work_after_rate["photos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == dng_photo_id)
+        .unwrap();
+    assert_eq!(rated_photo["xmp"]["rating"], 4);
+    assert_eq!(rated_photo["xmp"]["pickFlag"], "pick");
+
+    // 3c. SSE /api/events header check + cancel nonexistent job
+    let req_sse = Request::builder()
+        .method(Method::GET)
+        .uri("/api/events")
+        .body(Body::empty())
+        .unwrap();
+    let res_sse = app.clone().oneshot(req_sse).await.unwrap();
+    assert_eq!(res_sse.status(), StatusCode::OK);
+    let sse_ct = res_sse
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        sse_ct.starts_with("text/event-stream"),
+        "Expected text/event-stream, got {}",
+        sse_ct
+    );
+
+    let (c_status, c_json) =
+        send_json(&app, Method::POST, "/api/jobs/nonexistent/cancel", None).await;
+    assert_eq!(c_status, StatusCode::OK);
+    assert_eq!(c_json["ok"], false);
+    assert_eq!(c_json["jobId"], "nonexistent");
 
     // Verify Phase 2 initial seeded publish state BEFORE Phase 1 offloads Tschengla
     let (status, p_status1) = send_json(&app, Method::GET, "/api/publish/status", None).await;
@@ -268,6 +346,13 @@ async fn end_to_end_phase1_and_phase2_workflows() {
     )
     .await;
     assert_eq!(offload_res["status"], "completed");
+
+    // Offline cover warmed into redb before local copy was deleted
+    let (cov_status, cov_ct, cov_bytes) =
+        send_raw(&app, &format!("/api/albums/{}/cover/0", tschengla_enc)).await;
+    assert_eq!(cov_status, StatusCode::OK);
+    assert_eq!(cov_ct.as_deref(), Some("image/webp"));
+    assert!(cov_bytes.len() > 200);
 
     let (_, pull_res) = send_json(
         &app,

@@ -1,3 +1,4 @@
+use crate::cache_db;
 use crate::config::{parse_and_validate_album_id, resolve_album_path};
 use crate::exif::read_exif_summary;
 use crate::models::{
@@ -11,8 +12,8 @@ use rayon::prelude::*;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::process::Command;
 
 pub fn is_raw_subfolder(name: &str) -> bool {
@@ -309,10 +310,88 @@ pub fn build_nas_remote_spec(config: &AppConfig, sub_path: &str, trailing_slash:
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct NasScanResult {
     pub reachable: bool,
     pub albums: HashMap<String, ScannedAlbumFiles>,
     pub error: Option<String>,
+}
+
+const NAS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+struct CachedNasEntry {
+    key: String,
+    fetched_at: Instant,
+    result: NasScanResult,
+}
+
+struct NasScanCache {
+    // Holding this async mutex across refresh coalesces concurrent callers into 1 SSH scan.
+    entry: tokio::sync::Mutex<Option<CachedNasEntry>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+fn nas_cache() -> &'static Arc<NasScanCache> {
+    static CACHE: OnceLock<Arc<NasScanCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Arc::new(NasScanCache {
+            entry: tokio::sync::Mutex::new(None),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        })
+    })
+}
+
+fn nas_cache_key(config: &AppConfig) -> String {
+    let cats: Vec<&str> = config.categories.iter().map(|c| c.as_str()).collect();
+    format!(
+        "{:?}|{}|{}|{}|{}|{}|{}",
+        config.nas_mode,
+        config.nas_local_path,
+        config.nas_ssh_host,
+        config.nas_ssh_port,
+        config.nas_ssh_user,
+        config.nas_remote_path,
+        cats.join(",")
+    )
+}
+
+pub fn invalidate_nas_scan_cache() {
+    let cache = nas_cache();
+    cache
+        .generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut guard) = cache.entry.try_lock() {
+        *guard = None;
+    }
+}
+
+pub async fn get_cached_nas_scan(config: &AppConfig, force_refresh: bool) -> NasScanResult {
+    let cache = nas_cache();
+    let key = nas_cache_key(config);
+    let mut guard = cache.entry.lock().await;
+    let gen_before = cache.generation.load(std::sync::atomic::Ordering::SeqCst);
+
+    if !force_refresh {
+        if let Some(ref entry) = *guard {
+            if entry.key == key && entry.fetched_at.elapsed() < NAS_CACHE_TTL {
+                return entry.result.clone();
+            }
+        }
+    }
+
+    let result = scan_nas_root(config).await;
+    let gen_after = cache.generation.load(std::sync::atomic::Ordering::SeqCst);
+    // Avoid overwriting with stale results if invalidated while scanning.
+    if gen_before == gen_after {
+        *guard = Some(CachedNasEntry {
+            key,
+            fetched_at: Instant::now(),
+            result: result.clone(),
+        });
+    } else {
+        *guard = None;
+    }
+    result
 }
 
 pub async fn scan_nas_root(config: &AppConfig) -> NasScanResult {
@@ -633,13 +712,95 @@ fn files_differ(local_files: &[FileEntryMeta], nas_files: &[FileEntryMeta]) -> b
     false
 }
 
-pub async fn list_merged_albums(config: &AppConfig) -> MergedAlbumsResponse {
-    let local_root = config.local_root.clone();
-    let cats = config.categories.clone();
-    let local_future = tokio::task::spawn_blocking(move || scan_local_root(&local_root, &cats));
-    let (local_res, nas_scan) = tokio::join!(local_future, scan_nas_root(config));
-    let local_albums = local_res.unwrap_or_default();
+fn build_album_summary_for_pair(
+    album_id: &str,
+    local: Option<&ScannedAlbumFiles>,
+    nas: Option<&ScannedAlbumFiles>,
+    nas_reachable: bool,
+    units: &[PhotoUnit],
+) -> Option<AlbumSummary> {
+    let meta = local.or(nas)?;
+    let has_local = local.is_some();
+    let has_nas = nas.is_some();
 
+    let (sync_status, has_pending_changes) = if !nas_reachable {
+        (
+            if has_local {
+                AlbumSyncStatus::NasUnreachable
+            } else {
+                AlbumSyncStatus::NasOnly
+            },
+            false,
+        )
+    } else if has_local && !has_nas {
+        (AlbumSyncStatus::LocalOnly, true)
+    } else if !has_local && has_nas {
+        (AlbumSyncStatus::NasOnly, false)
+    } else {
+        let differ = files_differ(&local.unwrap().files, &nas.unwrap().files);
+        (
+            if differ {
+                AlbumSyncStatus::OutOfSync
+            } else {
+                AlbumSyncStatus::Synced
+            },
+            differ,
+        )
+    };
+
+    let mut cover_thumbnails: Vec<String> = units
+        .iter()
+        .filter_map(|u| u.thumbnail_url.clone())
+        .take(4)
+        .collect();
+
+    if cover_thumbnails.is_empty() {
+        let cached_indices = cache_db::list_album_cover_indices(album_id);
+        let encoded_id = urlencoding::encode(album_id);
+        for idx in cached_indices {
+            cover_thumbnails.push(format!("/api/albums/{}/cover/{}", encoded_id, idx));
+        }
+    }
+
+    let (date_prefix, title) = parse_album_folder_name(&meta.folder_name);
+
+    Some(AlbumSummary {
+        id: album_id.to_string(),
+        category: meta.category,
+        year: meta.year.clone(),
+        folder_name: meta.folder_name.clone(),
+        date_prefix,
+        title,
+        sync_status,
+        has_local,
+        has_nas,
+        local_photo_count: units.len(),
+        local_file_count: local.map(|l| l.files.len()).unwrap_or(0),
+        local_bytes: local.map(|l| l.total_bytes).unwrap_or(0),
+        nas_file_count: nas.map(|n| n.files.len()).unwrap_or(0),
+        nas_bytes: nas.map(|n| n.total_bytes).unwrap_or(0),
+        raw_count: units.iter().filter(|u| u.raw_file.is_some()).count(),
+        jpeg_count: units
+            .iter()
+            .filter(|u| u.jpeg_file.is_some() || u.other_image_file.is_some())
+            .count(),
+        edited_count: units.iter().filter(|u| u.has_rapid_raw_edits).count(),
+        latest_mtime_ms: local
+            .map(|l| l.latest_mtime_ms)
+            .unwrap_or(0.0)
+            .max(nas.map(|n| n.latest_mtime_ms).unwrap_or(0.0)),
+        cover_thumbnails,
+        has_pending_changes,
+        local_path: local.map(|l| l.dir_path.clone()),
+        nas_path: nas.map(|n| n.dir_path.clone()),
+    })
+}
+
+pub fn list_merged_albums_from_scans(
+    config: &AppConfig,
+    local_albums: &HashMap<String, ScannedAlbumFiles>,
+    nas_scan: &NasScanResult,
+) -> MergedAlbumsResponse {
     let mut all_ids: HashSet<String> = HashSet::new();
     all_ids.extend(local_albums.keys().cloned());
     all_ids.extend(nas_scan.albums.keys().cloned());
@@ -650,85 +811,21 @@ pub async fn list_merged_albums(config: &AppConfig) -> MergedAlbumsResponse {
     for album_id in all_ids {
         let local = local_albums.get(&album_id);
         let nas = nas_scan.albums.get(&album_id);
-        let Some(meta) = local.or(nas) else {
-            continue;
-        };
-        let has_local = local.is_some();
-        let has_nas = nas.is_some();
-
-        let (sync_status, has_pending_changes) = if !nas_scan.reachable {
-            (
-                if has_local {
-                    AlbumSyncStatus::NasUnreachable
-                } else {
-                    AlbumSyncStatus::NasOnly
-                },
-                false,
-            )
-        } else if has_local && !has_nas {
-            (AlbumSyncStatus::LocalOnly, true)
-        } else if !has_local && has_nas {
-            (AlbumSyncStatus::NasOnly, false)
-        } else {
-            let differ = files_differ(
-                &local.unwrap().files,
-                &nas.unwrap().files,
-            );
-            (
-                if differ {
-                    AlbumSyncStatus::OutOfSync
-                } else {
-                    AlbumSyncStatus::Synced
-                },
-                differ,
-            )
-        };
-
         let units = group_files_into_photo_units(
             &album_id,
             local.map(|l| l.files.as_slice()).unwrap_or(&[]),
             nas.map(|n| n.files.as_slice()).unwrap_or(&[]),
             nas_readable_locally,
         );
-
-        let cover_thumbnails: Vec<String> = units
-            .iter()
-            .filter_map(|u| u.thumbnail_url.clone())
-            .take(4)
-            .collect();
-
-        let (date_prefix, title) = parse_album_folder_name(&meta.folder_name);
-
-        summaries.push(AlbumSummary {
-            id: album_id,
-            category: meta.category,
-            year: meta.year.clone(),
-            folder_name: meta.folder_name.clone(),
-            date_prefix,
-            title,
-            sync_status,
-            has_local,
-            has_nas,
-            local_photo_count: units.len(),
-            local_file_count: local.map(|l| l.files.len()).unwrap_or(0),
-            local_bytes: local.map(|l| l.total_bytes).unwrap_or(0),
-            nas_file_count: nas.map(|n| n.files.len()).unwrap_or(0),
-            nas_bytes: nas.map(|n| n.total_bytes).unwrap_or(0),
-            raw_count: units.iter().filter(|u| u.raw_file.is_some()).count(),
-            jpeg_count: units
-                .iter()
-                .filter(|u| u.jpeg_file.is_some() || u.other_image_file.is_some())
-                .count(),
-            edited_count: units.iter().filter(|u| u.has_rapid_raw_edits).count(),
-            latest_mtime_ms: local
-                .map(|l| l.latest_mtime_ms)
-                .unwrap_or(0.0)
-                .max(nas.map(|n| n.latest_mtime_ms).unwrap_or(0.0)),
-            cover_thumbnails,
-            has_pending_changes,
-            local_path: local.map(|l| l.dir_path.clone()),
-            nas_path: nas.map(|n| n.dir_path.clone()),
-        });
+        if let Some(summary) = build_album_summary_for_pair(
+            &album_id,
+            local,
+            nas,
+            nas_scan.reachable,
+            &units,
+        ) {
+            summaries.push(summary);
+        }
     }
 
     summaries.sort_by(|a, b| {
@@ -740,119 +837,151 @@ pub async fn list_merged_albums(config: &AppConfig) -> MergedAlbumsResponse {
     MergedAlbumsResponse {
         albums: summaries,
         nas_reachable: nas_scan.reachable,
-        nas_error: nas_scan.error,
+        nas_error: nas_scan.error.clone(),
     }
 }
 
-pub async fn get_album_detail(config: &AppConfig, album_id: &str) -> Result<Option<AlbumDetail>> {
+pub async fn list_merged_albums_with_refresh(
+    config: &AppConfig,
+    force_refresh: bool,
+) -> MergedAlbumsResponse {
+    let local_root = config.local_root.clone();
+    let cats = config.categories.clone();
+    let local_future = tokio::task::spawn_blocking(move || scan_local_root(&local_root, &cats));
+    let (local_res, nas_scan) =
+        tokio::join!(local_future, get_cached_nas_scan(config, force_refresh));
+    let local_albums = local_res.unwrap_or_default();
+    list_merged_albums_from_scans(config, &local_albums, &nas_scan)
+}
+
+pub async fn list_merged_albums(config: &AppConfig) -> MergedAlbumsResponse {
+    list_merged_albums_with_refresh(config, false).await
+}
+
+fn hydrate_photo_units(dir: &Path, units: Vec<PhotoUnit>) -> Vec<PhotoUnit> {
+    units
+        .into_par_iter()
+        .map(|mut unit| {
+            let xmp_meta = unit
+                .xmp_file
+                .as_ref()
+                .and_then(|f| read_xmp_file(&dir.join(&f.name)));
+            let rrdata_meta = unit
+                .rrdata_file
+                .as_ref()
+                .and_then(|f| read_rrdata_metadata(&dir.join(&f.name)));
+            let prefer_rrdata = match (&unit.rrdata_file, &unit.xmp_file) {
+                (Some(rr), Some(x)) => rr.mtime_ms > x.mtime_ms,
+                _ => false,
+            };
+            unit.xmp = merge_sidecar_metadata(xmp_meta, rrdata_meta, prefer_rrdata);
+            let exif_source = unit
+                .jpeg_file
+                .as_ref()
+                .or(unit.raw_file.as_ref())
+                .or(unit.other_image_file.as_ref());
+            if let Some(src) = exif_source {
+                let exif = read_exif_summary(&dir.join(&src.name), src.size, src.mtime_ms);
+                if let Some(ref cap) = exif.captured_at {
+                    unit.captured_at = Some(cap.clone());
+                }
+                unit.exif = Some(exif);
+            }
+            unit
+        })
+        .collect()
+}
+
+pub fn build_album_detail_from_scans(
+    config: &AppConfig,
+    album_id: &str,
+    local_albums: &HashMap<String, ScannedAlbumFiles>,
+    nas_scan: &NasScanResult,
+) -> Result<Option<AlbumDetail>> {
     let parsed = parse_and_validate_album_id(album_id)?;
-    let merged = list_merged_albums(config).await;
-    let Some(summary) = merged
-        .albums
-        .into_iter()
-        .find(|a| a.id == parsed.normalized_id)
-    else {
+    let local = local_albums.get(&parsed.normalized_id);
+    let nas = nas_scan.albums.get(&parsed.normalized_id);
+    if local.is_none() && nas.is_none() {
+        return Ok(None);
+    }
+
+    let nas_readable_locally = config.nas_mode == NasMode::Local
+        && nas_scan.reachable
+        && !config.nas_local_path.trim().is_empty();
+    let local_files = local.map(|s| s.files.as_slice()).unwrap_or(&[]);
+    let nas_files = nas.map(|s| s.files.as_slice()).unwrap_or(&[]);
+
+    let mut units = group_files_into_photo_units(
+        &parsed.normalized_id,
+        local_files,
+        nas_files,
+        nas_readable_locally,
+    );
+
+    let Some(summary) = build_album_summary_for_pair(
+        &parsed.normalized_id,
+        local,
+        nas,
+        nas_scan.reachable,
+        &units,
+    ) else {
         return Ok(None);
     };
 
-    let local_dir = resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)?;
-    let local_scanned = if summary.has_local {
-        Some(scan_directory_files(
-            &local_dir,
-            &parsed.normalized_id,
-            parsed.category,
-            &parsed.year,
-            &parsed.folder_name,
-        ))
+    let readable_dir = if let Some(l) = local {
+        Some(Path::new(&l.dir_path).to_path_buf())
+    } else if nas_readable_locally {
+        nas.map(|n| Path::new(&n.dir_path).to_path_buf())
     } else {
         None
     };
 
-    let nas_readable_locally = config.nas_mode == NasMode::Local
-        && merged.nas_reachable
-        && !config.nas_local_path.trim().is_empty();
-    let mut nas_dir: Option<std::path::PathBuf> = None;
-    let nas_files: Vec<FileEntryMeta> = if nas_readable_locally && summary.has_nas {
-        let nd = resolve_album_path(Path::new(&config.nas_local_path), &parsed.normalized_id)
-            .map_err(|e| anyhow!("{}", e))?;
-        let scanned = scan_directory_files(
-            &nd,
-            &parsed.normalized_id,
-            parsed.category,
-            &parsed.year,
-            &parsed.folder_name,
-        );
-        nas_dir = Some(nd);
-        scanned.files
-    } else if config.nas_mode == NasMode::Ssh && summary.has_nas {
-        let nas_scan = scan_nas_root(config).await;
-        nas_scan
-            .albums
-            .get(&parsed.normalized_id)
-            .map(|a| a.files.clone())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let mut units = group_files_into_photo_units(
-        &parsed.normalized_id,
-        local_scanned
-            .as_ref()
-            .map(|s| s.files.as_slice())
-            .unwrap_or(&[]),
-        &nas_files,
-        nas_readable_locally,
-    );
-
-    let readable_dir = if local_scanned.is_some() {
-        Some(local_dir)
-    } else {
-        nas_dir
-    };
-
     if let Some(dir) = readable_dir {
-        units = tokio::task::spawn_blocking(move || {
-            units
-                .into_par_iter()
-                .map(|mut unit| {
-                    let xmp_meta = unit
-                        .xmp_file
-                        .as_ref()
-                        .and_then(|f| read_xmp_file(&dir.join(&f.name)));
-                    let rrdata_meta = unit
-                        .rrdata_file
-                        .as_ref()
-                        .and_then(|f| read_rrdata_metadata(&dir.join(&f.name)));
-                    let prefer_rrdata = match (&unit.rrdata_file, &unit.xmp_file) {
-                        (Some(rr), Some(x)) => rr.mtime_ms > x.mtime_ms,
-                        _ => false,
-                    };
-                    unit.xmp = merge_sidecar_metadata(xmp_meta, rrdata_meta, prefer_rrdata);
-                    let exif_source = unit
-                        .jpeg_file
-                        .as_ref()
-                        .or(unit.raw_file.as_ref())
-                        .or(unit.other_image_file.as_ref());
-                    if let Some(src) = exif_source {
-                        let exif = read_exif_summary(&dir.join(&src.name), src.size, src.mtime_ms);
-                        if let Some(ref cap) = exif.captured_at {
-                            unit.captured_at = Some(cap.clone());
-                        }
-                        unit.exif = Some(exif);
-                    }
-                    unit
-                })
-                .collect()
-        })
-        .await
-        .unwrap_or_default();
+        units = hydrate_photo_units(&dir, units);
     }
 
     Ok(Some(AlbumDetail {
         summary,
         photos: units,
     }))
+}
+
+pub async fn get_album_detail(config: &AppConfig, album_id: &str) -> Result<Option<AlbumDetail>> {
+    let parsed = parse_and_validate_album_id(album_id)?;
+    let local_dir = resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)?;
+    let norm_id_for_local = parsed.normalized_id.clone();
+    let category = parsed.category;
+    let year = parsed.year.clone();
+    let folder_name = parsed.folder_name.clone();
+
+    let local_future = tokio::task::spawn_blocking(move || {
+        if local_dir.is_dir() {
+            Some(scan_directory_files(
+                &local_dir,
+                &norm_id_for_local,
+                category,
+                &year,
+                &folder_name,
+            ))
+        } else {
+            None
+        }
+    });
+    let (local_res, nas_scan) = tokio::join!(local_future, get_cached_nas_scan(config, false));
+    let local_scanned = local_res.unwrap_or(None);
+
+    let mut local_map = HashMap::new();
+    if let Some(s) = local_scanned {
+        local_map.insert(parsed.normalized_id.clone(), s);
+    }
+
+    let cfg_owned = config.clone();
+    let norm_id = parsed.normalized_id;
+    tokio::task::spawn_blocking(move || {
+        build_album_detail_from_scans(&cfg_owned, &norm_id, &local_map, &nas_scan)
+    })
+    .await
+    .map_err(|e| anyhow!("{}", e))?
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ import {
   PHOTO_CATEGORIES,
   PhotoCategory,
 } from '@eridani/shared';
-import { api } from '../api/client';
+import { api, resolveMediaUrl } from '../api/client';
 import { formatBytes } from '../utils/format';
 
 interface IngestViewProps {
@@ -294,7 +294,7 @@ export function IngestView({
                           const hasRaw = photo.files.some((f) => f.kind === 'raw');
                           const hasJpg = photo.files.some((f) => f.kind === 'jpeg');
                           const thumbUrl = photo.previewPath
-                            ? `/api/ingest/devices/${encodeURIComponent(scan.device.id)}/thumb?file=${encodeURIComponent(photo.previewPath)}`
+                            ? resolveMediaUrl(`/api/ingest/devices/${encodeURIComponent(scan.device.id)}/thumb?file=${encodeURIComponent(photo.previewPath)}`)
                             : undefined;
 
                           return (

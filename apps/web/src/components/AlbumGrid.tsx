@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Folder, HardDrive, Search, Sparkles, Sliders } from 'lucide-react';
 import { AlbumSummary, AlbumSyncStatus, PhotoCategory } from '@eridani/shared';
+import { resolveMediaUrl } from '../api/client';
 import { formatBytes, statusLabel } from '../utils/format';
 
 interface AlbumGridProps {
@@ -137,7 +138,7 @@ export function AlbumGrid({
                 <div className={`album-cover ${coverClass}`}>
                   {thumbs.length > 0 ? (
                     thumbs.map((url, idx) => (
-                      <img key={url} src={url} alt={`${album.title} preview ${idx + 1}`} loading="lazy" />
+                      <img key={url} src={resolveMediaUrl(url)} alt={`${album.title} preview ${idx + 1}`} loading="lazy" />
                     ))
                   ) : (
                     <div className="album-cover-empty">

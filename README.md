@@ -48,7 +48,7 @@ Keep `Work/` private by default and publish `Personal/` and `Analog/` albums (or
 
 ### Prerequisites
 - **Rust 1.80+** (`rustup.rs`) and a C compiler (`xcode-select --install` on macOS, `build-essential` on Linux, MSVC Build Tools on Windows) for static `libwebp`
-- **Node.js 20+** (only needed to develop/build the React UI — release builds embed the frontend into a single **~14 MB** binary)
+- **Node.js 20+** (only needed to develop/build the React UI — release builds embed the frontend into a single **~12 MB** LTO-stripped binary including `redb`, `notify`, Brotli/Gzip compression, and static `libwebp`)
 - `rsync` and `ssh` (built into macOS & Linux; available via WSL/Git Bash/OpenSSH on Windows)
 - [RapidRAW](https://www.getrapidraw.com/) installed at `/Applications/RapidRAW.app` (macOS), `C:\Program Files\RapidRAW\RapidRAW.exe` (Windows), or on `PATH` (Linux)
   - *Recommended:* Enable **Create Missing XMP Files** in RapidRAW settings so ratings, pick/reject flags, and keywords stay readable in Eridani.
@@ -66,13 +66,34 @@ Open **http://127.0.0.1:5173** in your browser.
 For a standalone single-binary release (embeds the React UI inside `target/release/eridani-server`):
 ```bash
 npm run build
-npm run start
+./target/release/eridani-server --open
 ```
-Then open **http://127.0.0.1:3847**.
+CLI flags: `--host <ADDR>`, `--port <PORT>` (default `3847`), `--open` (auto-launch browser), `--sandbox` (seed and activate the safe local sandbox on startup), `--version`, `--help`.
+
+### Native Desktop App (Tauri v2)
+Eridani also includes an optional **Tauri v2** native desktop wrapper (`apps/desktop/src-tauri`) for macOS, Windows, and Linux with an embedded `eridani-server` on an ephemeral localhost port, system tray icon (Open / Rescan / Quit), and native OS folder/file pickers in **Settings**:
+```bash
+npm run build
+npm run desktop:check
+# Or with Tauri CLI installed (cargo install tauri-cli --version '^2'):
+cargo tauri build --manifest-path apps/desktop/src-tauri/Cargo.toml
+```
+*(Linux build deps: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf`.)*
 
 On first launch, you can either:
 - Click **Launch Safe Local Sandbox** to test every feature against an isolated mock archive, mock NAS, mock Synology Photos target, and mock Leica SD card in `~/.eridani/sandbox` with zero risk to your real files, or
 - Open **Settings** to point Eridani at your real local archive and Synology NAS.
+
+---
+
+## Key Features & Optimizations
+
+- **Singleflight NAS Scan Cache:** Coalesces concurrent SSH `rsync --list-only` requests (30s TTL, auto-invalidated on mutations and manual Rescan) and reuses one snapshot in parallel with `rayon` for Publish status — eliminating N+1 SSH round-trips.
+- **Fast RAW Previews & Thumbnail Pipeline:** Direct TIFF/DNG IFD/SubIFD seek-based preview extraction (with linear byte-scan fallback), single-pass SIMD `fast_image_resize` for all pixel formats, bounded-concurrency singleflight WebP encoding, and HTTP `ETag` / `304 Not Modified` caching.
+- **Durable Embedded Cache (`redb`):** Crash-safe pure-Rust key-value cache in `~/.eridani/cache/eridani-cache.redb` storing EXIF summaries and persistent offline WebP cover thumbnails so offloaded `NAS only` albums retain covers.
+- **Live Filesystem & Device Watching (`notify` + SSE):** Automatically detects `.rrdata`/`.xmp`/photo changes and mounted SD cards over `GET /api/events` (unbuffered outside Brotli/Gzip `CompressionLayer`), with real-time progress and cancellation for `rsync`, ingest, and publish jobs.
+- **Keyboard-First Culling & Virtualized Grid:** Rate (`1`–`5`, `0` clear), Pick (`P`), and Reject (`X`) directly in the Lightbox — atomically updating standard `.xmp` sidecars while preserving existing keywords/titles — and scroll 1,000+ shot albums smoothly via `@tanstack/react-virtual`.
+- **Parallel Publishing:** `publish_album` renders pure-Rust JPEGs in parallel via `rayon` and pipelines RapidRAW CLI renders with bounded concurrency.
 
 ---
 
@@ -112,12 +133,13 @@ SSH + `rsync` with key authentication is faster, more reliable over Wi-Fi, and c
 
 ```text
 eridani-photo-manager/
-├── Cargo.toml                  # Rust workspace manifest
+├── Cargo.toml                  # Rust workspace manifest (LTO release profile)
 ├── crates/
-│   ├── eridani-core/           # Pure domain crate (scanner, XMP, EXIF, DNG preview, SIMD/WebP, ingest, rsync, publish, sandbox)
-│   └── eridani-server/         # Thin Axum 0.8 HTTP server with optional `embed-web` single-binary assets
+│   ├── eridani-core/           # Pure domain crate (scanner, singleflight cache, redb, notify, XMP writer, EXIF, IFD seek, SIMD/WebP, ingest, rsync, publish, sandbox)
+│   └── eridani-server/         # Thin Axum 0.8 HTTP + SSE server with Brotli/Gzip, ETag/304, CLI flags, and optional `embed-web`
 ├── packages/shared/            # Shared TypeScript type definitions matching eridani-core serde models
-├── apps/web/                   # React + Vite + Vanilla CSS darkroom web UI
+├── apps/web/                   # React + Vite darkroom UI (virtualized grid, Lightbox culling, live job bar, SSE)
+├── apps/desktop/src-tauri/     # Optional Tauri v2 native desktop shell (tray icon, native pickers, embedded server)
 └── docs/screenshots/           # UI screenshots
 ```
 
@@ -126,10 +148,11 @@ eridani-photo-manager/
 | Command | Description |
 | --- | --- |
 | `npm run dev` | Run Rust Axum API (`:3847`) and Vite UI (`:5173`) concurrently |
-| `npm run build` | Build React UI and compile single-binary release (`cargo build --release -p eridani-server --features embed-web`) |
+| `npm run build` | Build React UI and compile LTO-stripped single-binary release (`target/release/eridani-server`) |
 | `npm run start` | Run the embedded release binary (`./target/release/eridani-server` on `:3847`) |
 | `npm run test` | Run Rust unit & end-to-end Axum integration tests (`cargo test --workspace`) |
 | `npm run typecheck` | Typecheck TS workspaces and run `cargo check --workspace` |
+| `npm run desktop:check` | Verify the Tauri v2 native desktop wrapper compiles cleanly |
 
 ---
 
@@ -138,4 +161,4 @@ eridani-photo-manager/
 - **Phase 1 (Done):** Unified Local + NAS album browser, RAW+JPEG+sidecar grouping, RapidRAW/Finder integration, SD card ingest with duplicate detection, `rsync` dry-run/push/pull/checksum-verified offload, and Safe Local Sandbox.
 - **Phase 2 (Done):** One-way **Publish to Synology Photos** — per-album publish rules (`All non-rejected`, `Picks only`, `3★+` / `4★+` / `5★`), `Work/` hidden and private by default, RapidRAW CLI headless rendering with metadata preservation, deterministic fingerprint stale detection, incremental re-publish, and `rsync --delete` pruning/unpublish.
 - **Phase 3 (Done):** Cross-platform **Rust backend** (`eridani-core` + Axum `eridani-server`) with `rayon` parallelism, SIMD `fast_image_resize`, static C `libwebp` thumbnails, `img-parts` EXIF/ICC preservation, single-binary embedded web UI, and macOS/Linux/Windows device & launcher support. Legacy Node server removed.
-- **Next (Optional):** Wrap `eridani-core` + `apps/web` in a **Tauri v2** native desktop shell for macOS, Windows, and Linux.
+- **Phase 4 (Done):** **Pass A** (singleflight NAS cache, TIFF/DNG IFD seek previews, `redb` cache, thumbnail singleflight/`ETag`/`304`, parallel publishing, Brotli/Gzip, LTO binary, CLI flags), **Pass B** (`notify` + SSE live updates, streaming job progress/cancellation, Lightbox `1`–`5`/`P`/`X` `.xmp` culling, virtualized photo grid, offline NAS covers), and **Pass C** (**Tauri v2** native desktop wrapper with tray icon and native OS pickers).

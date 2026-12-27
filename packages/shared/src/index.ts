@@ -309,3 +309,52 @@ export interface PublishOverview {
   recentJobs: PublishJobResult[];
 }
 
+export interface PhotoRatingPatch {
+  rating?: number | null;
+  pickFlag?: 'pick' | 'reject' | 'none';
+}
+
+export type ServerEvent =
+  | {
+      type: 'library_changed';
+      reason: string;
+      albumId?: string;
+    }
+  | {
+      type: 'devices_changed';
+      devices: IngestDevice[];
+    }
+  | {
+      type: 'job_progress';
+      jobId: string;
+      kind: string;
+      albumId?: string;
+      status: string;
+      percent: number;
+      currentFile?: string;
+      completed: number;
+      total: number;
+      message: string;
+    }
+  | {
+      type: 'job_finished';
+      jobId: string;
+      kind: string;
+      albumId?: string;
+      status: string;
+      message: string;
+    };
+
+export interface LiveJobState {
+  jobId: string;
+  kind: string;
+  albumId?: string;
+  status: string;
+  percent: number;
+  currentFile?: string;
+  completed: number;
+  total: number;
+  message: string;
+}
+
+

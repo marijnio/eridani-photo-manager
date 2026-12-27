@@ -1,6 +1,8 @@
+pub mod cache_db;
 pub mod config;
 pub mod devices;
 pub mod dng_preview;
+pub mod events;
 pub mod exif;
 pub mod ingest;
 pub mod models;
@@ -10,4 +12,5 @@ pub mod sandbox;
 pub mod scanner;
 pub mod sync;
 pub mod thumbnails;
+pub mod watcher;
 pub mod xmp;

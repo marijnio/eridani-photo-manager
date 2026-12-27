@@ -1201,6 +1201,192 @@ button {
   background: #12100d;
 }
 
+/* Live SSE Job Progress Bar */
+.live-job-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 24px;
+  background: rgba(20, 20, 23, 0.92);
+  border-bottom: 1px solid var(--border-subtle);
+  backdrop-filter: blur(10px);
+}
+
+.live-job-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.live-job-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.live-job-kind {
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.live-job-msg {
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.live-job-file {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.live-job-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.live-job-track {
+  width: 140px;
+  height: 6px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  position: relative;
+}
+
+.live-job-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 160ms ease;
+}
+
+.live-job-fill.indeterminate {
+  width: 40%;
+  position: absolute;
+  animation: eridani-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes eridani-indeterminate {
+  0% {
+    left: -40%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+
+.live-job-pct {
+  width: 34px;
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+/* Lightbox Keyboard Culling Controls */
+.cull-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cull-stars {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cull-star-btn {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  border-radius: 6px;
+  width: 32px;
+  height: 30px;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition: all var(--transition-fast);
+}
+
+.cull-star-btn:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.cull-star-btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.cull-clear-btn {
+  margin-left: 4px;
+  padding: 0 8px;
+  height: 30px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.cull-clear-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.cull-flags {
+  display: flex;
+  gap: 8px;
+}
+
+.cull-flag-btn {
+  flex: 1;
+  justify-content: center;
+  gap: 6px;
+}
+
+.cull-flag-btn.pick {
+  border-color: rgba(79, 184, 135, 0.5);
+  background: rgba(79, 184, 135, 0.14);
+  color: var(--status-synced);
+}
+
+.cull-flag-btn.reject {
+  border-color: rgba(229, 83, 75, 0.5);
+  background: rgba(229, 83, 75, 0.14);
+  color: var(--status-danger);
+}
+
+.cull-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.keycap {
+  display: inline-block;
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.05);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.25;
+  color: var(--text-secondary);
+}
+
 @media (max-width: 960px) {
   .app-shell {
     grid-template-columns: 1fr;

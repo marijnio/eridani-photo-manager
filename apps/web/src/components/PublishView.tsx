@@ -14,7 +14,7 @@ import {
   PublishOverview,
   PublishSelectionMode,
 } from '@eridani/shared';
-import { api } from '../api/client';
+import { api, resolveMediaUrl } from '../api/client';
 import { formatBytes, formatShortDate } from '../utils/format';
 
 interface PublishViewProps {
@@ -390,7 +390,7 @@ export function PublishView({
 
                     <div className="publish-thumb" onClick={() => onOpenAlbum(album.albumId)}>
                       {album.coverThumbnail ? (
-                        <img src={album.coverThumbnail} alt={album.title} loading="lazy" />
+                        <img src={resolveMediaUrl(album.coverThumbnail)} alt={album.title} loading="lazy" />
                       ) : (
                         <Folder size={16} color="var(--text-muted)" />
                       )}

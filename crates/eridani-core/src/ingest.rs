@@ -1,16 +1,22 @@
 use crate::config::{parse_and_validate_album_id, resolve_album_path};
+use crate::events::{global_event_hub, ServerEvent};
 use crate::exif::read_exif_summary;
 use crate::models::{
     AppConfig, FileKind, IngestCandidateFile, IngestCandidatePhoto, IngestDateGroup, IngestDevice,
     IngestRequest, IngestResult, IngestScanResult,
 };
-use crate::scanner::{classify_file_kind, extract_logical_stem, scan_local_root, scan_nas_root};
+use crate::scanner::{
+    classify_file_kind, extract_logical_stem, get_cached_nas_scan, invalidate_nas_scan_cache,
+    scan_local_root,
+};
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::UNIX_EPOCH;
+use uuid::Uuid;
 use walkdir::WalkDir;
 
 struct DiscoveredFile {
@@ -73,7 +79,7 @@ async fn build_imported_signature_index(config: &AppConfig) -> HashMap<String, S
     let cats = config.categories.clone();
     let (local_res, nas_scan) = tokio::join!(
         tokio::task::spawn_blocking(move || scan_local_root(&local_root, &cats)),
-        scan_nas_root(config)
+        get_cached_nas_scan(config, false)
     );
     let local_albums = local_res.unwrap_or_default();
 
@@ -290,8 +296,30 @@ pub async fn run_ingest(
     let mut skipped_photos = 0usize;
     let mut bytes_copied = 0u64;
     let mut errors = Vec::new();
+    let total = request.photo_ids.len();
+    let job_id = Uuid::new_v4().to_string()[..8].to_string();
+    let hub = global_event_hub();
+    let cancel_flag = hub.register_job(&job_id);
+    let mut cancelled = false;
 
-    for photo_id in &request.photo_ids {
+    hub.publish(ServerEvent::JobProgress {
+        job_id: job_id.clone(),
+        kind: "ingest".to_string(),
+        album_id: Some(parsed.normalized_id.clone()),
+        status: "running".to_string(),
+        percent: 0,
+        current_file: None,
+        completed: 0,
+        total,
+        message: format!("Importing {} shot(s)...", total),
+    });
+
+    for (idx, photo_id) in request.photo_ids.iter().enumerate() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            cancelled = true;
+            errors.push("Ingest cancelled by user.".to_string());
+            break;
+        }
         let Some(candidate) = by_id.get(photo_id) else {
             continue;
         };
@@ -331,7 +359,40 @@ pub async fn run_ingest(
         } else {
             skipped_photos += 1;
         }
+
+        let done = idx + 1;
+        let pct = if total > 0 {
+            ((done as f64 / total as f64) * 100.0).round() as u8
+        } else {
+            100
+        };
+        hub.publish(ServerEvent::JobProgress {
+            job_id: job_id.clone(),
+            kind: "ingest".to_string(),
+            album_id: Some(parsed.normalized_id.clone()),
+            status: "running".to_string(),
+            percent: pct,
+            current_file: Some(candidate.stem.clone()),
+            completed: done,
+            total,
+            message: format!("Imported {}/{} shot(s)", done, total),
+        });
     }
+
+    hub.unregister_job(&job_id);
+    invalidate_nas_scan_cache();
+    let finish_msg = if cancelled {
+        format!("Ingest cancelled after {} photo(s).", copied_photos)
+    } else {
+        format!("Imported {} photo(s) ({} files).", copied_photos, copied_files)
+    };
+    hub.publish(ServerEvent::JobFinished {
+        job_id,
+        kind: "ingest".to_string(),
+        album_id: Some(parsed.normalized_id.clone()),
+        status: if cancelled { "failed" } else { "completed" }.to_string(),
+        message: finish_msg,
+    });
 
     Ok(IngestResult {
         album_id: parsed.normalized_id,

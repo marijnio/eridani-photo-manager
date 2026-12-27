@@ -1,8 +1,11 @@
 use crate::models::{PickFlag, XmpMetadata};
+use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::Path;
 use std::sync::OnceLock;
+use uuid::Uuid;
 
 fn decode_xml_entities(value: &str) -> String {
     value
@@ -257,6 +260,127 @@ pub fn merge_sidecar_metadata(
     })
 }
 
+fn upsert_xmp_attr(open_tag: &str, name: &str, value: Option<&str>) -> String {
+    let attr_re = Regex::new(&format!(r#"\s+{}\s*=\s*"[^"]*""#, regex::escape(name))).unwrap();
+    let cleaned = attr_re.replace_all(open_tag, "").into_owned();
+    let Some(val) = value else {
+        return cleaned;
+    };
+    if let Some(pos) = cleaned.rfind("/>") {
+        format!("{} {}=\"{}\"/>", cleaned[..pos].trim_end(), name, val)
+    } else if let Some(pos) = cleaned.rfind('>') {
+        format!("{} {}=\"{}\">", cleaned[..pos].trim_end(), name, val)
+    } else {
+        cleaned
+    }
+}
+
+fn ensure_xmlns(open_tag: &str, prefix: &str, uri: &str) -> String {
+    let attr_name = format!("xmlns:{}", prefix);
+    if open_tag.contains(&attr_name) {
+        open_tag.to_string()
+    } else {
+        upsert_xmp_attr(open_tag, &attr_name, Some(uri))
+    }
+}
+
+fn build_minimal_xmp(rating: Option<i32>, pick_flag: PickFlag) -> String {
+    let rating_val = rating.unwrap_or(0).clamp(0, 5);
+    let pick_label = match pick_flag {
+        PickFlag::Pick => "3",
+        PickFlag::Reject => "1",
+        PickFlag::None => "0",
+    };
+    let good_attr = match pick_flag {
+        PickFlag::Pick => r#" xmpDM:good="true""#,
+        PickFlag::Reject => r#" xmpDM:good="false""#,
+        PickFlag::None => "",
+    };
+    format!(
+        r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+   xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+   xmlns:digiKam="http://www.digikam.org/ns/1.0/"
+   xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
+   xmp:Rating="{rating}"
+   digiKam:PickLabel="{pick}"{good}/>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>
+"#,
+        rating = rating_val,
+        pick = pick_label,
+        good = good_attr
+    )
+}
+
+/// Atomically updates or creates an `.xmp` sidecar with rating (`0..=5`) and/or pick flag.
+/// Preserves existing tags such as `dc:subject`, `dc:title`, `dc:description`, and camera namespaces.
+pub fn write_xmp_cull_metadata(
+    path: &Path,
+    rating: Option<i32>,
+    pick_flag: Option<PickFlag>,
+) -> Result<XmpMetadata> {
+    let next_xml = if path.is_file() {
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        static DESC_RE: OnceLock<Regex> = OnceLock::new();
+        let desc_re = DESC_RE.get_or_init(|| Regex::new(r"(?is)<rdf:Description\b[^>]*>").unwrap());
+        if let Some(m) = desc_re.find(&existing) {
+            let mut tag = m.as_str().to_string();
+            if let Some(r) = rating {
+                let clamped = r.clamp(0, 5);
+                tag = ensure_xmlns(&tag, "xmp", "http://ns.adobe.com/xap/1.0/");
+                tag = upsert_xmp_attr(&tag, "xmp:Rating", Some(&clamped.to_string()));
+                // Remove any child <xmp:Rating>...</xmp:Rating> element so attr is authoritative.
+            }
+            if let Some(flag) = pick_flag {
+                tag = ensure_xmlns(&tag, "digiKam", "http://www.digikam.org/ns/1.0/");
+                tag = ensure_xmlns(&tag, "xmpDM", "http://ns.adobe.com/xmp/1.0/DynamicMedia/");
+                let (pick_label, good_opt) = match flag {
+                    PickFlag::Pick => ("3", Some("true")),
+                    PickFlag::Reject => ("1", Some("false")),
+                    PickFlag::None => ("0", None),
+                };
+                tag = upsert_xmp_attr(&tag, "digiKam:PickLabel", Some(pick_label));
+                tag = upsert_xmp_attr(&tag, "xmpDM:good", good_opt);
+                tag = upsert_xmp_attr(&tag, "crs:Pick", None);
+            }
+            let mut updated = format!("{}{}{}", &existing[..m.start()], tag, &existing[m.end()..]);
+            if rating.is_some() {
+                static RATING_TAG_RE: OnceLock<Regex> = OnceLock::new();
+                let r_re = RATING_TAG_RE
+                    .get_or_init(|| Regex::new(r"(?is)<xmp:Rating[^>]*>.*?</xmp:Rating>").unwrap());
+                updated = r_re.replace_all(&updated, "").into_owned();
+            }
+            updated
+        } else {
+            build_minimal_xmp(rating, pick_flag.unwrap_or(PickFlag::None))
+        }
+    } else {
+        build_minimal_xmp(rating, pick_flag.unwrap_or(PickFlag::None))
+    };
+
+    let parent = path.parent().context("XMP path has no parent directory")?;
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sidecar.xmp");
+    let tmp_path = parent.join(format!("{}.tmp.{}", file_name, Uuid::new_v4()));
+    {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(next_xml.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(parse_xmp_content(&next_xml))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +440,43 @@ mod tests {
         assert_eq!(merged.rating, Some(4));
         assert_eq!(merged.pick_flag, Some(PickFlag::Pick));
         assert_eq!(merged.keywords, vec!["Christmas", "Family"]);
+    }
+
+    #[test]
+    fn writes_and_updates_xmp_preserving_keywords_and_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xmp_path = tmp.path().join("IMG_001.xmp");
+
+        // 1. Create new sidecar from scratch
+        let created = write_xmp_cull_metadata(&xmp_path, Some(4), Some(PickFlag::Pick)).unwrap();
+        assert_eq!(created.rating, Some(4));
+        assert_eq!(created.pick_flag, Some(PickFlag::Pick));
+        let reread = read_xmp_file(&xmp_path).unwrap();
+        assert_eq!(reread.rating, Some(4));
+        assert_eq!(reread.pick_flag, Some(PickFlag::Pick));
+
+        // 2. Surgically update existing sidecar with keywords and title
+        let rich = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="2" xmp:Label="Green">
+   <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Sunset Ridge</rdf:li></rdf:Alt></dc:title>
+   <dc:subject><rdf:Bag><rdf:li>Alps</rdf:li><rdf:li>Autumn</rdf:li></rdf:Bag></dc:subject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"#;
+        std::fs::write(&xmp_path, rich).unwrap();
+
+        let updated = write_xmp_cull_metadata(&xmp_path, Some(5), Some(PickFlag::Reject)).unwrap();
+        assert_eq!(updated.rating, Some(5));
+        assert_eq!(updated.pick_flag, Some(PickFlag::Reject));
+        assert_eq!(updated.label.as_deref(), Some("Green"));
+        assert_eq!(updated.title.as_deref(), Some("Sunset Ridge"));
+        assert_eq!(updated.keywords, vec!["Alps", "Autumn"]);
+
+        // 3. Clear rating to 0 and flag to None
+        let cleared = write_xmp_cull_metadata(&xmp_path, Some(0), Some(PickFlag::None)).unwrap();
+        assert_eq!(cleared.rating, Some(0));
+        assert_eq!(cleared.pick_flag, Some(PickFlag::None));
+        assert_eq!(cleared.keywords, vec!["Alps", "Autumn"]);
     }
 }

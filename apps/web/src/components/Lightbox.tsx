@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
-import { ChevronLeft, ChevronRight, ExternalLink, FolderOpen, X } from 'lucide-react';
-import { PhotoUnit } from '@eridani/shared';
+import { ChevronLeft, ChevronRight, ExternalLink, Flag, FolderOpen, X } from 'lucide-react';
+import { PhotoRatingPatch, PhotoUnit } from '@eridani/shared';
+import { resolveMediaUrl } from '../api/client';
 import { formatBytes, formatShortDate } from '../utils/format';
 
 interface LightboxProps {
@@ -10,6 +11,7 @@ interface LightboxProps {
   onClose: () => void;
   onOpenRapidRaw: (photo: PhotoUnit) => void;
   onRevealFinder: (photo: PhotoUnit) => void;
+  onRatePhoto?: (photo: PhotoUnit, patch: PhotoRatingPatch) => void;
 }
 
 export function Lightbox({
@@ -19,22 +21,54 @@ export function Lightbox({
   onClose,
   onOpenRapidRaw,
   onRevealFinder,
+  onRatePhoto,
 }: LightboxProps) {
   const photo = photos[index];
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-      else if (e.key === 'ArrowLeft' && index > 0) onChangeIndex(index - 1);
-      else if (e.key === 'ArrowRight' && index < photos.length - 1) onChangeIndex(index + 1);
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (isTyping) return;
+
+      if (e.key === 'Escape') {
+        onClose();
+      } else if (e.key === 'ArrowLeft' && index > 0) {
+        onChangeIndex(index - 1);
+      } else if (e.key === 'ArrowRight' && index < photos.length - 1) {
+        onChangeIndex(index + 1);
+      } else if (photo && onRatePhoto && photo.location !== 'nas') {
+        if (e.key >= '1' && e.key <= '5') {
+          e.preventDefault();
+          onRatePhoto(photo, { rating: Number(e.key) });
+        } else if (e.key === '0') {
+          e.preventDefault();
+          onRatePhoto(photo, { rating: 0 });
+        } else if (e.key === 'p' || e.key === 'P') {
+          e.preventDefault();
+          const nextFlag = photo.xmp?.pickFlag === 'pick' ? 'none' : 'pick';
+          onRatePhoto(photo, { pickFlag: nextFlag });
+        } else if (e.key === 'x' || e.key === 'X') {
+          e.preventDefault();
+          const nextFlag = photo.xmp?.pickFlag === 'reject' ? 'none' : 'reject';
+          onRatePhoto(photo, { pickFlag: nextFlag });
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [index, photos.length, onChangeIndex, onClose]);
+  }, [index, photos.length, photo, onChangeIndex, onClose, onRatePhoto]);
 
   if (!photo) return null;
 
-  const previewUrl = photo.thumbnailUrl ? `${photo.thumbnailUrl}?variant=preview` : undefined;
+  const previewUrl = photo.thumbnailUrl
+    ? resolveMediaUrl(`${photo.thumbnailUrl}?variant=preview`)
+    : undefined;
   const attachedFiles = [
     photo.rawFile,
     photo.jpegFile,
@@ -42,6 +76,9 @@ export function Lightbox({
     photo.rrdataFile,
     photo.xmpFile,
   ].filter((f): f is NonNullable<typeof f> => Boolean(f));
+  const currentRating = photo.xmp?.rating ?? 0;
+  const currentFlag = photo.xmp?.pickFlag ?? 'none';
+  const canCull = Boolean(onRatePhoto) && photo.location !== 'nas';
 
   return (
     <div className="lightbox-backdrop" role="dialog" aria-modal="true" aria-label={photo.displayName}>
@@ -118,6 +155,70 @@ export function Lightbox({
         </div>
 
         <div className="inspector-section">
+          <div className="inspector-label">Culling (Writes .xmp)</div>
+          <div className="cull-controls">
+            <div className="cull-stars" role="group" aria-label="Star rating">
+              {[1, 2, 3, 4, 5].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  disabled={!canCull}
+                  className={`cull-star-btn ${currentRating >= n ? 'active' : ''}`}
+                  title={`Rate ${n} star${n === 1 ? '' : 's'} (key ${n})`}
+                  onClick={() =>
+                    onRatePhoto?.(photo, { rating: currentRating === n ? 0 : n })
+                  }
+                >
+                  ★
+                </button>
+              ))}
+              {currentRating > 0 && canCull && (
+                <button
+                  type="button"
+                  className="cull-clear-btn"
+                  title="Clear rating (key 0)"
+                  onClick={() => onRatePhoto?.(photo, { rating: 0 })}
+                >
+                  0
+                </button>
+              )}
+            </div>
+
+            <div className="cull-flags" role="group" aria-label="Pick or reject flag">
+              <button
+                type="button"
+                disabled={!canCull}
+                className={`btn btn-sm cull-flag-btn ${currentFlag === 'pick' ? 'pick' : ''}`}
+                title="Toggle Pick (key P)"
+                onClick={() =>
+                  onRatePhoto?.(photo, { pickFlag: currentFlag === 'pick' ? 'none' : 'pick' })
+                }
+              >
+                <Flag size={13} />
+                Pick
+                <kbd className="keycap">P</kbd>
+              </button>
+              <button
+                type="button"
+                disabled={!canCull}
+                className={`btn btn-sm cull-flag-btn ${currentFlag === 'reject' ? 'reject' : ''}`}
+                title="Toggle Reject (key X)"
+                onClick={() =>
+                  onRatePhoto?.(photo, { pickFlag: currentFlag === 'reject' ? 'none' : 'reject' })
+                }
+              >
+                Reject
+                <kbd className="keycap">X</kbd>
+              </button>
+            </div>
+            <div className="cull-hint">
+              Shortcuts: <kbd className="keycap">1–5</kbd> rate · <kbd className="keycap">0</kbd> clear ·{' '}
+              <kbd className="keycap">←/→</kbd> navigate
+            </div>
+          </div>
+        </div>
+
+        <div className="inspector-section">
           <div className="inspector-label">Exposure &amp; Capture</div>
           <div className="kv-row">
             <span className="kv-key">Captured</span>
@@ -168,24 +269,6 @@ export function Lightbox({
             <span className="kv-key">RapidRAW Edit</span>
             <span className="kv-val" style={{ color: photo.hasRapidRawEdits ? 'var(--accent)' : undefined }}>
               {photo.hasRapidRawEdits ? 'Edited (.rrdata)' : 'Unedited'}
-            </span>
-          </div>
-          <div className="kv-row">
-            <span className="kv-key">Rating</span>
-            <span className="kv-val stars">
-              {photo.xmp?.rating && photo.xmp.rating > 0
-                ? '★'.repeat(photo.xmp.rating)
-                : 'Unrated'}
-            </span>
-          </div>
-          <div className="kv-row">
-            <span className="kv-key">Flag</span>
-            <span className="kv-val">
-              {photo.xmp?.pickFlag === 'pick'
-                ? 'Pick'
-                : photo.xmp?.pickFlag === 'reject'
-                  ? 'Rejected'
-                  : 'None'}
             </span>
           </div>
           {photo.xmp?.keywords && photo.xmp.keywords.length > 0 && (

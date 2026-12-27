@@ -11,13 +11,15 @@ embed-web = ["dep:rust-embed"]
 [dependencies]
 axum = "0.8"
 eridani-core = { path = "../eridani-core" }
+futures-util = "0.3"
 mime_guess = "2"
 rust-embed = { version = "8", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "fs"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "compression-br", "compression-gzip"] }
 urlencoding = "2"
 
 [dev-dependencies]

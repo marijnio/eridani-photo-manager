@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Plug, Save, Sparkles, XCircle } from 'lucide-react';
+import { CheckCircle2, FolderOpen, Plug, Save, Sparkles, XCircle } from 'lucide-react';
 import { AppConfig, NasConnectionStatus, SandboxStatus } from '@eridani/shared';
 import { api } from '../api/client';
+import { isDesktopApp, pickNativeDirectory, pickNativeFile } from '../api/desktop';
 
 interface SettingsViewProps {
   config: AppConfig | null;
@@ -75,12 +76,28 @@ export function SettingsView({
         <h2>Mac Active Archive</h2>
         <div className="field">
           <label htmlFor="cfg-local-root">Local Archive Root Path</label>
-          <input
-            id="cfg-local-root"
-            className="input mono"
-            value={form.localRoot}
-            onChange={(e) => setForm({ ...form, localRoot: e.target.value, sandboxActive: false })}
-          />
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              id="cfg-local-root"
+              className="input mono"
+              style={{ flex: 1 }}
+              value={form.localRoot}
+              onChange={(e) => setForm({ ...form, localRoot: e.target.value, sandboxActive: false })}
+            />
+            {isDesktopApp() && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={async () => {
+                  const chosen = await pickNativeDirectory(form.localRoot);
+                  if (chosen) setForm({ ...form, localRoot: chosen, sandboxActive: false });
+                }}
+              >
+                <FolderOpen size={14} />
+                Browse…
+              </button>
+            )}
+          </div>
           <span className="field-hint">
             Expects <span className="mono">Work/</span>, <span className="mono">Personal/</span>,
             and <span className="mono">Analog/</span> → <span className="mono">YYYY/</span> →{' '}
@@ -89,13 +106,29 @@ export function SettingsView({
         </div>
 
         <div className="field">
-          <label htmlFor="cfg-rapidraw">RapidRAW App Path (macOS)</label>
-          <input
-            id="cfg-rapidraw"
-            className="input mono"
-            value={form.rapidRawAppPath}
-            onChange={(e) => setForm({ ...form, rapidRawAppPath: e.target.value })}
-          />
+          <label htmlFor="cfg-rapidraw">RapidRAW App Path (macOS / Linux / Windows)</label>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              id="cfg-rapidraw"
+              className="input mono"
+              style={{ flex: 1 }}
+              value={form.rapidRawAppPath}
+              onChange={(e) => setForm({ ...form, rapidRawAppPath: e.target.value })}
+            />
+            {isDesktopApp() && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={async () => {
+                  const chosen = await pickNativeFile(form.rapidRawAppPath);
+                  if (chosen) setForm({ ...form, rapidRawAppPath: chosen });
+                }}
+              >
+                <FolderOpen size={14} />
+                Browse…
+              </button>
+            )}
+          </div>
         </div>
       </section>
 
@@ -189,24 +222,56 @@ export function SettingsView({
           <>
             <div className="field">
               <label htmlFor="cfg-nas-local">Mounted NAS / Local Archive Path</label>
-              <input
-                id="cfg-nas-local"
-                className="input mono"
-                placeholder="/Volumes/PhotoArchive"
-                value={form.nasLocalPath}
-                onChange={(e) => setForm({ ...form, nasLocalPath: e.target.value })}
-              />
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  id="cfg-nas-local"
+                  className="input mono"
+                  style={{ flex: 1 }}
+                  placeholder="/Volumes/PhotoArchive"
+                  value={form.nasLocalPath}
+                  onChange={(e) => setForm({ ...form, nasLocalPath: e.target.value })}
+                />
+                {isDesktopApp() && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={async () => {
+                      const chosen = await pickNativeDirectory(form.nasLocalPath);
+                      if (chosen) setForm({ ...form, nasLocalPath: chosen });
+                    }}
+                  >
+                    <FolderOpen size={14} />
+                    Browse…
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="field">
               <label htmlFor="cfg-photos-local">Synology Photos Published Path (Local / Mounted)</label>
-              <input
-                id="cfg-photos-local"
-                className="input mono"
-                placeholder="/Volumes/photo/Published"
-                value={form.synologyPhotosLocalPath}
-                onChange={(e) => setForm({ ...form, synologyPhotosLocalPath: e.target.value })}
-              />
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  id="cfg-photos-local"
+                  className="input mono"
+                  style={{ flex: 1 }}
+                  placeholder="/Volumes/photo/Published"
+                  value={form.synologyPhotosLocalPath}
+                  onChange={(e) => setForm({ ...form, synologyPhotosLocalPath: e.target.value })}
+                />
+                {isDesktopApp() && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={async () => {
+                      const chosen = await pickNativeDirectory(form.synologyPhotosLocalPath);
+                      if (chosen) setForm({ ...form, synologyPhotosLocalPath: chosen });
+                    }}
+                  >
+                    <FolderOpen size={14} />
+                    Browse…
+                  </button>
+                )}
+              </div>
             </div>
           </>
         )}

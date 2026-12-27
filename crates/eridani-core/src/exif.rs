@@ -1,4 +1,4 @@
-use crate::config::get_cache_dir;
+use crate::cache_db;
 use crate::models::ExifSummary;
 use chrono::{NaiveDateTime, TimeZone, Utc};
 use exif::{In, Reader, Tag, Value};
@@ -17,36 +17,19 @@ struct ExifCacheEntry {
     summary: ExifSummary,
 }
 
-fn cache_store() -> &'static RwLock<Option<HashMap<String, ExifCacheEntry>>> {
-    static STORE: OnceLock<RwLock<Option<HashMap<String, ExifCacheEntry>>>> = OnceLock::new();
-    STORE.get_or_init(|| RwLock::new(None))
-}
-
-fn ensure_loaded(guard: &mut Option<HashMap<String, ExifCacheEntry>>) {
-    if guard.is_some() {
-        return;
-    }
-    let cache_file = get_cache_dir().join("exif-cache.json");
-    let loaded = std::fs::read_to_string(cache_file)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<HashMap<String, ExifCacheEntry>>(&raw).ok())
-        .unwrap_or_default();
-    *guard = Some(loaded);
+fn cache_store() -> &'static RwLock<HashMap<String, ExifCacheEntry>> {
+    static STORE: OnceLock<RwLock<HashMap<String, ExifCacheEntry>>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 pub fn reset_exif_memory_cache() {
     if let Ok(mut guard) = cache_store().write() {
-        *guard = None;
+        guard.clear();
     }
 }
 
-fn flush_cache(map: &HashMap<String, ExifCacheEntry>) {
-    let dir = get_cache_dir();
-    if std::fs::create_dir_all(&dir).is_ok() {
-        if let Ok(json) = serde_json::to_string(map) {
-            let _ = std::fs::write(dir.join("exif-cache.json"), json);
-        }
-    }
+fn entry_matches(entry: &ExifCacheEntry, size: u64, mtime_ms: f64) -> bool {
+    entry.size == size && (entry.mtime_ms - mtime_ms).abs() < 1000.0
 }
 
 fn format_shutter_speed(exposure_time: f64) -> Option<String> {
@@ -134,13 +117,21 @@ pub fn read_exif_orientation(path: &Path) -> u32 {
 
 pub fn read_exif_summary(path: &Path, size: u64, mtime_ms: f64) -> ExifSummary {
     let key = path.to_string_lossy().into_owned();
-    if let Ok(mut guard) = cache_store().write() {
-        ensure_loaded(&mut guard);
-        if let Some(map) = guard.as_ref() {
-            if let Some(entry) = map.get(&key) {
-                if entry.size == size && (entry.mtime_ms - mtime_ms).abs() < 1000.0 {
-                    return entry.summary.clone();
+    if let Ok(guard) = cache_store().read() {
+        if let Some(entry) = guard.get(&key) {
+            if entry_matches(entry, size, mtime_ms) {
+                return entry.summary.clone();
+            }
+        }
+    }
+
+    if let Some(bytes) = cache_db::get_exif_entry(&key) {
+        if let Ok(entry) = serde_json::from_slice::<ExifCacheEntry>(&bytes) {
+            if entry_matches(&entry, size, mtime_ms) {
+                if let Ok(mut guard) = cache_store().write() {
+                    guard.insert(key, entry.clone());
                 }
+                return entry.summary;
             }
         }
     }
@@ -197,23 +188,57 @@ pub fn read_exif_summary(path: &Path, size: u64, mtime_ms: f64) -> ExifSummary {
         })
         .unwrap_or_default();
 
+    let entry = ExifCacheEntry {
+        size,
+        mtime_ms,
+        summary: summary.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        cache_db::put_exif_entry(&key, &bytes);
+    }
     if let Ok(mut guard) = cache_store().write() {
-        ensure_loaded(&mut guard);
-        if let Some(map) = guard.as_mut() {
-            map.insert(
-                key,
-                ExifCacheEntry {
-                    size,
-                    mtime_ms,
-                    summary: summary.clone(),
-                },
-            );
-            // Flush periodically (cheap for small-medium maps)
-            if map.len() % 16 == 1 {
-                flush_cache(map);
-            }
-        }
+        guard.insert(key, entry);
     }
 
     summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persists_exif_cache_in_redb_across_memory_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prev = std::env::var("ERIDANI_CONFIG_DIR").ok();
+        std::env::set_var("ERIDANI_CONFIG_DIR", tmp.path());
+        cache_db::reset_cache_handles();
+        reset_exif_memory_cache();
+
+        let fake_path = tmp.path().join("shot.jpg");
+        let entry = ExifCacheEntry {
+            size: 42_000,
+            mtime_ms: 1_700_000_000_000.0,
+            summary: ExifSummary {
+                camera_model: Some("Leica Q3".to_string()),
+                iso: Some(400),
+                ..ExifSummary::default()
+            },
+        };
+        let key = fake_path.to_string_lossy().into_owned();
+        cache_db::put_exif_entry(&key, &serde_json::to_vec(&entry).unwrap());
+
+        reset_exif_memory_cache();
+        cache_db::reset_cache_handles();
+
+        let loaded = read_exif_summary(&fake_path, 42_000, 1_700_000_000_000.0);
+        assert_eq!(loaded.camera_model.as_deref(), Some("Leica Q3"));
+        assert_eq!(loaded.iso, Some(400));
+
+        if let Some(p) = prev {
+            std::env::set_var("ERIDANI_CONFIG_DIR", p);
+        } else {
+            std::env::remove_var("ERIDANI_CONFIG_DIR");
+        }
+    }
 }

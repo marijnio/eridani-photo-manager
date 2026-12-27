@@ -9,16 +9,35 @@ import {
   IngestScanResult,
   NasConnectionStatus,
   PhotoCategory,
+  PhotoRatingPatch,
   PublishJobResult,
   PublishOverview,
   PublishSelectionMode,
   SandboxStatus,
   SyncDiffResult,
   SyncJobResult,
+  XmpMetadata,
 } from '@eridani/shared';
 
+let apiBaseUrl = '';
+
+export function setApiBaseUrl(base: string) {
+  apiBaseUrl = base.replace(/\/+$/, '');
+}
+
+export function getApiBaseUrl(): string {
+  return apiBaseUrl;
+}
+
+export function resolveMediaUrl(path?: string): string | undefined {
+  if (!path) return undefined;
+  if (/^https?:\/\//i.test(path)) return path;
+  return apiBaseUrl ? `${apiBaseUrl}${path}` : path;
+}
+
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const fullUrl = resolveMediaUrl(url) ?? url;
+  const res = await fetch(fullUrl, {
     ...init,
     headers: {
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
@@ -51,8 +70,10 @@ export const api = {
       method: 'POST',
     }),
 
-  listAlbums: () =>
-    apiJson<{ albums: AlbumSummary[]; nasReachable: boolean; nasError?: string }>('/api/albums'),
+  listAlbums: (forceRefresh = false) =>
+    apiJson<{ albums: AlbumSummary[]; nasReachable: boolean; nasError?: string }>(
+      forceRefresh ? '/api/albums?refresh=1' : '/api/albums',
+    ),
   getAlbum: (albumId: string) =>
     apiJson<AlbumDetail>(`/api/albums/${encodeURIComponent(albumId)}`),
   createAlbum: (payload: { category: PhotoCategory; year: string; folderName: string }) =>
@@ -64,6 +85,19 @@ export const api = {
     apiJson<{ ok: boolean; message: string }>(`/api/albums/${encodeURIComponent(albumId)}/open`, {
       method: 'POST',
       body: JSON.stringify({ action, filename }),
+    }),
+  ratePhoto: (albumId: string, photoId: string, patch: PhotoRatingPatch) =>
+    apiJson<{ ok: boolean; albumId: string; photoId: string; xmp: XmpMetadata }>(
+      `/api/albums/${encodeURIComponent(albumId)}/photos/${encodeURIComponent(photoId)}/rating`,
+      {
+        method: 'POST',
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  cancelJob: (jobId: string) =>
+    apiJson<{ ok: boolean; jobId: string }>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST',
     }),
 
   listDevices: () => apiJson<{ devices: IngestDevice[] }>('/api/ingest/devices'),

@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { RefObject, useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowLeft,
   CloudDownload,
@@ -7,36 +8,59 @@ import {
   FolderOpen,
   HardDrive,
 } from 'lucide-react';
-import { AlbumDetail, PhotoUnit } from '@eridani/shared';
+import { AlbumDetail, PhotoRatingPatch, PhotoUnit } from '@eridani/shared';
+import { resolveMediaUrl } from '../api/client';
 import { formatBytes } from '../utils/format';
 import { SyncBadge } from './AlbumGrid';
 import { Lightbox } from './Lightbox';
 
 interface PhotoGridProps {
   album: AlbumDetail;
+  scrollContainerRef?: RefObject<HTMLDivElement | null>;
   onBack: () => void;
   onOpenRapidRaw: (albumId: string, filename?: string) => void;
   onRevealFinder: (albumId: string, filename?: string) => void;
   onPushAlbum: (albumId: string) => void;
   onPullAlbum: (albumId: string) => void;
   onOffloadAlbum: (albumId: string) => void;
+  onRatePhoto: (albumId: string, photo: PhotoUnit, patch: PhotoRatingPatch) => void;
   busyAction: string | null;
 }
 
 type PhotoFilter = 'all' | 'edited' | 'picks' | 'raw';
 
+const GRID_GAP = 14;
+const MIN_TILE_WIDTH = 220;
+const ESTIMATED_ROW_HEIGHT = 235;
+
 export function PhotoGrid({
   album,
+  scrollContainerRef,
   onBack,
   onOpenRapidRaw,
   onRevealFinder,
   onPushAlbum,
   onPullAlbum,
   onOffloadAlbum,
+  onRatePhoto,
   busyAction,
 }: PhotoGridProps) {
   const [filter, setFilter] = useState<PhotoFilter>('all');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const gridContainerRef = useRef<HTMLDivElement>(null);
+  const [containerWidth, setContainerWidth] = useState(960);
+
+  useEffect(() => {
+    const el = gridContainerRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      if (el.clientWidth > 0) setContainerWidth(el.clientWidth);
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const visiblePhotos = useMemo(() => {
     return album.photos.filter((p) => {
@@ -46,6 +70,19 @@ export function PhotoGrid({
       return true;
     });
   }, [album.photos, filter]);
+
+  const colCount = Math.max(
+    1,
+    Math.floor((containerWidth + GRID_GAP) / (MIN_TILE_WIDTH + GRID_GAP)),
+  );
+  const rowCount = Math.ceil(visiblePhotos.length / colCount);
+
+  const rowVirtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement: () => scrollContainerRef?.current ?? null,
+    estimateSize: () => ESTIMATED_ROW_HEIGHT,
+    overscan: 4,
+  });
 
   const formatLabel = (p: PhotoUnit): string => {
     if (p.rawFile && p.jpegFile) return 'DNG + JPG';
@@ -165,69 +202,107 @@ export function PhotoGrid({
         </div>
       </div>
 
-      {visiblePhotos.length === 0 ? (
-        <div className="empty-state" style={{ marginTop: 24 }}>
-          <h2>No photos match this filter</h2>
-          <p>Switch back to All to see every photo in this album.</p>
-        </div>
-      ) : (
-        <div className="photo-grid">
-          {visiblePhotos.map((photo, idx) => (
-            <div
-              key={photo.id}
-              className={`photo-tile ${photo.xmp?.pickFlag === 'reject' ? 'rejected' : ''}`}
-            >
-              <div className="photo-thumb-wrap" onClick={() => setLightboxIndex(idx)}>
-                {photo.thumbnailUrl ? (
-                  <img src={photo.thumbnailUrl} alt={photo.displayName} loading="lazy" />
-                ) : (
-                  <div className="album-cover-empty">
-                    <HardDrive size={18} />
-                    <span>NAS Only</span>
-                  </div>
-                )}
+      <div ref={gridContainerRef} style={{ width: '100%' }}>
+        {visiblePhotos.length === 0 ? (
+          <div className="empty-state" style={{ marginTop: 24 }}>
+            <h2>No photos match this filter</h2>
+            <p>Switch back to All to see every photo in this album.</p>
+          </div>
+        ) : (
+          <div
+            style={{
+              height: `${rowVirtualizer.getTotalSize()}px`,
+              width: '100%',
+              position: 'relative',
+            }}
+          >
+            {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+              const startIdx = virtualRow.index * colCount;
+              const rowPhotos = visiblePhotos.slice(startIdx, startIdx + colCount);
+              return (
+                <div
+                  key={virtualRow.key}
+                  data-index={virtualRow.index}
+                  ref={rowVirtualizer.measureElement}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${virtualRow.start}px)`,
+                    paddingBottom: `${GRID_GAP}px`,
+                    display: 'grid',
+                    gridTemplateColumns: `repeat(${colCount}, minmax(0, 1fr))`,
+                    gap: `${GRID_GAP}px`,
+                  }}
+                >
+                  {rowPhotos.map((photo, offset) => {
+                    const idx = startIdx + offset;
+                    const thumbSrc = resolveMediaUrl(photo.thumbnailUrl);
+                    return (
+                      <div
+                        key={photo.id}
+                        className={`photo-tile ${photo.xmp?.pickFlag === 'reject' ? 'rejected' : ''}`}
+                      >
+                        <div className="photo-thumb-wrap" onClick={() => setLightboxIndex(idx)}>
+                          {thumbSrc ? (
+                            <img src={thumbSrc} alt={photo.displayName} loading="lazy" />
+                          ) : (
+                            <div className="album-cover-empty">
+                              <HardDrive size={18} />
+                              <span>NAS Only</span>
+                            </div>
+                          )}
 
-                <div className="photo-overlay-top">
-                  <span className="format-pill">{formatLabel(photo)}</span>
-                  {photo.hasRapidRawEdits && <span className="edited-pill">Edited</span>}
+                          <div className="photo-overlay-top">
+                            <span className="format-pill">{formatLabel(photo)}</span>
+                            {photo.hasRapidRawEdits && <span className="edited-pill">Edited</span>}
+                          </div>
+                        </div>
+
+                        <div className="photo-tile-foot">
+                          <div style={{ minWidth: 0 }}>
+                            <div className="photo-name" title={photo.displayName}>
+                              {photo.displayName}
+                            </div>
+                            <div className="photo-sub">
+                              <span className="mono">{formatBytes(photo.totalBytes)}</span>
+                              {photo.xmp?.rating && photo.xmp.rating > 0 ? (
+                                <span className="stars">{'★'.repeat(photo.xmp.rating)}</span>
+                              ) : null}
+                              {photo.xmp?.pickFlag === 'pick' && (
+                                <span style={{ color: 'var(--status-synced)' }}>Pick</span>
+                              )}
+                              {photo.xmp?.pickFlag === 'reject' && (
+                                <span style={{ color: 'var(--status-danger)' }}>Rejected</span>
+                              )}
+                            </div>
+                          </div>
+
+                          {photo.location !== 'nas' && (
+                            <button
+                              className="btn btn-ghost btn-sm"
+                              title="Open in RapidRAW"
+                              onClick={() =>
+                                onOpenRapidRaw(
+                                  album.id,
+                                  photo.rawFile?.name ?? photo.jpegFile?.name ?? photo.otherImageFile?.name,
+                                )
+                              }
+                            >
+                              <ExternalLink size={13} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              </div>
-
-              <div className="photo-tile-foot">
-                <div style={{ minWidth: 0 }}>
-                  <div className="photo-name" title={photo.displayName}>
-                    {photo.displayName}
-                  </div>
-                  <div className="photo-sub">
-                    <span className="mono">{formatBytes(photo.totalBytes)}</span>
-                    {photo.xmp?.rating && photo.xmp.rating > 0 ? (
-                      <span className="stars">{'★'.repeat(photo.xmp.rating)}</span>
-                    ) : null}
-                    {photo.xmp?.pickFlag === 'reject' && (
-                      <span style={{ color: 'var(--status-danger)' }}>Rejected</span>
-                    )}
-                  </div>
-                </div>
-
-                {photo.location !== 'nas' && (
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    title="Open in RapidRAW"
-                    onClick={() =>
-                      onOpenRapidRaw(
-                        album.id,
-                        photo.rawFile?.name ?? photo.jpegFile?.name ?? photo.otherImageFile?.name,
-                      )
-                    }
-                  >
-                    <ExternalLink size={13} />
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       {lightboxIndex !== null && (
         <Lightbox
@@ -241,6 +316,7 @@ export function PhotoGrid({
           onRevealFinder={(p) =>
             onRevealFinder(album.id, p.rawFile?.name ?? p.jpegFile?.name ?? p.otherImageFile?.name)
           }
+          onRatePhoto={(p, patch) => onRatePhoto(album.id, p, patch)}
         />
       )}
     </div>

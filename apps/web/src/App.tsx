@@ -5,11 +5,15 @@ import {
   AlbumSummary,
   AppConfig,
   IngestDevice,
+  LiveJobState,
   PhotoCategory,
+  PhotoRatingPatch,
+  PhotoUnit,
   PublishOverview,
   SandboxStatus,
+  ServerEvent,
 } from '@eridani/shared';
-import { api } from './api/client';
+import { api, resolveMediaUrl } from './api/client';
 import { ActiveTab, Sidebar } from './components/Sidebar';
 import { AlbumGrid } from './components/AlbumGrid';
 import { PhotoGrid } from './components/PhotoGrid';
@@ -17,6 +21,7 @@ import { IngestView } from './components/IngestView';
 import { SyncView } from './components/SyncView';
 import { PublishView } from './components/PublishView';
 import { SettingsView } from './components/SettingsView';
+import { LiveJobBar } from './components/LiveJobBar';
 
 interface ToastState {
   message: string;
@@ -25,6 +30,9 @@ interface ToastState {
 
 export function App() {
   const scrollBodyRef = useRef<HTMLDivElement>(null);
+  const activeAlbumIdRef = useRef<string | null>(null);
+  const sseRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('albums');
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [sandbox, setSandbox] = useState<SandboxStatus | null>(null);
@@ -37,11 +45,16 @@ export function App() {
   const [selectedCategory, setSelectedCategory] = useState<PhotoCategory | 'all'>('all');
   const [selectedYear, setSelectedYear] = useState<string | 'all'>('all');
   const [activeAlbum, setActiveAlbum] = useState<AlbumDetail | null>(null);
+  const [liveJobs, setLiveJobs] = useState<LiveJobState[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [launchingSandbox, setLaunchingSandbox] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
+
+  useEffect(() => {
+    activeAlbumIdRef.current = activeAlbum?.id ?? null;
+  }, [activeAlbum?.id]);
 
   useEffect(() => {
     if (scrollBodyRef.current) {
@@ -59,31 +72,125 @@ export function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  const refreshAll = useCallback(async () => {
-    try {
-      const [cfgRes, albRes, devRes, pubRes] = await Promise.all([
-        api.getConfig(),
-        api.listAlbums(),
-        api.listDevices(),
-        api.getPublishStatus().catch(() => null),
-      ]);
-      setConfig(cfgRes.config);
-      setSandbox(cfgRes.sandbox);
-      setAlbums(albRes.albums);
-      setNasReachable(albRes.nasReachable);
-      setNasError(albRes.nasError);
-      setDevices(devRes.devices);
-      if (pubRes) setPublishOverview(pubRes);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to load workspace', 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [notify]);
+  const refreshAll = useCallback(
+    async (forceRefresh = false) => {
+      try {
+        const [cfgRes, albRes, devRes, pubRes] = await Promise.all([
+          api.getConfig(),
+          api.listAlbums(forceRefresh),
+          api.listDevices(),
+          api.getPublishStatus().catch(() => null),
+        ]);
+        setConfig(cfgRes.config);
+        setSandbox(cfgRes.sandbox);
+        setAlbums(albRes.albums);
+        setNasReachable(albRes.nasReachable);
+        setNasError(albRes.nasError);
+        setDevices(devRes.devices);
+        if (pubRes) setPublishOverview(pubRes);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Failed to load workspace', 'error');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [notify],
+  );
 
   useEffect(() => {
-    refreshAll();
+    refreshAll(false);
   }, [refreshAll]);
+
+  // Live SSE stream from Rust backend (notify watcher, SD cards, job progress)
+  useEffect(() => {
+    const eventsUrl = resolveMediaUrl('/api/events') ?? '/api/events';
+    let source: EventSource | null = null;
+
+    const scheduleRefresh = (albumId?: string) => {
+      if (sseRefreshTimerRef.current) {
+        clearTimeout(sseRefreshTimerRef.current);
+      }
+      sseRefreshTimerRef.current = setTimeout(async () => {
+        try {
+          const [albRes, pubRes] = await Promise.all([
+            api.listAlbums(false),
+            api.getPublishStatus().catch(() => null),
+          ]);
+          setAlbums(albRes.albums);
+          setNasReachable(albRes.nasReachable);
+          setNasError(albRes.nasError);
+          if (pubRes) setPublishOverview(pubRes);
+          const currentOpen = activeAlbumIdRef.current;
+          if (currentOpen && (!albumId || albumId === currentOpen)) {
+            const detail = await api.getAlbum(currentOpen).catch(() => null);
+            if (detail && activeAlbumIdRef.current === currentOpen) {
+              setActiveAlbum(detail);
+            }
+          }
+        } catch {
+          // Silent background refresh
+        }
+      }, 280);
+    };
+
+    try {
+      source = new EventSource(eventsUrl);
+      source.onmessage = (msg) => {
+        let ev: ServerEvent;
+        try {
+          ev = JSON.parse(msg.data) as ServerEvent;
+        } catch {
+          return;
+        }
+        if (ev.type === 'library_changed') {
+          scheduleRefresh(ev.albumId);
+        } else if (ev.type === 'devices_changed') {
+          setDevices(ev.devices);
+        } else if (ev.type === 'job_progress') {
+          setLiveJobs((prev) => {
+            const next: LiveJobState = {
+              jobId: ev.jobId,
+              kind: ev.kind,
+              albumId: ev.albumId,
+              status: ev.status,
+              percent: ev.percent,
+              currentFile: ev.currentFile,
+              completed: ev.completed,
+              total: ev.total,
+              message: ev.message,
+            };
+            const idx = prev.findIndex((j) => j.jobId === ev.jobId);
+            if (idx === -1) return [...prev, next];
+            const copy = prev.slice();
+            copy[idx] = next;
+            return copy;
+          });
+        } else if (ev.type === 'job_finished') {
+          setLiveJobs((prev) => prev.filter((j) => j.jobId !== ev.jobId));
+          scheduleRefresh(ev.albumId);
+        }
+      };
+    } catch {
+      // Ignore if EventSource unavailable
+    }
+
+    return () => {
+      if (sseRefreshTimerRef.current) clearTimeout(sseRefreshTimerRef.current);
+      source?.close();
+    };
+  }, []);
+
+  const handleCancelJob = useCallback(
+    async (jobId: string) => {
+      try {
+        await api.cancelJob(jobId);
+        notify('Cancelling job...', 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Could not cancel job', 'error');
+      }
+    },
+    [notify],
+  );
 
   const openAlbum = useCallback(
     async (albumId: string) => {
@@ -98,12 +205,52 @@ export function App() {
     [notify],
   );
 
+  const handleRatePhoto = useCallback(
+    async (albumId: string, photo: PhotoUnit, patch: PhotoRatingPatch) => {
+      const prevAlbum = activeAlbum;
+      // Optimistic UI update
+      setActiveAlbum((curr) => {
+        if (!curr || curr.id !== albumId) return curr;
+        return {
+          ...curr,
+          photos: curr.photos.map((p) => {
+            if (p.id !== photo.id) return p;
+            const prevXmp = p.xmp ?? { keywords: [] };
+            return {
+              ...p,
+              xmp: {
+                ...prevXmp,
+                ...(patch.rating !== undefined ? { rating: patch.rating ?? 0 } : {}),
+                ...(patch.pickFlag !== undefined ? { pickFlag: patch.pickFlag } : {}),
+              },
+            };
+          }),
+        };
+      });
+
+      try {
+        const res = await api.ratePhoto(albumId, photo.id, patch);
+        setActiveAlbum((curr) => {
+          if (!curr || curr.id !== albumId) return curr;
+          return {
+            ...curr,
+            photos: curr.photos.map((p) => (p.id === photo.id ? { ...p, xmp: res.xmp } : p)),
+          };
+        });
+      } catch (err) {
+        if (prevAlbum) setActiveAlbum(prevAlbum);
+        notify(err instanceof Error ? err.message : 'Failed to update .xmp rating', 'error');
+      }
+    },
+    [activeAlbum, notify],
+  );
+
   const handleLaunchSandbox = async () => {
     setLaunchingSandbox(true);
     try {
       await api.initSandbox();
       setActiveAlbum(null);
-      await refreshAll();
+      await refreshAll(true);
       setActiveTab('albums');
       notify('Local Sandbox initialized with sample albums, RapidRAW sidecars, and SD card.', 'success');
     } catch (err) {
@@ -122,7 +269,7 @@ export function App() {
       } else {
         notify(job.message, 'success');
       }
-      await refreshAll();
+      await refreshAll(false);
       if (activeAlbum?.id === albumId) {
         const updated = await api.getAlbum(albumId);
         setActiveAlbum(updated);
@@ -143,7 +290,7 @@ export function App() {
       } else {
         notify(job.message, 'success');
       }
-      await refreshAll();
+      await refreshAll(false);
       if (activeAlbum?.id === albumId) {
         const updated = await api.getAlbum(albumId);
         setActiveAlbum(updated);
@@ -164,7 +311,7 @@ export function App() {
       } else {
         notify(job.message, 'success');
       }
-      await refreshAll();
+      await refreshAll(false);
       if (activeAlbum?.id === albumId) {
         const updated = await api.getAlbum(albumId).catch(() => null);
         setActiveAlbum(updated);
@@ -275,12 +422,18 @@ export function App() {
           </div>
 
           <div className="topbar-actions">
-            <button id="btn-global-refresh" className="btn btn-sm" onClick={() => refreshAll()}>
+            <button
+              id="btn-global-refresh"
+              className="btn btn-sm"
+              onClick={() => refreshAll(true)}
+            >
               <RefreshCw size={14} />
               Rescan
             </button>
           </div>
         </header>
+
+        <LiveJobBar jobs={liveJobs} onCancel={handleCancelJob} />
 
         <div className="scroll-body" ref={scrollBodyRef}>
           {loading ? (
@@ -292,12 +445,14 @@ export function App() {
             activeAlbum ? (
               <PhotoGrid
                 album={activeAlbum}
+                scrollContainerRef={scrollBodyRef}
                 onBack={() => setActiveAlbum(null)}
                 onOpenRapidRaw={(id, file) => handleOpenExternal(id, 'rapidraw', file)}
                 onRevealFinder={(id, file) => handleOpenExternal(id, 'finder', file)}
                 onPushAlbum={handlePushAlbum}
                 onPullAlbum={handlePullAlbum}
                 onOffloadAlbum={handleOffloadAlbum}
+                onRatePhoto={handleRatePhoto}
                 busyAction={busyAction}
               />
             ) : (
@@ -319,7 +474,7 @@ export function App() {
                 setDevices(res.devices);
               }}
               onIngestComplete={() => {
-                refreshAll();
+                refreshAll(false);
               }}
               onOpenAlbum={openAlbum}
               onNotify={notify}
@@ -329,7 +484,7 @@ export function App() {
               albums={albums}
               nasReachable={nasReachable}
               nasError={nasError}
-              onRefresh={refreshAll}
+              onRefresh={() => refreshAll(true)}
               onPushAlbum={handlePushAlbum}
               onPullAlbum={handlePullAlbum}
               onOffloadAlbum={handleOffloadAlbum}
@@ -340,7 +495,7 @@ export function App() {
           ) : activeTab === 'publish' ? (
             <PublishView
               overview={publishOverview}
-              onRefresh={refreshAll}
+              onRefresh={() => refreshAll(true)}
               onOpenAlbum={openAlbum}
               onGoSettings={() => setActiveTab('settings')}
               onNotify={notify}
@@ -351,7 +506,7 @@ export function App() {
               sandbox={sandbox}
               onConfigSaved={async (saved) => {
                 setConfig(saved);
-                await refreshAll();
+                await refreshAll(true);
               }}
               onLaunchSandbox={handleLaunchSandbox}
               launchingSandbox={launchingSandbox}

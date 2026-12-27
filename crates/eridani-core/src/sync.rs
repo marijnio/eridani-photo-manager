@@ -1,17 +1,23 @@
 use crate::config::{parse_and_validate_album_id, resolve_album_path};
+use crate::events::{global_event_hub, ServerEvent};
 use crate::models::{
     AppConfig, NasConnectionStatus, NasMode, SyncAction, SyncDiffItem, SyncDiffResult,
     SyncDirection, SyncJobAction, SyncJobResult, SyncJobStatus,
 };
 use crate::scanner::{
-    build_nas_remote_spec, build_ssh_rsh_arg, is_ignored_filename, is_raw_subfolder,
+    build_nas_remote_spec, build_ssh_rsh_arg, group_files_into_photo_units,
+    invalidate_nas_scan_cache, is_ignored_filename, is_raw_subfolder, scan_directory_files,
 };
+use crate::thumbnails::warm_album_offline_covers;
 use anyhow::Result;
 use chrono::Utc;
 use regex::Regex;
 use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -452,6 +458,47 @@ pub async fn preview_album_sync(
     })
 }
 
+async fn rsync_supports_progress2() -> bool {
+    static SUPPORTS: OnceLock<bool> = OnceLock::new();
+    if let Some(&v) = SUPPORTS.get() {
+        return v;
+    }
+    let detected = match tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new("rsync").arg("--version").output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.to_ascii_lowercase().contains("openrsync") {
+                false
+            } else {
+                static VER_RE: OnceLock<Regex> = OnceLock::new();
+                let re = VER_RE.get_or_init(|| Regex::new(r"version\s+(\d+)\.(\d+)").unwrap());
+                if let Some(cap) = re.captures(&text) {
+                    let maj: u32 = cap[1].parse().unwrap_or(0);
+                    let min: u32 = cap[2].parse().unwrap_or(0);
+                    maj > 3 || (maj == 3 && min >= 1)
+                } else {
+                    false
+                }
+            }
+        }
+        _ => false,
+    };
+    let _ = SUPPORTS.set(detected);
+    detected
+}
+
+fn parse_progress2_percent(line: &str) -> Option<u8> {
+    static PCT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PCT_RE.get_or_init(|| Regex::new(r"\b(\d{1,3})%").unwrap());
+    let cap = re.captures_iter(line).last()?;
+    let val: u8 = cap[1].parse().ok()?;
+    Some(val.min(100))
+}
+
 pub async fn run_album_sync(
     config: &AppConfig,
     album_id: &str,
@@ -462,8 +509,15 @@ pub async fn run_album_sync(
         .unwrap_or_else(|_| album_id.to_string());
     let job_id = Uuid::new_v4().to_string()[..8].to_string();
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let hub = global_event_hub();
+    let cancel_flag = hub.register_job(&job_id);
+    let kind_str = match direction {
+        SyncDirection::Push => "sync_push",
+        SyncDirection::Pull => "sync_pull",
+    };
+
     let mut job = SyncJobResult {
-        job_id,
+        job_id: job_id.clone(),
         album_id: normalized.clone(),
         action: match direction {
             SyncDirection::Push => SyncJobAction::Push,
@@ -481,10 +535,26 @@ pub async fn run_album_sync(
         output: String::new(),
     };
 
+    hub.publish(ServerEvent::JobProgress {
+        job_id: job_id.clone(),
+        kind: kind_str.to_string(),
+        album_id: Some(normalized.clone()),
+        status: "running".to_string(),
+        percent: 0,
+        current_file: None,
+        completed: 0,
+        total: 0,
+        message: job.message.clone(),
+    });
+
     let result: Result<(usize, String)> = async {
         ensure_destination_directory(config, &normalized, direction).await?;
         let (src, dst, extra_args) = build_rsync_endpoints(config, &normalized, direction)?;
+        let use_progress2 = rsync_supports_progress2().await;
         let mut args = vec!["-a".to_string(), "-i".to_string()];
+        if use_progress2 {
+            args.push("--info=progress2".to_string());
+        }
         for ex in COMMON_EXCLUDES {
             args.push((*ex).to_string());
         }
@@ -492,16 +562,111 @@ pub async fn run_album_sync(
         args.push(src);
         args.push(dst);
 
-        let out = tokio::time::timeout(
-            Duration::from_secs(600),
-            Command::new("rsync").args(&args).output(),
-        )
-        .await??;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        if !out.status.success() {
+        let mut child = Command::new("rsync")
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let stdout_handle = child.stdout.take().map(BufReader::new);
+        let stderr_handle = child.stderr.take().map(BufReader::new);
+
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            if let Some(mut reader) = stderr_handle {
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.push_str(&line);
+                    line.clear();
+                }
+            }
+            buf
+        });
+
+        let mut stdout_lines = Vec::new();
+        let mut itemized_count = 0usize;
+        let mut last_percent = 0u8;
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut poll = tokio::time::interval(Duration::from_millis(200));
+
+        let cancelled = if let Some(mut reader) = stdout_handle {
+            let mut line = String::new();
+            let mut was_cancelled = false;
+            let deadline = Instant::now() + Duration::from_secs(600);
+            loop {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    was_cancelled = true;
+                    let _ = child.kill().await;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill().await;
+                    anyhow::bail!("rsync timed out after 600s");
+                }
+                tokio::select! {
+                    read_res = reader.read_line(&mut line) => {
+                        match read_res {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim().to_string();
+                                if !trimmed.is_empty() {
+                                    if let Some(pct) = parse_progress2_percent(&trimmed) {
+                                        last_percent = pct;
+                                    } else {
+                                        if let Some(first_tok) = trimmed.split_whitespace().next() {
+                                            if (7..=12).contains(&first_tok.len())
+                                                && (first_tok.starts_with('<')
+                                                    || first_tok.starts_with('>')
+                                                    || first_tok.starts_with('c'))
+                                            {
+                                                itemized_count += 1;
+                                            }
+                                        }
+                                        stdout_lines.push(trimmed.clone());
+                                    }
+                                    if last_emit.elapsed() >= Duration::from_millis(120) {
+                                        last_emit = Instant::now();
+                                        let current = trimmed.split_whitespace().last().map(|s| s.to_string());
+                                        hub.publish(ServerEvent::JobProgress {
+                                            job_id: job_id.clone(),
+                                            kind: kind_str.to_string(),
+                                            album_id: Some(normalized.clone()),
+                                            status: "running".to_string(),
+                                            percent: last_percent,
+                                            current_file: current,
+                                            completed: itemized_count,
+                                            total: 0,
+                                            message: format!("Synced {} item(s)...", itemized_count),
+                                        });
+                                    }
+                                }
+                                line.clear();
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    _ = poll.tick() => {}
+                }
+            }
+            was_cancelled
+        } else {
+            false
+        };
+
+        let status = child.wait().await?;
+        let stderr = stderr_task.await.unwrap_or_default();
+
+        if cancelled {
+            anyhow::bail!("Cancelled by user");
+        }
+        if !status.success() {
             anyhow::bail!("rsync failed: {}", stderr.trim());
         }
+
+        let stdout = stdout_lines.join("\n");
         let items = parse_rsync_itemized_output(&stdout, direction);
         let combined = [stdout.trim(), stderr.trim()]
             .into_iter()
@@ -511,6 +676,9 @@ pub async fn run_album_sync(
         Ok((items.len(), combined))
     }
     .await;
+
+    hub.unregister_job(&job_id);
+    invalidate_nas_scan_cache();
 
     job.finished_at = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     match result {
@@ -534,14 +702,28 @@ pub async fn run_album_sync(
             job.output = job.message.clone();
         }
     }
+    hub.publish(ServerEvent::JobFinished {
+        job_id: job.job_id.clone(),
+        kind: kind_str.to_string(),
+        album_id: Some(normalized),
+        status: match job.status {
+            SyncJobStatus::Completed => "completed",
+            SyncJobStatus::Failed => "failed",
+            SyncJobStatus::Running => "running",
+        }
+        .to_string(),
+        message: job.message.clone(),
+    });
     record_job(&job);
     job
 }
 
 pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJobResult {
-    let normalized = parse_and_validate_album_id(album_id)
-        .map(|p| p.normalized_id)
-        .unwrap_or_else(|_| album_id.to_string());
+    let parsed_opt = parse_and_validate_album_id(album_id).ok();
+    let normalized = parsed_opt
+        .as_ref()
+        .map(|p| p.normalized_id.clone())
+        .unwrap_or_else(|| album_id.to_string());
     let job_id = Uuid::new_v4().to_string()[..8].to_string();
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut job = SyncJobResult {
@@ -569,6 +751,32 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
                 "Cannot offload: {} file(s) are not yet synced identically to the NAS. Push to NAS first.",
                 verify.total_changes
             ))));
+        }
+
+        // Persist up to 3 WebP cover thumbnails in redb before removing the local copy
+        if let Some(ref parsed) = parsed_opt {
+            let local_dir_for_covers = local_dir.clone();
+            let norm_id = parsed.normalized_id.clone();
+            let cat = parsed.category;
+            let year = parsed.year.clone();
+            let folder = parsed.folder_name.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let scanned = scan_directory_files(&local_dir_for_covers, &norm_id, cat, &year, &folder);
+                let units = group_files_into_photo_units(&norm_id, &scanned.files, &[], false);
+                let preview_names: Vec<String> = units
+                    .iter()
+                    .filter_map(|u| {
+                        u.jpeg_file
+                            .as_ref()
+                            .or(u.other_image_file.as_ref())
+                            .or(u.raw_file.as_ref())
+                            .map(|f| f.name.clone())
+                    })
+                    .take(3)
+                    .collect();
+                warm_album_offline_covers(&norm_id, &local_dir_for_covers, &preview_names);
+            })
+            .await;
         }
 
         let mut reclaimed_bytes = 0u64;
@@ -600,6 +808,7 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
     }
     .await;
 
+    invalidate_nas_scan_cache();
     job.finished_at = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     match result {
         Ok((_, _, raw, Some(refusal))) => {

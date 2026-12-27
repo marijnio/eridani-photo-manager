@@ -3,6 +3,7 @@ use crate::config::{
     resolve_album_path,
 };
 use crate::dng_preview::{extract_embedded_jpeg_from_raw, DEFAULT_MAX_BYTES_TO_SCAN};
+use crate::events::{global_event_hub, ServerEvent};
 use crate::exif::read_exif_orientation_from_bytes;
 use crate::models::{
     AlbumDetail, AlbumPublishRule, AlbumPublishStatus, AlbumPublishSummary, AppConfig,
@@ -11,7 +12,9 @@ use crate::models::{
 };
 use crate::rapidraw::{check_rapidraw_cli, render_with_rapidraw_cli};
 use crate::scanner::{
-    build_ssh_rsh_arg, get_album_detail, list_merged_albums, quote_remote_shell_path,
+    build_album_detail_from_scans, build_ssh_rsh_arg, get_album_detail, get_cached_nas_scan,
+    invalidate_nas_scan_cache, list_merged_albums_from_scans, quote_remote_shell_path,
+    scan_local_root,
 };
 use crate::sync::{ensure_ssh_dir, shell_single_quote};
 use crate::thumbnails::{apply_exif_orientation, resize_image_inside};
@@ -21,12 +24,16 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GenericImageView};
 use img_parts::jpeg::{markers, Jpeg};
 use img_parts::Bytes;
+use rayon::prelude::*;
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 fn recent_jobs_store() -> &'static Mutex<Vec<PublishJobResult>> {
@@ -325,20 +332,35 @@ fn encode_resized_jpeg_with_metadata(
 }
 
 pub async fn get_publish_overview(config: &AppConfig) -> PublishOverview {
-    let merged = list_merged_albums(config).await;
+    let local_root = config.local_root.clone();
+    let cats = config.categories.clone();
+    let local_future = tokio::task::spawn_blocking(move || scan_local_root(&local_root, &cats));
+    let (local_res, nas_scan) = tokio::join!(local_future, get_cached_nas_scan(config, false));
+    let local_albums = local_res.unwrap_or_default();
+
     let state = load_publish_state();
     let rapid_raw_cli = check_rapidraw_cli(config);
+    let cfg_owned = config.clone();
 
-    let mut summaries = Vec::new();
-    for alb in merged.albums {
-        if let Ok(Some(detail)) = get_album_detail(config, &alb.id).await {
-            let rule = state
-                .get(&detail.summary.id)
-                .cloned()
-                .unwrap_or_else(|| default_rule(&detail.summary.id));
-            summaries.push(build_album_publish_summary(&detail, &rule, config));
-        }
-    }
+    let summaries = tokio::task::spawn_blocking(move || {
+        let merged = list_merged_albums_from_scans(&cfg_owned, &local_albums, &nas_scan);
+        merged
+            .albums
+            .par_iter()
+            .filter_map(|alb| {
+                let detail =
+                    build_album_detail_from_scans(&cfg_owned, &alb.id, &local_albums, &nas_scan)
+                        .ok()??;
+                let rule = state
+                    .get(&detail.summary.id)
+                    .cloned()
+                    .unwrap_or_else(|| default_rule(&detail.summary.id));
+                Some(build_album_publish_summary(&detail, &rule, &cfg_owned))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
 
     let (target_path, target_configured) = resolve_publish_target_info(config);
     let recent_jobs = recent_jobs_store()
@@ -393,7 +415,16 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         .unwrap_or_else(|_| album_id.to_string());
     let (target_path, target_configured) = resolve_publish_target_info(config);
 
+    let hub = global_event_hub();
     let fail = |msg: String, warnings: Vec<String>| -> PublishJobResult {
+        hub.unregister_job(&job_id);
+        hub.publish(ServerEvent::JobFinished {
+            job_id: job_id.clone(),
+            kind: "publish".to_string(),
+            album_id: Some(normalized.clone()),
+            status: "failed".to_string(),
+            message: msg.clone(),
+        });
         let job = PublishJobResult {
             job_id: job_id.clone(),
             album_id: normalized.clone(),
@@ -487,6 +518,25 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
     let unchanged_ids: HashSet<String> = plan.unchanged.iter().map(|p| p.id.clone()).collect();
     let mut next_published: HashMap<String, PublishedPhotoRecord> = HashMap::new();
 
+    let total_eligible = plan.eligible.len();
+    let cancel_flag = hub.register_job(&job_id);
+
+    hub.publish(ServerEvent::JobProgress {
+        job_id: job_id.clone(),
+        kind: "publish".to_string(),
+        album_id: Some(normalized.clone()),
+        status: "running".to_string(),
+        percent: 0,
+        current_file: None,
+        completed: 0,
+        total: total_eligible,
+        message: format!("Preparing {} photo(s) to publish...", total_eligible),
+    });
+
+    let mut rust_tasks: Vec<(PhotoUnit, String, String)> = Vec::new();
+    let mut rapidraw_tasks: Vec<(PhotoUnit, String, String)> = Vec::new();
+    let progress_done = Arc::new(AtomicUsize::new(0));
+
     for photo in &plan.eligible {
         let output_file_name = format!("{}.jpg", photo.id);
         let staged_path = staging_dir.join(&output_file_name);
@@ -499,6 +549,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         if unchanged_ids.contains(&photo.id) {
             if let Ok(meta) = std::fs::metadata(&staged_path) {
                 skipped_count += 1;
+                progress_done.fetch_add(1, Ordering::SeqCst);
                 next_published.insert(
                     photo.id.clone(),
                     PublishedPhotoRecord {
@@ -511,120 +562,20 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
             }
         }
 
-        let Some(ref src_dir) = source_dir else {
-            return fail(
-                format!("Source directory unavailable for {}", photo.id),
-                warnings,
-            );
-        };
-
         let prefer_rapidraw = rapid_raw_cli.available
             && (photo.has_rapid_raw_edits
                 || (photo.jpeg_file.is_none()
                     && photo.other_image_file.is_none()
                     && photo.raw_file.is_some()));
 
-        let rendered_bytes = if prefer_rapidraw {
-            let Some(src_meta) = photo
-                .raw_file
-                .as_ref()
-                .or(photo.jpeg_file.as_ref())
-                .or(photo.other_image_file.as_ref())
-            else {
-                continue;
-            };
-            let src_path = src_dir.join(&src_meta.name);
-            let rr_tmp = staging_dir.join(format!("{}.rrtmp.jpg", photo.id));
-            if let Err(err) =
-                render_with_rapidraw_cli(&rapid_raw_cli.binary_path, &src_path, &rr_tmp, 95).await
-            {
-                let _ = std::fs::remove_file(&rr_tmp);
-                return fail(
-                    format!("RapidRAW CLI failed for {}: {}", src_meta.name, err),
-                    warnings,
-                );
-            }
-            let tmp_bytes = std::fs::read(&rr_tmp).unwrap_or_default();
-            let _ = std::fs::remove_file(&rr_tmp);
-            used_rapidraw = true;
-            match encode_resized_jpeg_with_metadata(
-                &tmp_bytes,
-                config.publish_max_edge_px,
-                config.publish_jpeg_quality,
-            ) {
-                Ok(b) => b,
-                Err(err) => {
-                    return fail(
-                        format!("Failed to resize RapidRAW output for {}: {}", photo.display_name, err),
-                        warnings,
-                    );
-                }
-            }
+        if prefer_rapidraw {
+            rapidraw_tasks.push((photo.clone(), output_file_name, fingerprint));
         } else {
-            let src_bytes = if let Some(preview_meta) =
-                photo.jpeg_file.as_ref().or(photo.other_image_file.as_ref())
-            {
-                match std::fs::read(src_dir.join(&preview_meta.name)) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        return fail(
-                            format!("Failed to read {}: {}", preview_meta.name, err),
-                            warnings,
-                        );
-                    }
-                }
-            } else if let Some(ref raw_meta) = photo.raw_file {
-                match extract_embedded_jpeg_from_raw(
-                    &src_dir.join(&raw_meta.name),
-                    DEFAULT_MAX_BYTES_TO_SCAN,
-                ) {
-                    Some(b) => b,
-                    None => {
-                        warnings.push(format!(
-                            "Skipped {}: no embedded JPEG preview found in RAW.",
-                            photo.display_name
-                        ));
-                        continue;
-                    }
-                }
-            } else {
-                continue;
-            };
-
-            if photo.has_rapid_raw_edits {
-                used_fallback = true;
-                if !warned_no_cli {
-                    warned_no_cli = true;
-                    warnings.push(
-                        "RapidRAW CLI was not found on this host — published preview JPEGs without .rrdata edit rendering."
-                            .to_string(),
-                    );
-                }
-            }
-
-            match encode_resized_jpeg_with_metadata(
-                &src_bytes,
-                config.publish_max_edge_px,
-                config.publish_jpeg_quality,
-            ) {
-                Ok(b) => b,
-                Err(err) => {
-                    return fail(
-                        format!("Failed to render {}: {}", photo.display_name, err),
-                        warnings,
-                    );
-                }
-            }
-        };
-
-        if let Err(err) = std::fs::write(&staged_path, &rendered_bytes) {
-            return fail(
-                format!("Failed to write staged file {}: {}", output_file_name, err),
-                warnings,
-            );
+            rust_tasks.push((photo.clone(), output_file_name, fingerprint));
         }
+    }
 
-        // Preserve capture / file timestamp for Synology Photos timeline sorting
+    fn write_preserved_mtime(staged_path: &Path, photo: &PhotoUnit) {
         let ts_ms = photo
             .captured_at
             .as_deref()
@@ -633,21 +584,282 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         if ts_ms > 0.0 {
             let secs = (ts_ms / 1000.0).floor().max(0.0) as u64;
             let sys_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-            if let Ok(fh) = std::fs::OpenOptions::new().write(true).open(&staged_path) {
+            if let Ok(fh) = std::fs::OpenOptions::new().write(true).open(staged_path) {
                 let _ = fh.set_modified(sys_time);
             }
         }
-
-        rendered_count += 1;
-        next_published.insert(
-            photo.id.clone(),
-            PublishedPhotoRecord {
-                output_file_name,
-                fingerprint,
-                size_bytes: rendered_bytes.len() as u64,
-            },
-        );
     }
+
+    // 1. Parallel pure-Rust rendering via rayon
+    if !rust_tasks.is_empty() {
+        let Some(src_dir_owned) = source_dir.clone() else {
+            return fail(
+                "Source directory unavailable for publishing.".to_string(),
+                warnings,
+            );
+        };
+        let staging_dir_owned = staging_dir.clone();
+        let max_edge = config.publish_max_edge_px;
+        let jpeg_quality = config.publish_jpeg_quality;
+        let cancel_clone = Arc::clone(&cancel_flag);
+        let progress_clone = Arc::clone(&progress_done);
+        let job_id_clone = job_id.clone();
+        let norm_clone = normalized.clone();
+
+        enum RustRenderOutcome {
+            Rendered(String, PublishedPhotoRecord, bool),
+            SkippedWarning(String),
+            Cancelled,
+            Error(String),
+        }
+
+        let outcomes = tokio::task::spawn_blocking(move || {
+            rust_tasks
+                .par_iter()
+                .map(|(photo, output_file_name, fingerprint)| {
+                    if cancel_clone.load(Ordering::SeqCst) {
+                        return RustRenderOutcome::Cancelled;
+                    }
+                    let src_bytes = if let Some(preview_meta) =
+                        photo.jpeg_file.as_ref().or(photo.other_image_file.as_ref())
+                    {
+                        match std::fs::read(src_dir_owned.join(&preview_meta.name)) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                return RustRenderOutcome::Error(format!(
+                                    "Failed to read {}: {}",
+                                    preview_meta.name, err
+                                ));
+                            }
+                        }
+                    } else if let Some(ref raw_meta) = photo.raw_file {
+                        match extract_embedded_jpeg_from_raw(
+                            &src_dir_owned.join(&raw_meta.name),
+                            DEFAULT_MAX_BYTES_TO_SCAN,
+                        ) {
+                            Some(b) => b,
+                            None => {
+                                return RustRenderOutcome::SkippedWarning(format!(
+                                    "Skipped {}: no embedded JPEG preview found in RAW.",
+                                    photo.display_name
+                                ));
+                            }
+                        }
+                    } else {
+                        return RustRenderOutcome::SkippedWarning(format!(
+                            "Skipped {}: no source image found.",
+                            photo.display_name
+                        ));
+                    };
+
+                    let rendered_bytes =
+                        match encode_resized_jpeg_with_metadata(&src_bytes, max_edge, jpeg_quality)
+                        {
+                            Ok(b) => b,
+                            Err(err) => {
+                                return RustRenderOutcome::Error(format!(
+                                    "Failed to render {}: {}",
+                                    photo.display_name, err
+                                ));
+                            }
+                        };
+
+                    let staged_path = staging_dir_owned.join(output_file_name);
+                    if let Err(err) = std::fs::write(&staged_path, &rendered_bytes) {
+                        return RustRenderOutcome::Error(format!(
+                            "Failed to write staged file {}: {}",
+                            output_file_name, err
+                        ));
+                    }
+                    write_preserved_mtime(&staged_path, photo);
+
+                    let done = progress_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                    let pct = if total_eligible > 0 {
+                        ((done as f64 / total_eligible as f64) * 90.0).round() as u8
+                    } else {
+                        90
+                    };
+                    global_event_hub().publish(ServerEvent::JobProgress {
+                        job_id: job_id_clone.clone(),
+                        kind: "publish".to_string(),
+                        album_id: Some(norm_clone.clone()),
+                        status: "running".to_string(),
+                        percent: pct,
+                        current_file: Some(photo.display_name.clone()),
+                        completed: done,
+                        total: total_eligible,
+                        message: format!("Rendered {}/{} photo(s)", done, total_eligible),
+                    });
+
+                    RustRenderOutcome::Rendered(
+                        photo.id.clone(),
+                        PublishedPhotoRecord {
+                            output_file_name: output_file_name.clone(),
+                            fingerprint: fingerprint.clone(),
+                            size_bytes: rendered_bytes.len() as u64,
+                        },
+                        photo.has_rapid_raw_edits,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+
+        for outcome in outcomes {
+            match outcome {
+                RustRenderOutcome::Rendered(id, rec, has_rr_edits) => {
+                    rendered_count += 1;
+                    if has_rr_edits {
+                        used_fallback = true;
+                        if !warned_no_cli {
+                            warned_no_cli = true;
+                            warnings.push(
+                                "RapidRAW CLI was not found on this host — published preview JPEGs without .rrdata edit rendering."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    next_published.insert(id, rec);
+                }
+                RustRenderOutcome::SkippedWarning(w) => warnings.push(w),
+                RustRenderOutcome::Cancelled => {
+                    return fail("Publish cancelled by user.".to_string(), warnings);
+                }
+                RustRenderOutcome::Error(e) => {
+                    return fail(e, warnings);
+                }
+            }
+        }
+    }
+
+    // 2. Bounded concurrent RapidRAW CLI rendering (up to 2 workers)
+    if !rapidraw_tasks.is_empty() {
+        let Some(src_dir_owned) = source_dir.clone() else {
+            return fail(
+                "Source directory unavailable for RapidRAW rendering.".to_string(),
+                warnings,
+            );
+        };
+        let sem = Arc::new(Semaphore::new(2));
+        let mut join_set = JoinSet::new();
+        for (photo, output_file_name, fingerprint) in rapidraw_tasks {
+            let sem_c = Arc::clone(&sem);
+            let cancel_c = Arc::clone(&cancel_flag);
+            let progress_c = Arc::clone(&progress_done);
+            let cli_path = rapid_raw_cli.binary_path.clone();
+            let src_dir_c = src_dir_owned.clone();
+            let staging_c = staging_dir.clone();
+            let max_edge = config.publish_max_edge_px;
+            let jpeg_quality = config.publish_jpeg_quality;
+            let job_id_c = job_id.clone();
+            let norm_c = normalized.clone();
+
+            join_set.spawn(async move {
+                let _permit = sem_c.acquire().await.map_err(|e| e.to_string())?;
+                if cancel_c.load(Ordering::SeqCst) {
+                    return Err("__CANCELLED__".to_string());
+                }
+                let Some(src_meta) = photo
+                    .raw_file
+                    .as_ref()
+                    .or(photo.jpeg_file.as_ref())
+                    .or(photo.other_image_file.as_ref())
+                else {
+                    return Ok(None);
+                };
+                let src_name = src_meta.name.clone();
+                let src_path = src_dir_c.join(&src_name);
+                let rr_tmp = staging_c.join(format!("{}.rrtmp.jpg", photo.id));
+                if let Err(err) = render_with_rapidraw_cli(&cli_path, &src_path, &rr_tmp, 95).await {
+                    let _ = std::fs::remove_file(&rr_tmp);
+                    return Err(format!("RapidRAW CLI failed for {}: {}", src_name, err));
+                }
+                let tmp_bytes = std::fs::read(&rr_tmp).unwrap_or_default();
+                let _ = std::fs::remove_file(&rr_tmp);
+                let display_name = photo.display_name.clone();
+                let photo_id = photo.id.clone();
+                let staged_path = staging_c.join(&output_file_name);
+                let rendered_len = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+                    let rendered =
+                        encode_resized_jpeg_with_metadata(&tmp_bytes, max_edge, jpeg_quality)
+                            .map_err(|e| {
+                                format!("Failed to resize RapidRAW output for {}: {}", display_name, e)
+                            })?;
+                    std::fs::write(&staged_path, &rendered).map_err(|e| {
+                        format!("Failed to write staged file {}: {}", output_file_name, e)
+                    })?;
+                    write_preserved_mtime(&staged_path, &photo);
+                    Ok(rendered.len() as u64)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+
+                let done = progress_c.fetch_add(1, Ordering::SeqCst) + 1;
+                let pct = if total_eligible > 0 {
+                    ((done as f64 / total_eligible as f64) * 90.0).round() as u8
+                } else {
+                    90
+                };
+                global_event_hub().publish(ServerEvent::JobProgress {
+                    job_id: job_id_c,
+                    kind: "publish".to_string(),
+                    album_id: Some(norm_c),
+                    status: "running".to_string(),
+                    percent: pct,
+                    current_file: Some(src_name.clone()),
+                    completed: done,
+                    total: total_eligible,
+                    message: format!("Rendered {}/{} photo(s) via RapidRAW", done, total_eligible),
+                });
+
+                Ok(Some((
+                    photo_id,
+                    PublishedPhotoRecord {
+                        output_file_name: format!("{}.jpg", src_name.split('.').next().unwrap_or("out")),
+                        fingerprint,
+                        size_bytes: rendered_len,
+                    },
+                )))
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(Some((id, mut rec)))) => {
+                    rec.output_file_name = format!("{}.jpg", id);
+                    used_rapidraw = true;
+                    rendered_count += 1;
+                    next_published.insert(id, rec);
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) if e == "__CANCELLED__" => {
+                    join_set.abort_all();
+                    return fail("Publish cancelled by user.".to_string(), warnings);
+                }
+                Ok(Err(e)) => {
+                    join_set.abort_all();
+                    return fail(e, warnings);
+                }
+                Err(e) => {
+                    join_set.abort_all();
+                    return fail(e.to_string(), warnings);
+                }
+            }
+        }
+    }
+
+    hub.publish(ServerEvent::JobProgress {
+        job_id: job_id.clone(),
+        kind: "publish".to_string(),
+        album_id: Some(normalized.clone()),
+        status: "running".to_string(),
+        percent: 92,
+        current_file: None,
+        completed: total_eligible,
+        total: total_eligible,
+        message: "Syncing published JPEGs to Synology Photos...".to_string(),
+    });
 
     // One-way sync staging -> Synology Photos target via rsync -a --delete
     let album_target_path = if config.nas_mode == NasMode::Local {
@@ -781,6 +993,16 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
     } else {
         format!("Published {} ({}).", album.summary.title, parts.join(", "))
     };
+
+    hub.unregister_job(&job_id);
+    invalidate_nas_scan_cache();
+    hub.publish(ServerEvent::JobFinished {
+        job_id: job_id.clone(),
+        kind: "publish".to_string(),
+        album_id: Some(normalized.clone()),
+        status: "completed".to_string(),
+        message: message.clone(),
+    });
 
     let job = PublishJobResult {
         job_id,

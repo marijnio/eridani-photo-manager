@@ -1,0 +1,28 @@
+[package]
+name = "eridani-desktop"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Eridani Photo Manager native desktop shell (Tauri v2)"
+
+[lib]
+name = "eridani_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+eridani-core = { path = "../../../crates/eridani-core" }
+eridani-server = { path = "../../../crates/eridani-server", features = ["embed-web"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -12,6 +12,7 @@
     "build": "npm run build -w @eridani/shared && npm run build -w @eridani/web && cargo build --release -p eridani-server --features embed-web",
     "test": "cargo test --workspace",
     "typecheck": "npm run typecheck -w @eridani/shared && npm run typecheck -w @eridani/web && cargo check --workspace",
+    "desktop:check": "cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml",
     "start": "./target/release/eridani-server"
   },
   "devDependencies": {
