@@ -434,6 +434,7 @@ pub async fn scan_nas_root(config: &AppConfig) -> NasScanResult {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         Command::new("rsync")
+            .env("TZ", "UTC")
             .args(["-r", "--list-only", "-e", &build_ssh_rsh_arg(config), &remote_spec])
             .output(),
     )
