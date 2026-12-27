@@ -76,7 +76,7 @@ Eridani also includes an optional **Tauri v2** native desktop wrapper (`apps/des
 npm run build
 npm run desktop:check
 # Or with Tauri CLI installed (cargo install tauri-cli --version '^2'):
-cargo tauri build --manifest-path apps/desktop/src-tauri/Cargo.toml
+cd apps/desktop/src-tauri && cargo tauri build
 ```
 *(Linux build deps: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf`.)*
 
