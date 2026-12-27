@@ -86,6 +86,14 @@ SSH + `rsync` with key authentication is faster, more reliable over Wi-Fi, and c
    ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
    ssh-copy-id -i ~/.ssh/id_ed25519.pub <nas-user>@<nas-ip>
    ```
+   *(If you use a custom SSH port in DSM, add `-p <port>` to `ssh-copy-id` and `ssh` below.)*
+
+   Synology DSM often creates home directories with permissions that are too open for OpenSSH, causing `authorized_keys` to be silently ignored (`Permission denied (publickey,password)`). Fix the permissions on the NAS once and verify non-interactive login:
+   ```bash
+   ssh <nas-user>@<nas-ip> "chmod 755 ~ && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys"
+   ssh -o BatchMode=yes -i ~/.ssh/id_ed25519 <nas-user>@<nas-ip> "echo OK"
+   ```
+   *(This also trusts the NAS host key in `~/.ssh/known_hosts`, which Eridani's non-interactive `BatchMode=yes` connection requires. If you added a passphrase to your key, load it with `ssh-add --apple-use-keychain ~/.ssh/id_ed25519`.)*
 5. In Eridani **Settings**, select **SSH + rsync**, enter your Synology host/IP, username, key path (`~/.ssh/id_ed25519`), and remote path (`/volume1/PhotoArchive`), then click **Test NAS Connection**.
 
 *(Prefer SMB or a local external drive? Switch NAS mode to **Local / Mounted Share** in Settings and enter `/Volumes/PhotoArchive`.)*
