@@ -52,6 +52,20 @@ function formatShutterSpeed(exposureTime?: number): string | undefined {
   return `1/${denom}s`;
 }
 
+async function readHeaderBuffer(filePath: string, maxBytes: number): Promise<Buffer> {
+  const handle = await fs.open(filePath, 'r');
+  try {
+    const stat = await handle.stat();
+    const length = Math.min(stat.size, maxBytes);
+    if (length === 0) return Buffer.alloc(0);
+    const buf = Buffer.allocUnsafe(length);
+    const { bytesRead } = await handle.read(buf, 0, length, 0);
+    return bytesRead === length ? buf : buf.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function readExifSummary(
   filePath: string,
   size: number,
@@ -65,7 +79,8 @@ export async function readExifSummary(
 
   let summary: ExifSummary = {};
   try {
-    const data = await exifr.parse(filePath, {
+    const buffer = await readHeaderBuffer(filePath, 2 * 1024 * 1024);
+    const data = await exifr.parse(buffer, {
       tiff: true,
       exif: true,
       gps: false,
