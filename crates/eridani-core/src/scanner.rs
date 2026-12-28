@@ -527,13 +527,15 @@ fn cloud_cache_key(config: &AppConfig) -> String {
         .collect();
     let exts = config.editor.sidecar_extensions.join(",");
     format!(
-        "{:?}|{}|{}|{}|{}|{}|{}|{}",
+        "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         config.cloud_mode,
         config.cloud_local_path,
         config.cloud_ssh_host,
         config.cloud_ssh_port,
         config.cloud_ssh_user,
         config.cloud_remote_path,
+        config.cloud_rclone_bin,
+        config.cloud_rclone_remote,
         roots_key.join(";"),
         exts
     )
@@ -609,6 +611,10 @@ pub async fn scan_cloud_root(config: &AppConfig) -> CloudScanResult {
             albums,
             error: None,
         };
+    }
+
+    if config.cloud_mode == CloudMode::Rclone {
+        return crate::rclone::scan_rclone_root(config).await;
     }
 
     if config.cloud_ssh_host.trim().is_empty() || config.cloud_remote_path.trim().is_empty() {

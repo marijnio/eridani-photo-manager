@@ -14,6 +14,8 @@ import {
   PublishJobResult,
   PublishOverview,
   PublishSelectionMode,
+  PublishTargetTestResult,
+  RcloneRemotesResponse,
   RenderAlbumPreviewsResult,
   SandboxStatus,
   SyncConflictInspection,
@@ -69,6 +71,7 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   testCloud: () => apiJson<CloudConnectionStatus>('/api/cloud/test', { method: 'POST' }),
+  listRcloneRemotes: () => apiJson<RcloneRemotesResponse>('/api/cloud/rclone-remotes'),
   detectEditors: () => apiJson<{ editors: DetectedEditor[] }>('/api/editors/detect'),
   initSandbox: () =>
     apiJson<{ config: AppConfig; status: SandboxStatus }>('/api/sandbox/init', {
@@ -156,29 +159,49 @@ export const api = {
       body: JSON.stringify({ albumId }),
     }),
 
-  getPublishStatus: () => apiJson<PublishOverview>('/api/publish/status'),
+  getPublishStatus: (profileId?: string) =>
+    apiJson<PublishOverview>(
+      profileId
+        ? `/api/publish/status?profileId=${encodeURIComponent(profileId)}`
+        : '/api/publish/status',
+    ),
+  testPublishProfile: (profileId: string) =>
+    apiJson<PublishTargetTestResult>(
+      `/api/publish/profiles/${encodeURIComponent(profileId)}/test`,
+      { method: 'POST' },
+    ),
   updatePublishRule: (
     albumId: string,
     patch: { enabled?: boolean; selectionMode?: PublishSelectionMode; minRating?: number },
+    profileId?: string,
   ) =>
-    apiJson<AlbumPublishSummary>(`/api/publish/albums/${encodeURIComponent(albumId)}/rule`, {
-      method: 'PUT',
-      body: JSON.stringify(patch),
-    }),
-  publishAlbum: (albumId: string) =>
-    apiJson<PublishJobResult>(`/api/publish/albums/${encodeURIComponent(albumId)}/run`, {
-      method: 'POST',
-    }),
-  unpublishAlbum: (albumId: string, deleteRemote = true) =>
+    apiJson<AlbumPublishSummary>(
+      `/api/publish/albums/${encodeURIComponent(albumId)}/rule${profileId ? `?profileId=${encodeURIComponent(profileId)}` : ''}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      },
+    ),
+  publishAlbum: (albumId: string, profileId?: string) =>
+    apiJson<PublishJobResult>(
+      `/api/publish/albums/${encodeURIComponent(albumId)}/run${profileId ? `?profileId=${encodeURIComponent(profileId)}` : ''}`,
+      {
+        method: 'POST',
+      },
+    ),
+  unpublishAlbum: (albumId: string, deleteRemote = true, profileId?: string) =>
     apiJson<{ ok: boolean; albumId: string; message: string }>(
-      `/api/publish/albums/${encodeURIComponent(albumId)}/unpublish`,
+      `/api/publish/albums/${encodeURIComponent(albumId)}/unpublish${profileId ? `?profileId=${encodeURIComponent(profileId)}` : ''}`,
       {
         method: 'POST',
         body: JSON.stringify({ deleteRemote }),
       },
     ),
-  publishAllPending: () =>
-    apiJson<{ jobs: PublishJobResult[] }>('/api/publish/run-all', {
-      method: 'POST',
-    }),
+  publishAllPending: (profileId?: string) =>
+    apiJson<{ jobs: PublishJobResult[] }>(
+      `/api/publish/run-all${profileId ? `?profileId=${encodeURIComponent(profileId)}` : ''}`,
+      {
+        method: 'POST',
+      },
+    ),
 };

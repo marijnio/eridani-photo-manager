@@ -61,6 +61,10 @@ pub fn shell_single_quote(input: &str) -> String {
 }
 
 pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus {
+    if config.cloud_mode == CloudMode::Rclone {
+        return crate::rclone::test_rclone_connection(config).await;
+    }
+
     let started = Instant::now();
     let checked_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
@@ -81,6 +85,7 @@ pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus 
                 message: "rsync binary was not found on PATH.".to_string(),
                 latency_ms: None,
                 rsync_version: None,
+                rclone_version: None,
                 checked_at,
             };
         }
@@ -94,6 +99,7 @@ pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus 
                 message: "Cloud folder path is not set.".to_string(),
                 latency_ms: None,
                 rsync_version: rsync_ver,
+                rclone_version: None,
                 checked_at,
             };
         }
@@ -105,6 +111,7 @@ pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus 
                 message: format!("Path does not exist or is unmounted: {}", config.cloud_local_path),
                 latency_ms: None,
                 rsync_version: rsync_ver,
+                rclone_version: None,
                 checked_at,
             };
         }
@@ -115,6 +122,7 @@ pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus 
                 message: format!("Path is not a directory: {}", config.cloud_local_path),
                 latency_ms: None,
                 rsync_version: rsync_ver,
+                rclone_version: None,
                 checked_at,
             };
         }
@@ -124,6 +132,7 @@ pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus 
             message: format!("Connected to cloud folder ({})", config.cloud_local_path),
             latency_ms: Some(started.elapsed().as_millis() as u64),
             rsync_version: rsync_ver,
+            rclone_version: None,
             checked_at,
         };
     }
@@ -135,6 +144,7 @@ pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus 
             message: "Enter your remote server hostname/IP and cloud archive path.".to_string(),
             latency_ms: None,
             rsync_version: rsync_ver,
+            rclone_version: None,
             checked_at,
         };
     }
@@ -178,6 +188,7 @@ pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus 
             ),
             latency_ms: Some(started.elapsed().as_millis() as u64),
             rsync_version: rsync_ver,
+            rclone_version: None,
             checked_at,
         },
         Ok(Ok(out)) => {
@@ -188,6 +199,7 @@ pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus 
                 message: format!("SSH connection failed: {}", err),
                 latency_ms: Some(started.elapsed().as_millis() as u64),
                 rsync_version: rsync_ver,
+                rclone_version: None,
                 checked_at,
             }
         }
@@ -197,6 +209,7 @@ pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus 
             message: format!("SSH connection failed: {}", err),
             latency_ms: Some(started.elapsed().as_millis() as u64),
             rsync_version: rsync_ver,
+            rclone_version: None,
             checked_at,
         },
         Err(_) => CloudConnectionStatus {
@@ -205,6 +218,7 @@ pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus 
             message: "SSH connection timed out.".to_string(),
             latency_ms: Some(started.elapsed().as_millis() as u64),
             rsync_version: rsync_ver,
+            rclone_version: None,
             checked_at,
         },
     }
@@ -346,6 +360,9 @@ async fn ensure_destination_directory(
         std::fs::create_dir_all(local_dir)?;
         return Ok(());
     }
+    if config.cloud_mode == CloudMode::Rclone {
+        return Ok(());
+    }
     if config.cloud_mode == CloudMode::Local {
         let cloud_dir =
             resolve_album_path(Path::new(&config.cloud_local_path), &parsed.normalized_id)?;
@@ -417,6 +434,17 @@ pub async fn preview_album_sync_cancellable(
     cancel_flag: Option<&AtomicBool>,
     timeout: Duration,
 ) -> Result<SyncDiffResult> {
+    if config.cloud_mode == CloudMode::Rclone {
+        return crate::rclone::preview_rclone_sync(
+            config,
+            album_id,
+            direction,
+            use_checksum,
+            cancel_flag,
+            timeout,
+        )
+        .await;
+    }
     let parsed = validate_album_id(album_id)?;
     let (src, dst, extra_args) = build_rsync_endpoints(config, &parsed.normalized_id, direction)?;
 
@@ -1250,6 +1278,30 @@ pub async fn run_album_sync(
             )),
         });
 
+        if config.cloud_mode == CloudMode::Rclone {
+            let r_res = crate::rclone::run_rclone_transfer(crate::rclone::RcloneTransferOptions {
+                config,
+                album_id: &normalized,
+                direction,
+                files_from: None,
+                job_id: &job_id,
+                kind: kind_str,
+                cancel_flag: Arc::clone(&cancel_flag),
+                preflight_files,
+                preflight_bytes,
+                percent_range: (0, 99),
+                job_started,
+                timeout: Duration::from_secs(600),
+            })
+            .await?;
+            return Ok(RsyncTransferResult {
+                transferred_count: r_res.transferred_count,
+                bytes_transferred: r_res.bytes_transferred,
+                output: r_res.output,
+                items: Vec::new(),
+            });
+        }
+
         let (src, dst, extra_args) = build_rsync_endpoints(config, &normalized, direction)?;
         let mut args = vec![
             "-a".to_string(),
@@ -2034,91 +2086,143 @@ pub async fn execute_sync_resolution(
         dedup(&mut push_paths);
         dedup(&mut pull_paths);
 
-        // 3. Push selected files Local -> Cloud using portable openrsync/GNU rsync flags (-0 -I --files-from).
+        // 3. Push selected files Local -> Cloud.
         if !push_paths.is_empty() {
             ensure_destination_directory(config, &parsed.normalized_id, SyncDirection::Push)
                 .await?;
-            let list_file = write_files_from_tmp(&push_paths)?;
-            let _guard = TmpPathGuard(list_file.clone());
-            let (src, dst, extra_args) =
-                build_rsync_endpoints(config, &parsed.normalized_id, SyncDirection::Push)?;
-            let mut args = vec![
-                "-a".to_string(),
-                "-0".to_string(),
-                "-I".to_string(),
-                format!("--files-from={}", list_file.to_string_lossy()),
-                RSYNC_OUT_FORMAT_ARG.to_string(),
-                "--progress".to_string(),
-            ];
-            for ex in COMMON_EXCLUDES {
-                args.push((*ex).to_string());
-            }
-            args.extend(extra_args);
-            args.push(src);
-            args.push(dst);
+            if config.cloud_mode == CloudMode::Rclone {
+                let raw_list = std::env::temp_dir().join(format!("eridani-rclone-{}.lst", Uuid::new_v4()));
+                std::fs::write(&raw_list, push_paths.join("\n") + "\n")?;
+                let _guard = TmpPathGuard(raw_list.clone());
+                let res = crate::rclone::run_rclone_transfer(crate::rclone::RcloneTransferOptions {
+                    config,
+                    album_id: &parsed.normalized_id,
+                    direction: SyncDirection::Push,
+                    files_from: Some(&raw_list),
+                    job_id: &job_id,
+                    kind: "sync_resolve",
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    preflight_files: push_paths.len(),
+                    preflight_bytes: 0,
+                    percent_range: (25, 65),
+                    job_started,
+                    timeout: Duration::from_secs(600),
+                })
+                .await?;
+                total_actions += res.transferred_count.max(push_paths.len());
+                total_bytes += res.bytes_transferred;
+                if !res.output.is_empty() {
+                    log_lines.push(res.output);
+                }
+            } else {
+                let list_file = write_files_from_tmp(&push_paths)?;
+                let _guard = TmpPathGuard(list_file.clone());
+                let (src, dst, extra_args) =
+                    build_rsync_endpoints(config, &parsed.normalized_id, SyncDirection::Push)?;
+                let mut args = vec![
+                    "-a".to_string(),
+                    "-0".to_string(),
+                    "-I".to_string(),
+                    format!("--files-from={}", list_file.to_string_lossy()),
+                    RSYNC_OUT_FORMAT_ARG.to_string(),
+                    "--progress".to_string(),
+                ];
+                for ex in COMMON_EXCLUDES {
+                    args.push((*ex).to_string());
+                }
+                args.extend(extra_args);
+                args.push(src);
+                args.push(dst);
 
-            let res = run_rsync_transfer(RsyncTransferOptions {
-                args,
-                direction: SyncDirection::Push,
-                job_id: &job_id,
-                kind: "sync_resolve",
-                album_id: Some(&parsed.normalized_id),
-                cancel_flag: Arc::clone(&cancel_flag),
-                preflight_files: push_paths.len(),
-                preflight_bytes: 0,
-                percent_range: (25, 65),
-                job_started,
-                timeout: Duration::from_secs(600),
-            })
-            .await?;
-            total_actions += res.transferred_count.max(push_paths.len());
-            total_bytes += res.bytes_transferred;
-            if !res.output.is_empty() {
-                log_lines.push(res.output);
+                let res = run_rsync_transfer(RsyncTransferOptions {
+                    args,
+                    direction: SyncDirection::Push,
+                    job_id: &job_id,
+                    kind: "sync_resolve",
+                    album_id: Some(&parsed.normalized_id),
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    preflight_files: push_paths.len(),
+                    preflight_bytes: 0,
+                    percent_range: (25, 65),
+                    job_started,
+                    timeout: Duration::from_secs(600),
+                })
+                .await?;
+                total_actions += res.transferred_count.max(push_paths.len());
+                total_bytes += res.bytes_transferred;
+                if !res.output.is_empty() {
+                    log_lines.push(res.output);
+                }
             }
         }
 
-        // 4. Pull selected files Cloud -> Local using portable openrsync/GNU rsync flags (-0 -I --files-from).
+        // 4. Pull selected files Cloud -> Local.
         if !pull_paths.is_empty() {
             ensure_destination_directory(config, &parsed.normalized_id, SyncDirection::Pull)
                 .await?;
-            let list_file = write_files_from_tmp(&pull_paths)?;
-            let _guard = TmpPathGuard(list_file.clone());
-            let (src, dst, extra_args) =
-                build_rsync_endpoints(config, &parsed.normalized_id, SyncDirection::Pull)?;
-            let mut args = vec![
-                "-a".to_string(),
-                "-0".to_string(),
-                "-I".to_string(),
-                format!("--files-from={}", list_file.to_string_lossy()),
-                RSYNC_OUT_FORMAT_ARG.to_string(),
-                "--progress".to_string(),
-            ];
-            for ex in COMMON_EXCLUDES {
-                args.push((*ex).to_string());
-            }
-            args.extend(extra_args);
-            args.push(src);
-            args.push(dst);
+            if config.cloud_mode == CloudMode::Rclone {
+                let raw_list = std::env::temp_dir().join(format!("eridani-rclone-{}.lst", Uuid::new_v4()));
+                std::fs::write(&raw_list, pull_paths.join("\n") + "\n")?;
+                let _guard = TmpPathGuard(raw_list.clone());
+                let res = crate::rclone::run_rclone_transfer(crate::rclone::RcloneTransferOptions {
+                    config,
+                    album_id: &parsed.normalized_id,
+                    direction: SyncDirection::Pull,
+                    files_from: Some(&raw_list),
+                    job_id: &job_id,
+                    kind: "sync_resolve",
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    preflight_files: pull_paths.len(),
+                    preflight_bytes: 0,
+                    percent_range: (65, 92),
+                    job_started,
+                    timeout: Duration::from_secs(600),
+                })
+                .await?;
+                total_actions += res.transferred_count.max(pull_paths.len());
+                total_bytes += res.bytes_transferred;
+                if !res.output.is_empty() {
+                    log_lines.push(res.output);
+                }
+            } else {
+                let list_file = write_files_from_tmp(&pull_paths)?;
+                let _guard = TmpPathGuard(list_file.clone());
+                let (src, dst, extra_args) =
+                    build_rsync_endpoints(config, &parsed.normalized_id, SyncDirection::Pull)?;
+                let mut args = vec![
+                    "-a".to_string(),
+                    "-0".to_string(),
+                    "-I".to_string(),
+                    format!("--files-from={}", list_file.to_string_lossy()),
+                    RSYNC_OUT_FORMAT_ARG.to_string(),
+                    "--progress".to_string(),
+                ];
+                for ex in COMMON_EXCLUDES {
+                    args.push((*ex).to_string());
+                }
+                args.extend(extra_args);
+                args.push(src);
+                args.push(dst);
 
-            let res = run_rsync_transfer(RsyncTransferOptions {
-                args,
-                direction: SyncDirection::Pull,
-                job_id: &job_id,
-                kind: "sync_resolve",
-                album_id: Some(&parsed.normalized_id),
-                cancel_flag: Arc::clone(&cancel_flag),
-                preflight_files: pull_paths.len(),
-                preflight_bytes: 0,
-                percent_range: (65, 92),
-                job_started,
-                timeout: Duration::from_secs(600),
-            })
-            .await?;
-            total_actions += res.transferred_count.max(pull_paths.len());
-            total_bytes += res.bytes_transferred;
-            if !res.output.is_empty() {
-                log_lines.push(res.output);
+                let res = run_rsync_transfer(RsyncTransferOptions {
+                    args,
+                    direction: SyncDirection::Pull,
+                    job_id: &job_id,
+                    kind: "sync_resolve",
+                    album_id: Some(&parsed.normalized_id),
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    preflight_files: pull_paths.len(),
+                    preflight_bytes: 0,
+                    percent_range: (65, 92),
+                    job_started,
+                    timeout: Duration::from_secs(600),
+                })
+                .await?;
+                total_actions += res.transferred_count.max(pull_paths.len());
+                total_bytes += res.bytes_transferred;
+                if !res.output.is_empty() {
+                    log_lines.push(res.output);
+                }
             }
         }
 
@@ -2193,6 +2297,13 @@ pub async fn execute_sync_resolution(
                             }
                         }
                     }
+                }
+            } else if config.cloud_mode == CloudMode::Rclone {
+                crate::rclone::delete_rclone_files(config, &parsed.normalized_id, &delete_cloud)
+                    .await?;
+                total_actions += delete_cloud.len();
+                for rel in &delete_cloud {
+                    log_lines.push(format!("Deleted cloud file {}", rel));
                 }
             } else {
                 delete_remote_ssh_files(config, &parsed.normalized_id, &delete_cloud).await?;

@@ -18,6 +18,10 @@ import {
   EditorConfig,
   EditorKind,
   LibraryRoot,
+  PublishProfile,
+  PublishSelectionMode,
+  PublishTargetKind,
+  PublishTargetTestResult,
   SandboxStatus,
 } from '@eridani/shared';
 import { api } from '../api/client';
@@ -75,6 +79,12 @@ export function SettingsView({
   const [testResult, setTestResult] = useState<CloudConnectionStatus | null>(null);
   const [detecting, setDetecting] = useState(false);
   const [detectedEditors, setDetectedEditors] = useState<DetectedEditor[] | null>(null);
+  const [detectingRclone, setDetectingRclone] = useState(false);
+  const [rcloneRemotes, setRcloneRemotes] = useState<string[] | null>(null);
+  const [testingProfileId, setTestingProfileId] = useState<string | null>(null);
+  const [profileTestResults, setProfileTestResults] = useState<
+    Record<string, PublishTargetTestResult>
+  >({});
 
   useEffect(() => {
     if (config) {
@@ -86,7 +96,6 @@ export function SettingsView({
 
   if (!form) return null;
 
-  const effectivePublishMode: CloudMode = form.publishMode ?? form.cloudMode;
   const isSingleRoot = form.roots.length === 1 && form.roots[0].path.trim() === '';
 
   const handleSave = async () => {
@@ -248,11 +257,20 @@ export function SettingsView({
     }
   };
 
-  const applyCloudPreset = (preset: 'cloud_folder' | 'external_drive' | 'remote_ssh') => {
+  const applyCloudPreset = (
+    preset: 'cloud_folder' | 'external_drive' | 'remote_ssh' | 'rclone',
+  ) => {
     if (preset === 'cloud_folder') {
       setForm({ ...form, cloudMode: 'local', cloudLabel: 'Cloud Storage' });
     } else if (preset === 'external_drive') {
       setForm({ ...form, cloudMode: 'local', cloudLabel: 'External Drive' });
+    } else if (preset === 'rclone') {
+      setForm({
+        ...form,
+        cloudMode: 'rclone',
+        cloudLabel: 'rclone Cloud',
+        sandboxActive: false,
+      });
     } else {
       setForm({
         ...form,
@@ -260,6 +278,87 @@ export function SettingsView({
         cloudLabel: 'Private Cloud',
         sandboxActive: false,
       });
+    }
+  };
+
+  const handleDetectRcloneRemotes = async () => {
+    setDetectingRclone(true);
+    try {
+      const res = await api.listRcloneRemotes();
+      setRcloneRemotes(res.remotes);
+      if (!res.available) {
+        onNotify(res.error || 'rclone was not found on PATH.', 'error');
+      } else if (res.remotes.length === 0) {
+        onNotify('rclone found, but no remotes are configured yet (run `rclone config`).', 'error');
+      } else {
+        onNotify(`Found ${res.remotes.length} rclone remote(s).`, 'success');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to list rclone remotes', 'error');
+    } finally {
+      setDetectingRclone(false);
+    }
+  };
+
+  const updateProfile = (idx: number, patch: Partial<PublishProfile>) => {
+    const next = form.publishProfiles.map((p, i) => (i === idx ? { ...p, ...patch } : p));
+    setForm({ ...form, publishProfiles: next });
+  };
+
+  const addProfile = (kind: PublishTargetKind) => {
+    const base =
+      kind === 'immich' ? 'immich' : kind === 'folder_ssh' ? 'ssh-gallery' : 'gallery';
+    let id = base;
+    let n = 2;
+    while (form.publishProfiles.some((p) => p.id === id)) {
+      id = `${base}-${n++}`;
+    }
+    const name =
+      kind === 'immich'
+        ? 'Immich Gallery'
+        : kind === 'folder_ssh'
+          ? 'Remote SSH Gallery'
+          : 'Published Folder';
+    const next: PublishProfile = {
+      id,
+      name,
+      kind,
+      localPath: '',
+      sshHost: '',
+      sshPort: 22,
+      sshUser: '',
+      sshKeyPath: '',
+      remotePath: '',
+      immichUrl: '',
+      immichApiKey: '',
+      immichAlbumNameTemplate: '{title}',
+      maxEdgePx: 2560,
+      jpegQuality: 85,
+      defaultSelectionMode: 'all_non_rejected',
+      defaultMinRating: 3,
+      includedRootIds: [],
+    };
+    setForm({ ...form, publishProfiles: [...form.publishProfiles, next] });
+  };
+
+  const removeProfile = (idx: number) => {
+    if (form.publishProfiles.length <= 1) return;
+    setForm({
+      ...form,
+      publishProfiles: form.publishProfiles.filter((_, i) => i !== idx),
+    });
+  };
+
+  const handleTestProfile = async (profileId: string) => {
+    setTestingProfileId(profileId);
+    try {
+      await handleSave();
+      const res = await api.testPublishProfile(profileId);
+      setProfileTestResults((prev) => ({ ...prev, [profileId]: res }));
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Profile test failed', 'error');
+    } finally {
+      setTestingProfileId(null);
     }
   };
 
@@ -606,6 +705,9 @@ export function SettingsView({
           <button type="button" className="btn btn-sm" onClick={() => applyCloudPreset('remote_ssh')}>
             Remote Server / NAS (SSH)
           </button>
+          <button type="button" className="btn btn-sm" onClick={() => applyCloudPreset('rclone')}>
+            rclone Remote (S3 / B2 / R2)
+          </button>
         </div>
 
         <div className="field">
@@ -627,17 +729,78 @@ export function SettingsView({
             className={form.cloudMode === 'ssh' ? 'active' : ''}
             onClick={() => setForm({ ...form, cloudMode: 'ssh', sandboxActive: false })}
           >
-            Remote Server (SSH + rsync)
+            SSH + rsync
+          </button>
+          <button
+            className={form.cloudMode === 'rclone' ? 'active' : ''}
+            onClick={() => setForm({ ...form, cloudMode: 'rclone', sandboxActive: false })}
+          >
+            rclone Remote
           </button>
           <button
             className={form.cloudMode === 'local' ? 'active' : ''}
             onClick={() => setForm({ ...form, cloudMode: 'local' })}
           >
-            Local / Cloud Sync Folder
+            Local / Synced Folder
           </button>
         </div>
 
-        {form.cloudMode === 'ssh' ? (
+        {form.cloudMode === 'rclone' ? (
+          <>
+            <div className="field">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <label htmlFor="cfg-rclone-remote" style={{ margin: 0 }}>
+                  rclone Remote Path
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={handleDetectRcloneRemotes}
+                  disabled={detectingRclone}
+                >
+                  <Search size={13} />
+                  {detectingRclone ? 'Detecting…' : 'Detect Remotes'}
+                </button>
+              </div>
+              <input
+                id="cfg-rclone-remote"
+                className="input mono"
+                placeholder="b2:my-bucket/PhotoArchive"
+                value={form.cloudRcloneRemote}
+                onChange={(e) => setForm({ ...form, cloudRcloneRemote: e.target.value })}
+              />
+              {rcloneRemotes && rcloneRemotes.length > 0 && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
+                  {rcloneRemotes.map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setForm({ ...form, cloudRcloneRemote: `${r}PhotoArchive` })}
+                    >
+                      {r}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <span className="field-hint">
+                Supports S3, Backblaze B2, Cloudflare R2, WebDAV, Google Drive, OneDrive, and native
+                Windows sync without WSL/Cygwin <span className="mono">rsync</span>.
+              </span>
+            </div>
+
+            <div className="field">
+              <label htmlFor="cfg-rclone-bin">rclone Binary Path (optional)</label>
+              <input
+                id="cfg-rclone-bin"
+                className="input mono"
+                placeholder="rclone"
+                value={form.cloudRcloneBin}
+                onChange={(e) => setForm({ ...form, cloudRcloneBin: e.target.value })}
+              />
+            </div>
+          </>
+        ) : form.cloudMode === 'ssh' ? (
           <>
             <div className="field-row">
               <div className="field">
@@ -752,111 +915,279 @@ export function SettingsView({
       </section>
 
       <section className="panel-card">
-        <h2>Published Gallery Export</h2>
-        <div className="field">
-          <label htmlFor="cfg-publish-label">Gallery Name</label>
-          <input
-            id="cfg-publish-label"
-            className="input"
-            placeholder="Published Gallery"
-            value={form.publishLabel}
-            onChange={(e) => setForm({ ...form, publishLabel: e.target.value })}
-          />
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap',
+          }}
+        >
+          <h2 style={{ margin: 0 }}>Publish Profiles</h2>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => addProfile('folder_local')}
+            >
+              <Plus size={13} />
+              Folder
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => addProfile('folder_ssh')}
+            >
+              <Plus size={13} />
+              SSH
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => addProfile('immich')}
+            >
+              <Plus size={13} />
+              Immich
+            </button>
+          </div>
         </div>
 
-        <div className="segmented" style={{ alignSelf: 'flex-start' }}>
-          <button
-            className={effectivePublishMode === 'ssh' ? 'active' : ''}
-            onClick={() => setForm({ ...form, publishMode: 'ssh' })}
-          >
-            Remote Server (SSH + rsync)
-          </button>
-          <button
-            className={effectivePublishMode === 'local' ? 'active' : ''}
-            onClick={() => setForm({ ...form, publishMode: 'local' })}
-          >
-            Local / Synced Folder
-          </button>
-        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {form.publishProfiles.map((profile, idx) => {
+            const tr = profileTestResults[profile.id];
+            return (
+              <div
+                key={profile.id}
+                style={{
+                  padding: 14,
+                  borderRadius: 8,
+                  background: 'var(--bg-canvas)',
+                  border: '1px solid var(--border-subtle)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
+                <div className="field-row" style={{ alignItems: 'flex-end' }}>
+                  <div className="field">
+                    <label>Profile Name</label>
+                    <input
+                      className="input"
+                      value={profile.name}
+                      onChange={(e) => updateProfile(idx, { name: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Target Kind</label>
+                    <select
+                      className="select"
+                      value={profile.kind}
+                      onChange={(e) =>
+                        updateProfile(idx, { kind: e.target.value as PublishTargetKind })
+                      }
+                    >
+                      <option value="folder_local">Local / Synced Folder</option>
+                      <option value="folder_ssh">Remote Server (SSH + rsync)</option>
+                      <option value="immich">Immich API</option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={form.publishProfiles.length <= 1}
+                    title="Remove publish profile"
+                    onClick={() => removeProfile(idx)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
 
-        {effectivePublishMode === 'ssh' ? (
-          <div className="field">
-            <label htmlFor="cfg-photos-path">Published Gallery Remote Path</label>
-            <input
-              id="cfg-photos-path"
-              className="input mono"
-              placeholder="/path/to/Published"
-              value={form.publishRemotePath}
-              onChange={(e) => setForm({ ...form, publishRemotePath: e.target.value })}
-            />
-            <span className="field-hint">
-              Uses the SSH host, port, user, and key configured above.
-            </span>
-          </div>
-        ) : (
-          <div className="field">
-            <label htmlFor="cfg-photos-local">Published Gallery Folder Path</label>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
-                id="cfg-photos-local"
-                className="input mono"
-                style={{ flex: 1 }}
-                placeholder="/path/to/Published"
-                value={form.publishLocalPath}
-                onChange={(e) => setForm({ ...form, publishLocalPath: e.target.value })}
-              />
-              {isDesktopApp() && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={async () => {
-                    const chosen = await pickNativeDirectory(form.publishLocalPath);
-                    if (chosen) setForm({ ...form, publishLocalPath: chosen });
-                  }}
-                >
-                  <FolderOpen size={14} />
-                  Browse…
-                </button>
-              )}
-            </div>
-          </div>
-        )}
+                {profile.kind === 'folder_local' && (
+                  <div className="field">
+                    <label>Published Folder Path</label>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <input
+                        className="input mono"
+                        style={{ flex: 1 }}
+                        placeholder="/path/to/Published"
+                        value={profile.localPath}
+                        onChange={(e) => updateProfile(idx, { localPath: e.target.value })}
+                      />
+                      {isDesktopApp() && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={async () => {
+                            const chosen = await pickNativeDirectory(profile.localPath);
+                            if (chosen) updateProfile(idx, { localPath: chosen });
+                          }}
+                        >
+                          <FolderOpen size={14} />
+                          Browse…
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
-        <div className="field-row">
-          <div className="field">
-            <label htmlFor="cfg-publish-max-edge">Max Long Edge (px)</label>
-            <input
-              id="cfg-publish-max-edge"
-              type="number"
-              min={0}
-              max={12000}
-              className="input mono"
-              value={form.publishMaxEdgePx}
-              onChange={(e) =>
-                setForm({ ...form, publishMaxEdgePx: Math.max(0, Number(e.target.value) || 0) })
-              }
-            />
-            <span className="field-hint">
-              Recommended: <span className="mono">2560</span>. Set <span className="mono">0</span> for full resolution.
-            </span>
-          </div>
-          <div className="field">
-            <label htmlFor="cfg-publish-quality">JPEG Quality (60–100)</label>
-            <input
-              id="cfg-publish-quality"
-              type="number"
-              min={60}
-              max={100}
-              className="input mono"
-              value={form.publishJpegQuality}
-              onChange={(e) =>
-                setForm({
-                  ...form,
-                  publishJpegQuality: Math.min(100, Math.max(60, Number(e.target.value) || 85)),
-                })
-              }
-            />
-          </div>
+                {profile.kind === 'folder_ssh' && (
+                  <>
+                    <div className="field">
+                      <label>Remote Publish Path</label>
+                      <input
+                        className="input mono"
+                        placeholder="/path/to/Published"
+                        value={profile.remotePath}
+                        onChange={(e) => updateProfile(idx, { remotePath: e.target.value })}
+                      />
+                      <span className="field-hint">
+                        Leave SSH Host blank to reuse your Cloud Storage SSH credentials.
+                      </span>
+                    </div>
+                    <div className="field-row">
+                      <div className="field">
+                        <label>SSH Host Override (optional)</label>
+                        <input
+                          className="input mono"
+                          placeholder="(reuse cloud SSH)"
+                          value={profile.sshHost}
+                          onChange={(e) => updateProfile(idx, { sshHost: e.target.value })}
+                        />
+                      </div>
+                      <div className="field">
+                        <label>SSH User (optional)</label>
+                        <input
+                          className="input mono"
+                          value={profile.sshUser}
+                          onChange={(e) => updateProfile(idx, { sshUser: e.target.value })}
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {profile.kind === 'immich' && (
+                  <>
+                    <div className="field-row">
+                      <div className="field">
+                        <label>Immich Server URL</label>
+                        <input
+                          className="input mono"
+                          placeholder="https://photos.example.com"
+                          value={profile.immichUrl}
+                          onChange={(e) => updateProfile(idx, { immichUrl: e.target.value })}
+                        />
+                      </div>
+                      <div className="field">
+                        <label>API Key</label>
+                        <input
+                          type="password"
+                          className="input mono"
+                          placeholder="x-api-key"
+                          value={profile.immichApiKey}
+                          onChange={(e) => updateProfile(idx, { immichApiKey: e.target.value })}
+                        />
+                      </div>
+                    </div>
+                    <div className="field">
+                      <label>Immich Album Name Template</label>
+                      <input
+                        className="input mono"
+                        placeholder="{title}"
+                        value={profile.immichAlbumNameTemplate}
+                        onChange={(e) =>
+                          updateProfile(idx, { immichAlbumNameTemplate: e.target.value })
+                        }
+                      />
+                      <span className="field-hint">
+                        Tokens: <span className="mono">{'{title}'}</span>,{' '}
+                        <span className="mono">{'{folderName}'}</span>,{' '}
+                        <span className="mono">{'{datePrefix}'}</span>,{' '}
+                        <span className="mono">{'{year}'}</span>,{' '}
+                        <span className="mono">{'{root}'}</span>.
+                      </span>
+                    </div>
+                  </>
+                )}
+
+                <div className="field-row">
+                  <div className="field">
+                    <label>Max Long Edge (px)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={12000}
+                      className="input mono"
+                      value={profile.maxEdgePx}
+                      onChange={(e) =>
+                        updateProfile(idx, {
+                          maxEdgePx: Math.max(0, Number(e.target.value) || 0),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>JPEG Quality (60–100)</label>
+                    <input
+                      type="number"
+                      min={60}
+                      max={100}
+                      className="input mono"
+                      value={profile.jpegQuality}
+                      onChange={(e) =>
+                        updateProfile(idx, {
+                          jpegQuality: Math.min(100, Math.max(60, Number(e.target.value) || 85)),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Default Filter</label>
+                    <select
+                      className="select"
+                      value={profile.defaultSelectionMode}
+                      onChange={(e) =>
+                        updateProfile(idx, {
+                          defaultSelectionMode: e.target.value as PublishSelectionMode,
+                        })
+                      }
+                    >
+                      <option value="all_non_rejected">All non-rejected</option>
+                      <option value="picks_only">Picks only</option>
+                      <option value="min_rating">Min star rating</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={testingProfileId === profile.id}
+                    onClick={() => handleTestProfile(profile.id)}
+                  >
+                    <Plug size={13} />
+                    {testingProfileId === profile.id ? 'Testing…' : 'Test Target'}
+                  </button>
+                  {tr && (
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontSize: 12,
+                        color: tr.reachable ? 'var(--status-synced)' : 'var(--status-danger)',
+                      }}
+                    >
+                      {tr.reachable ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
+                      {tr.message}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       </section>
 

@@ -57,6 +57,10 @@ pub fn reset_sync_state_handles() {
 pub fn build_cloud_endpoint_key(config: &AppConfig) -> String {
     match config.cloud_mode {
         CloudMode::Local => format!("local|{}", config.cloud_local_path.trim_end_matches('/')),
+        CloudMode::Rclone => format!(
+            "rclone|{}",
+            config.cloud_rclone_remote.trim().trim_end_matches('/')
+        ),
         CloudMode::Ssh => format!(
             "ssh|{}@{}:{}|{}",
             config.cloud_ssh_user,

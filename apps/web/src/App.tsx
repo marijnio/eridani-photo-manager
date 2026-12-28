@@ -41,6 +41,12 @@ export function App() {
   const [cloudError, setCloudError] = useState<string | undefined>();
   const [devices, setDevices] = useState<IngestDevice[]>([]);
   const [publishOverview, setPublishOverview] = useState<PublishOverview | null>(null);
+  const [selectedPublishProfileId, setSelectedPublishProfileId] = useState<string | undefined>();
+  const publishProfileIdRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    publishProfileIdRef.current = selectedPublishProfileId;
+  }, [selectedPublishProfileId]);
 
   const [selectedRootId, setSelectedRootId] = useState<string | 'all'>('all');
   const [selectedYear, setSelectedYear] = useState<string | 'all'>('all');
@@ -74,13 +80,14 @@ export function App() {
   }, [toast]);
 
   const refreshAll = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false, profileOverride?: string) => {
       try {
+        const effProfile = profileOverride ?? publishProfileIdRef.current;
         const [cfgRes, albRes, devRes, pubRes] = await Promise.all([
           api.getConfig(),
           api.listAlbums(forceRefresh),
           api.listDevices(),
-          api.getPublishStatus().catch(() => null),
+          api.getPublishStatus(effProfile).catch(() => null),
         ]);
         setConfig(cfgRes.config);
         setSandbox(cfgRes.sandbox);
@@ -88,7 +95,10 @@ export function App() {
         setCloudReachable(albRes.cloudReachable);
         setCloudError(albRes.cloudError);
         setDevices(devRes.devices);
-        if (pubRes) setPublishOverview(pubRes);
+        if (pubRes) {
+          setPublishOverview(pubRes);
+          setSelectedPublishProfileId(pubRes.activeProfileId);
+        }
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Failed to load workspace', 'error');
       } finally {
@@ -115,7 +125,7 @@ export function App() {
         try {
           const [albRes, pubRes] = await Promise.all([
             api.listAlbums(false),
-            api.getPublishStatus().catch(() => null),
+            api.getPublishStatus(publishProfileIdRef.current).catch(() => null),
           ]);
           setAlbums(albRes.albums);
           setCloudReachable(albRes.cloudReachable);
@@ -509,7 +519,7 @@ export function App() {
   };
 
   const cloudLabel = config?.cloudLabel?.trim() || 'Cloud Storage';
-  const publishLabel = config?.publishLabel?.trim() || 'Published Gallery';
+  const publishLabel = publishOverview?.activeProfileName || config?.publishProfiles?.[0]?.name || 'Published Gallery';
 
   const pageMeta = (() => {
     if (activeTab === 'albums' && activeAlbum) {
@@ -684,7 +694,13 @@ export function App() {
             <PublishView
               overview={publishOverview}
               publishLabel={publishLabel}
-              onRefresh={() => refreshAll(true)}
+              selectedProfileId={selectedPublishProfileId}
+              onSelectProfile={async (profileId) => {
+                setSelectedPublishProfileId(profileId);
+                const next = await api.getPublishStatus(profileId).catch(() => null);
+                if (next) setPublishOverview(next);
+              }}
+              onRefresh={() => refreshAll(true, selectedPublishProfileId)}
               onOpenAlbum={openAlbum}
               onGoSettings={() => setActiveTab('settings')}
               onNotify={notify}

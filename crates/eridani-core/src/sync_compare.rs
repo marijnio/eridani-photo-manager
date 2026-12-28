@@ -416,6 +416,13 @@ pub async fn compare_album(
                 checksum_overrides.insert(name, matched);
             }
             checksums_verified = true;
+        } else if config.cloud_mode == CloudMode::Rclone {
+            if let Ok(map) =
+                crate::rclone::verify_rclone_album_checksums(config, &parsed.normalized_id).await
+            {
+                checksum_overrides = map;
+                checksums_verified = true;
+            }
         } else if let Ok(diff) =
             preview_album_sync(config, &parsed.normalized_id, SyncDirection::Push, true).await
         {
@@ -510,6 +517,40 @@ pub async fn fetch_cloud_file_to_staging(
             bail!("Cloud file not found: {}", rel_path);
         }
         return Ok(path);
+    }
+
+    if config.cloud_mode == CloudMode::Rclone {
+        let sig = match cloud_meta {
+            Some(m) => format!(
+                "rclone|{}|{}|{}|{}",
+                parsed.normalized_id,
+                rel_path,
+                m.size,
+                m.mtime_ms.floor() as u64
+            ),
+            None => format!("rclone|{}|{}", parsed.normalized_id, rel_path),
+        };
+        let hash = sha256_prefix(&sig, 20);
+        let basename = Path::new(rel_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let stage_dir = get_compare_staging_dir().join("files").join(hash);
+        std::fs::create_dir_all(&stage_dir)?;
+        let staged_path = stage_dir.join(basename);
+        if let (Some(m), Ok(meta)) = (cloud_meta, std::fs::metadata(&staged_path)) {
+            if meta.is_file() && meta.len() == m.size {
+                return Ok(staged_path);
+            }
+        }
+        crate::rclone::fetch_rclone_file_to_staging(
+            config,
+            &parsed.normalized_id,
+            rel_path,
+            &staged_path,
+        )
+        .await?;
+        return Ok(staged_path);
     }
 
     let sig = match cloud_meta {

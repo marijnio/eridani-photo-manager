@@ -1,15 +1,21 @@
 use crate::config::{
-    effective_publish_mode, get_eridani_home, get_publish_staging_dir, get_publish_state_path,
-    resolve_album_path, validate_album_id,
+    get_eridani_home, get_publish_staging_dir, get_publish_state_path, resolve_album_path,
+    resolve_publish_profile, validate_album_id,
 };
 use crate::dng_preview::{extract_embedded_jpeg_from_raw, DEFAULT_MAX_BYTES_TO_SCAN};
 use crate::editors::{check_editor_cli, render_with_editor_cli, resolve_edit_source};
 use crate::events::{global_event_hub, JobLogEntry, ServerEvent};
 use crate::exif::read_exif_orientation_from_bytes;
+use crate::immich::{
+    add_assets_to_immich_album, delete_immich_album, delete_immich_assets, ensure_immich_album,
+    format_immich_album_name, normalize_immich_base_url, test_immich_connection,
+    upload_immich_asset,
+};
 use crate::models::{
     AlbumDetail, AlbumPublishRule, AlbumPublishStatus, AlbumPublishSummary, AppConfig, CloudMode,
     EditorKind, FileEntryMeta, PhotoUnit, PickFlag, PublishedPhotoRecord, PublishJobResult,
-    PublishJobStatus, PublishOverview, PublishRenderer, PublishRulePatch, PublishSelectionMode,
+    PublishJobStatus, PublishOverview, PublishProfile, PublishProfileSummary, PublishRenderer,
+    PublishRulePatch, PublishSelectionMode, PublishTargetKind, PublishTargetTestResult,
     SyncDirection,
 };
 use crate::scanner::{
@@ -58,28 +64,31 @@ fn push_recent_job(job: &PublishJobResult) {
     }
 }
 
-pub fn load_publish_state() -> HashMap<String, AlbumPublishRule> {
+pub type PublishStateMap = HashMap<String, HashMap<String, AlbumPublishRule>>;
+
+pub fn load_publish_state() -> PublishStateMap {
     std::fs::read_to_string(get_publish_state_path())
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
 }
 
-pub fn save_publish_state(state: &HashMap<String, AlbumPublishRule>) -> Result<()> {
+pub fn save_publish_state(state: &PublishStateMap) -> Result<()> {
     std::fs::create_dir_all(get_eridani_home())?;
     let json = serde_json::to_string_pretty(state)? + "\n";
     std::fs::write(get_publish_state_path(), json)?;
     Ok(())
 }
 
-fn default_rule(album_id: &str) -> AlbumPublishRule {
+fn default_rule(album_id: &str, profile: &PublishProfile) -> AlbumPublishRule {
     AlbumPublishRule {
         album_id: album_id.to_string(),
         enabled: false,
-        selection_mode: PublishSelectionMode::AllNonRejected,
-        min_rating: 3,
+        selection_mode: profile.default_selection_mode,
+        min_rating: profile.default_min_rating,
         last_published_at: None,
         last_renderer: None,
+        remote_album_id: None,
         published_photos: HashMap::new(),
     }
 }
@@ -156,6 +165,7 @@ pub fn plan_album_publish(
     album: &AlbumDetail,
     rule: &AlbumPublishRule,
     config: &AppConfig,
+    profile: &PublishProfile,
 ) -> PublishPlan {
     let can_render_locally = album.summary.has_local
         || (config.cloud_mode == CloudMode::Local
@@ -171,8 +181,8 @@ pub fn plan_album_publish(
         let fp = compute_photo_publish_fingerprint(
             photo,
             config.editor.kind,
-            config.publish_max_edge_px,
-            config.publish_jpeg_quality,
+            profile.max_edge_px,
+            profile.jpeg_quality,
         );
         if let Some(prev) = rule.published_photos.get(&photo.id) {
             if prev.fingerprint == fp {
@@ -219,32 +229,191 @@ pub fn plan_album_publish(
     }
 }
 
-fn resolve_publish_target_info(config: &AppConfig) -> (String, bool) {
-    if effective_publish_mode(config) == CloudMode::Local {
-        let p = config.publish_local_path.trim().to_string();
-        let ok = !p.is_empty();
-        return (p, ok);
+fn effective_ssh_config(config: &AppConfig, profile: &PublishProfile) -> AppConfig {
+    let mut eff = config.clone();
+    if !profile.ssh_host.trim().is_empty() {
+        eff.cloud_ssh_host = profile.ssh_host.trim().to_string();
+        eff.cloud_ssh_port = profile.ssh_port;
+        eff.cloud_ssh_user = profile.ssh_user.trim().to_string();
+        eff.cloud_ssh_key_path = profile.ssh_key_path.trim().to_string();
     }
-    let remote = config.publish_remote_path.trim();
-    let host = config.cloud_ssh_host.trim();
-    let target = if !host.is_empty() && !remote.is_empty() {
-        if config.cloud_ssh_user.trim().is_empty() {
-            format!("{}:{}", host, remote)
-        } else {
-            format!("{}@{}:{}", config.cloud_ssh_user, host, remote)
+    eff
+}
+
+fn resolve_profile_target_info(config: &AppConfig, profile: &PublishProfile) -> (String, bool) {
+    match profile.kind {
+        PublishTargetKind::FolderLocal => {
+            let p = profile.local_path.trim().to_string();
+            let ok = !p.is_empty();
+            (p, ok)
         }
-    } else {
-        remote.to_string()
+        PublishTargetKind::FolderSsh => {
+            let eff = effective_ssh_config(config, profile);
+            let remote = profile.remote_path.trim();
+            let host = eff.cloud_ssh_host.trim();
+            let target = if !host.is_empty() && !remote.is_empty() {
+                if eff.cloud_ssh_user.trim().is_empty() {
+                    format!("{}:{}", host, remote)
+                } else {
+                    format!("{}@{}:{}", eff.cloud_ssh_user, host, remote)
+                }
+            } else {
+                remote.to_string()
+            };
+            (target, !host.is_empty() && !remote.is_empty())
+        }
+        PublishTargetKind::Immich => {
+            let url = normalize_immich_base_url(&profile.immich_url);
+            let ok = !url.is_empty() && !profile.immich_api_key.trim().is_empty();
+            (url, ok)
+        }
+    }
+}
+
+fn build_profile_summary(config: &AppConfig, profile: &PublishProfile) -> PublishProfileSummary {
+    let (target_display, configured) = resolve_profile_target_info(config, profile);
+    PublishProfileSummary {
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+        kind: profile.kind,
+        target_display,
+        configured,
+        max_edge_px: profile.max_edge_px,
+        jpeg_quality: profile.jpeg_quality,
+    }
+}
+
+pub async fn test_publish_profile(
+    config: &AppConfig,
+    profile_id: &str,
+) -> Result<PublishTargetTestResult> {
+    let Some(profile) = config.publish_profiles.iter().find(|p| p.id == profile_id) else {
+        bail!("Publish profile \"{}\" not found", profile_id);
     };
-    (target, !host.is_empty() && !remote.is_empty())
+    let started = Instant::now();
+    let checked_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    match profile.kind {
+        PublishTargetKind::Immich => Ok(test_immich_connection(profile).await),
+        PublishTargetKind::FolderLocal => {
+            let p = profile.local_path.trim();
+            if p.is_empty() {
+                return Ok(PublishTargetTestResult {
+                    profile_id: profile.id.clone(),
+                    kind: profile.kind,
+                    reachable: false,
+                    message: "Local publish folder path is empty.".to_string(),
+                    latency_ms: None,
+                    checked_at,
+                });
+            }
+            let path = Path::new(p);
+            if path.is_dir() {
+                Ok(PublishTargetTestResult {
+                    profile_id: profile.id.clone(),
+                    kind: profile.kind,
+                    reachable: true,
+                    message: format!("Target folder is accessible ({})", p),
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                    checked_at,
+                })
+            } else {
+                Ok(PublishTargetTestResult {
+                    profile_id: profile.id.clone(),
+                    kind: profile.kind,
+                    reachable: false,
+                    message: format!("Target folder does not exist: {}", p),
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                    checked_at,
+                })
+            }
+        }
+        PublishTargetKind::FolderSsh => {
+            let eff = effective_ssh_config(config, profile);
+            let remote = profile.remote_path.trim();
+            if eff.cloud_ssh_host.trim().is_empty() || remote.is_empty() {
+                return Ok(PublishTargetTestResult {
+                    profile_id: profile.id.clone(),
+                    kind: profile.kind,
+                    reachable: false,
+                    message: "Configure SSH host and remote publish path.".to_string(),
+                    latency_ms: None,
+                    checked_at,
+                });
+            }
+            let mut args = vec![
+                "-p".to_string(),
+                eff.cloud_ssh_port.to_string(),
+                "-o".to_string(),
+                "BatchMode=yes".to_string(),
+                "-o".to_string(),
+                "ConnectTimeout=6".to_string(),
+            ];
+            if !eff.cloud_ssh_key_path.trim().is_empty() {
+                args.push("-i".to_string());
+                args.push(eff.cloud_ssh_key_path.clone());
+            }
+            let target = if eff.cloud_ssh_user.trim().is_empty() {
+                eff.cloud_ssh_host.clone()
+            } else {
+                format!("{}@{}", eff.cloud_ssh_user, eff.cloud_ssh_host)
+            };
+            let quoted = shell_single_quote(remote);
+            args.push(target.clone());
+            args.push(format!("(test -d {} || mkdir -p {}) && which rsync", quoted, quoted));
+            match tokio::time::timeout(
+                Duration::from_secs(8),
+                Command::new("ssh").args(&args).output(),
+            )
+            .await
+            {
+                Ok(Ok(out)) if out.status.success() => Ok(PublishTargetTestResult {
+                    profile_id: profile.id.clone(),
+                    kind: profile.kind,
+                    reachable: true,
+                    message: format!("Connected to {}:{} over SSH + rsync", target, remote),
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                    checked_at,
+                }),
+                Ok(Ok(out)) => Ok(PublishTargetTestResult {
+                    profile_id: profile.id.clone(),
+                    kind: profile.kind,
+                    reachable: false,
+                    message: format!(
+                        "SSH target check failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                    checked_at,
+                }),
+                Ok(Err(err)) => Ok(PublishTargetTestResult {
+                    profile_id: profile.id.clone(),
+                    kind: profile.kind,
+                    reachable: false,
+                    message: format!("SSH target check failed: {}", err),
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                    checked_at,
+                }),
+                Err(_) => Ok(PublishTargetTestResult {
+                    profile_id: profile.id.clone(),
+                    kind: profile.kind,
+                    reachable: false,
+                    message: "SSH target check timed out.".to_string(),
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                    checked_at,
+                }),
+            }
+        }
+    }
 }
 
 fn build_album_publish_summary(
     album: &AlbumDetail,
     rule: &AlbumPublishRule,
     config: &AppConfig,
+    profile: &PublishProfile,
 ) -> AlbumPublishSummary {
-    let plan = plan_album_publish(album, rule, config);
+    let plan = plan_album_publish(album, rule, config, profile);
     let published_bytes: u64 = rule.published_photos.values().map(|r| r.size_bytes).sum();
     AlbumPublishSummary {
         album_id: album.summary.id.clone(),
@@ -340,7 +509,16 @@ fn encode_resized_jpeg_with_metadata(
     Ok(copy_jpeg_metadata(source_bytes, &encoded))
 }
 
-pub async fn get_publish_overview(config: &AppConfig) -> PublishOverview {
+pub async fn get_publish_overview(config: &AppConfig, profile_id: Option<&str>) -> PublishOverview {
+    let profile = resolve_publish_profile(config, profile_id)
+        .cloned()
+        .unwrap_or_else(|| crate::config::default_publish_profiles()[0].clone());
+    let profiles: Vec<PublishProfileSummary> = config
+        .publish_profiles
+        .iter()
+        .map(|p| build_profile_summary(config, p))
+        .collect();
+
     let local_root = config.local_root.clone();
     let roots = config.roots.clone();
     let custom_exts = config.editor.sidecar_extensions.clone();
@@ -350,37 +528,58 @@ pub async fn get_publish_overview(config: &AppConfig) -> PublishOverview {
     let (local_res, cloud_scan) = tokio::join!(local_future, get_cached_cloud_scan(config, false));
     let local_albums = local_res.unwrap_or_default();
 
-    let state = load_publish_state();
+    let state_all = load_publish_state();
+    let profile_state = state_all.get(&profile.id).cloned().unwrap_or_default();
     let editor_cli = check_editor_cli(&config.editor);
     let cfg_owned = config.clone();
+    let profile_owned = profile.clone();
 
     let summaries = tokio::task::spawn_blocking(move || {
         let merged = list_merged_albums_from_scans(&cfg_owned, &local_albums, &cloud_scan);
         merged
             .albums
             .par_iter()
+            .filter(|alb| {
+                profile_owned.included_root_ids.is_empty()
+                    || profile_owned.included_root_ids.contains(&alb.root_id)
+            })
             .filter_map(|alb| {
                 let detail =
                     build_album_detail_from_scans(&cfg_owned, &alb.id, &local_albums, &cloud_scan)
                         .ok()??;
-                let rule = state
+                let rule = profile_state
                     .get(&detail.summary.id)
                     .cloned()
-                    .unwrap_or_else(|| default_rule(&detail.summary.id));
-                Some(build_album_publish_summary(&detail, &rule, &cfg_owned))
+                    .unwrap_or_else(|| default_rule(&detail.summary.id, &profile_owned));
+                Some(build_album_publish_summary(
+                    &detail,
+                    &rule,
+                    &cfg_owned,
+                    &profile_owned,
+                ))
             })
             .collect::<Vec<_>>()
     })
     .await
     .unwrap_or_default();
 
-    let (target_path, target_configured) = resolve_publish_target_info(config);
+    let (target_path, target_configured) = resolve_profile_target_info(config, &profile);
     let recent_jobs = recent_jobs_store()
         .lock()
-        .map(|l| l.iter().take(15).cloned().collect())
+        .map(|l| {
+            l.iter()
+                .filter(|j| j.profile_id == profile.id)
+                .take(15)
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
 
     PublishOverview {
+        active_profile_id: profile.id,
+        active_profile_name: profile.name,
+        active_profile_kind: profile.kind,
+        profiles,
         target_path,
         target_configured,
         editor_cli,
@@ -391,19 +590,23 @@ pub async fn get_publish_overview(config: &AppConfig) -> PublishOverview {
 
 pub async fn update_album_publish_rule(
     config: &AppConfig,
+    profile_id: Option<&str>,
     album_id: &str,
     patch: PublishRulePatch,
 ) -> Result<AlbumPublishSummary> {
+    let profile = resolve_publish_profile(config, profile_id)
+        .ok_or_else(|| anyhow::anyhow!("No publish profile configured"))?;
     let parsed = validate_album_id(album_id)?;
     let Some(detail) = get_album_detail(config, &parsed.normalized_id).await? else {
         bail!("Album not found: {}", parsed.normalized_id);
     };
 
-    let mut state = load_publish_state();
-    let mut rule = state
+    let mut state_all = load_publish_state();
+    let profile_state = state_all.entry(profile.id.clone()).or_default();
+    let mut rule = profile_state
         .get(&parsed.normalized_id)
         .cloned()
-        .unwrap_or_else(|| default_rule(&parsed.normalized_id));
+        .unwrap_or_else(|| default_rule(&parsed.normalized_id, profile));
     if let Some(enabled) = patch.enabled {
         rule.enabled = enabled;
     }
@@ -413,20 +616,27 @@ pub async fn update_album_publish_rule(
     if let Some(min_rating) = patch.min_rating {
         rule.min_rating = min_rating.clamp(1, 5);
     }
-    state.insert(parsed.normalized_id.clone(), rule.clone());
-    save_publish_state(&state)?;
+    profile_state.insert(parsed.normalized_id.clone(), rule.clone());
+    save_publish_state(&state_all)?;
 
-    Ok(build_album_publish_summary(&detail, &rule, config))
+    Ok(build_album_publish_summary(&detail, &rule, config, profile))
 }
 
-pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResult {
+pub async fn publish_album(
+    config: &AppConfig,
+    profile_id: Option<&str>,
+    album_id: &str,
+) -> PublishJobResult {
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let job_started = Instant::now();
     let job_id = Uuid::new_v4().to_string()[..8].to_string();
     let normalized = validate_album_id(album_id)
         .map(|p| p.normalized_id)
         .unwrap_or_else(|_| album_id.to_string());
-    let (target_path, target_configured) = resolve_publish_target_info(config);
+    let profile = resolve_publish_profile(config, profile_id)
+        .cloned()
+        .unwrap_or_else(|| crate::config::default_publish_profiles()[0].clone());
+    let (target_path, target_configured) = resolve_profile_target_info(config, &profile);
 
     let hub = global_event_hub();
     let fail = |msg: String, warnings: Vec<String>| -> PublishJobResult {
@@ -444,6 +654,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         });
         let job = PublishJobResult {
             job_id: job_id.clone(),
+            profile_id: profile.id.clone(),
             album_id: normalized.clone(),
             status: PublishJobStatus::Failed,
             started_at: started_at.clone(),
@@ -463,7 +674,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
 
     if !target_configured {
         return fail(
-            "Published gallery target is not configured. Set it in Settings.".to_string(),
+            format!("Publish profile \"{}\" target is not configured. Set it in Settings.", profile.name),
             Vec::new(),
         );
     }
@@ -473,13 +684,15 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         _ => return fail(format!("Album not found: {}", normalized), Vec::new()),
     };
 
-    let mut state = load_publish_state();
-    let mut rule = state
-        .get(&normalized)
+    let mut state_all = load_publish_state();
+    let prev_rule = state_all
+        .get(&profile.id)
+        .and_then(|m| m.get(&normalized))
         .cloned()
-        .unwrap_or_else(|| default_rule(&normalized));
+        .unwrap_or_else(|| default_rule(&normalized, &profile));
+    let mut rule = prev_rule.clone();
     rule.enabled = true;
-    let plan = plan_album_publish(&album, &rule, config);
+    let plan = plan_album_publish(&album, &rule, config, &profile);
 
     let source_dir = if album.summary.has_local {
         resolve_album_path(Path::new(&config.local_root), &normalized).ok()
@@ -500,7 +713,8 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         );
     }
 
-    let Ok(staging_dir) = resolve_album_path(&get_publish_staging_dir(), &normalized) else {
+    let profile_staging_root = get_publish_staging_dir().join(&profile.id);
+    let Ok(staging_dir) = resolve_album_path(&profile_staging_root, &normalized) else {
         return fail("Invalid album path for staging.".to_string(), Vec::new());
     };
     if let Err(err) = std::fs::create_dir_all(&staging_dir) {
@@ -578,20 +792,25 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         let fingerprint = compute_photo_publish_fingerprint(
             photo,
             config.editor.kind,
-            config.publish_max_edge_px,
-            config.publish_jpeg_quality,
+            profile.max_edge_px,
+            profile.jpeg_quality,
         );
 
         if unchanged_ids.contains(&photo.id) {
             if let Ok(meta) = std::fs::metadata(&staged_path) {
                 skipped_count += 1;
                 progress_done.fetch_add(1, Ordering::SeqCst);
+                let prev_asset_id = prev_rule
+                    .published_photos
+                    .get(&photo.id)
+                    .and_then(|r| r.remote_asset_id.clone());
                 next_published.insert(
                     photo.id.clone(),
                     PublishedPhotoRecord {
                         output_file_name,
                         fingerprint,
                         size_bytes: meta.len(),
+                        remote_asset_id: prev_asset_id,
                     },
                 );
                 continue;
@@ -635,8 +854,8 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
             );
         };
         let staging_dir_owned = staging_dir.clone();
-        let max_edge = config.publish_max_edge_px;
-        let jpeg_quality = config.publish_jpeg_quality;
+        let max_edge = profile.max_edge_px;
+        let jpeg_quality = profile.jpeg_quality;
         let cancel_clone = Arc::clone(&cancel_flag);
         let progress_clone = Arc::clone(&progress_done);
         let job_id_clone = job_id.clone();
@@ -759,6 +978,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
                             output_file_name: output_file_name.clone(),
                             fingerprint: fingerprint.clone(),
                             size_bytes: rendered_bytes.len() as u64,
+                            remote_asset_id: None,
                         },
                         photo.has_edits,
                     )
@@ -812,8 +1032,8 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
             let editor_c = config.editor.clone();
             let src_dir_c = src_dir_owned.clone();
             let staging_c = staging_dir.clone();
-            let max_edge = config.publish_max_edge_px;
-            let jpeg_quality = config.publish_jpeg_quality;
+            let max_edge = profile.max_edge_px;
+            let jpeg_quality = profile.jpeg_quality;
             let job_id_c = job_id.clone();
             let norm_c = normalized.clone();
 
@@ -918,6 +1138,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
                         output_file_name: format!("{}.jpg", src_name.split('.').next().unwrap_or("out")),
                         fingerprint,
                         size_bytes: rendered_len,
+                        remote_asset_id: None,
                     },
                 )))
             });
@@ -948,181 +1169,311 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         }
     }
 
-    // One-way sync staging -> published gallery target via streaming rsync -a --delete
-    let album_target_path = if effective_publish_mode(config) == CloudMode::Local {
-        let local_target_dir = match resolve_album_path(
-            Path::new(&config.publish_local_path),
-            &normalized,
-        ) {
-            Ok(p) => p,
-            Err(err) => return fail(err.to_string(), warnings),
-        };
-        if let Err(err) = std::fs::create_dir_all(&local_target_dir) {
-            return fail(format!("Failed to create target dir: {}", err), warnings);
-        }
-        let src = format!("{}/", staging_dir.to_string_lossy().trim_end_matches('/'));
-        let dst = format!("{}/", local_target_dir.to_string_lossy().trim_end_matches('/'));
-        let args = vec![
-            "-a".to_string(),
-            "--delete".to_string(),
-            RSYNC_OUT_FORMAT_ARG.to_string(),
-            "--progress".to_string(),
-            src,
-            dst,
-        ];
-        let (preflight_files, preflight_bytes) =
-            run_rsync_dry_run_preflight(&args, SyncDirection::Push).await;
-        hub.publish(ServerEvent::JobProgress {
-            job_id: job_id.clone(),
-            kind: "publish".to_string(),
-            album_id: Some(normalized.clone()),
-            status: "running".to_string(),
-            phase: Some("transferring".to_string()),
-            indeterminate: preflight_files == 0 && preflight_bytes == 0,
-            percent: 75,
-            current_file: None,
-            completed: 0,
-            total: preflight_files,
-            bytes_transferred: Some(0),
-            bytes_total: (preflight_bytes > 0).then_some(preflight_bytes),
-            speed_bps: None,
-            eta_seconds: None,
-            elapsed_seconds: Some(job_started.elapsed().as_secs()),
-            current_file_bytes: None,
-            current_file_total: None,
-            current_file_percent: None,
-            message: format!(
-                "Syncing {} published JPEG(s) to gallery...",
-                preflight_files
-            ),
-            log_entry: Some(JobLogEntry::now(
-                "info",
-                None,
-                format!(
-                    "Syncing {} file(s) to gallery",
-                    preflight_files
+    // One-way transport from staging -> active PublishProfile target
+    let album_target_path = match profile.kind {
+        PublishTargetKind::FolderLocal => {
+            let local_target_dir = match resolve_album_path(
+                Path::new(&profile.local_path),
+                &normalized,
+            ) {
+                Ok(p) => p,
+                Err(err) => return fail(err.to_string(), warnings),
+            };
+            if let Err(err) = std::fs::create_dir_all(&local_target_dir) {
+                return fail(format!("Failed to create target dir: {}", err), warnings);
+            }
+            let src = format!("{}/", staging_dir.to_string_lossy().trim_end_matches('/'));
+            let dst = format!("{}/", local_target_dir.to_string_lossy().trim_end_matches('/'));
+            let args = vec![
+                "-a".to_string(),
+                "--delete".to_string(),
+                RSYNC_OUT_FORMAT_ARG.to_string(),
+                "--progress".to_string(),
+                src,
+                dst,
+            ];
+            let (preflight_files, preflight_bytes) =
+                run_rsync_dry_run_preflight(&args, SyncDirection::Push).await;
+            hub.publish(ServerEvent::JobProgress {
+                job_id: job_id.clone(),
+                kind: "publish".to_string(),
+                album_id: Some(normalized.clone()),
+                status: "running".to_string(),
+                phase: Some("transferring".to_string()),
+                indeterminate: preflight_files == 0 && preflight_bytes == 0,
+                percent: 75,
+                current_file: None,
+                completed: 0,
+                total: preflight_files,
+                bytes_transferred: Some(0),
+                bytes_total: (preflight_bytes > 0).then_some(preflight_bytes),
+                speed_bps: None,
+                eta_seconds: None,
+                elapsed_seconds: Some(job_started.elapsed().as_secs()),
+                current_file_bytes: None,
+                current_file_total: None,
+                current_file_percent: None,
+                message: format!(
+                    "Syncing {} published JPEG(s) to {}...",
+                    preflight_files, profile.name
                 ),
-                (preflight_bytes > 0).then_some(preflight_bytes),
-                None,
-                "info",
-            )),
-        });
-        match run_rsync_transfer(RsyncTransferOptions {
-            args,
-            direction: SyncDirection::Push,
-            job_id: &job_id,
-            kind: "publish",
-            album_id: Some(&normalized),
-            cancel_flag: Arc::clone(&cancel_flag),
-            preflight_files,
-            preflight_bytes,
-            percent_range: (75, 99),
-            job_started,
-            timeout: Duration::from_secs(600),
-        })
-        .await
-        {
-            Ok(_) => local_target_dir.to_string_lossy().into_owned(),
-            Err(err) => {
-                return fail(
-                    format!("Failed to sync published JPEGs: {}", err),
-                    warnings,
-                );
+                log_entry: Some(JobLogEntry::now(
+                    "info",
+                    None,
+                    format!("Syncing {} file(s) to {}", preflight_files, profile.name),
+                    (preflight_bytes > 0).then_some(preflight_bytes),
+                    None,
+                    "info",
+                )),
+            });
+            match run_rsync_transfer(RsyncTransferOptions {
+                args,
+                direction: SyncDirection::Push,
+                job_id: &job_id,
+                kind: "publish",
+                album_id: Some(&normalized),
+                cancel_flag: Arc::clone(&cancel_flag),
+                preflight_files,
+                preflight_bytes,
+                percent_range: (75, 99),
+                job_started,
+                timeout: Duration::from_secs(600),
+            })
+            .await
+            {
+                Ok(_) => local_target_dir.to_string_lossy().into_owned(),
+                Err(err) => {
+                    return fail(
+                        format!("Failed to sync published JPEGs: {}", err),
+                        warnings,
+                    );
+                }
             }
         }
-    } else {
-        let remote_dir = format!(
-            "{}/{}",
-            config.publish_remote_path.trim_end_matches('/'),
-            normalized
-        );
-        if let Err(err) = ensure_ssh_dir(config, &remote_dir).await {
-            return fail(format!("Failed to create remote publish dir: {}", err), warnings);
-        }
-        let user_prefix = if config.cloud_ssh_user.trim().is_empty() {
-            String::new()
-        } else {
-            format!("{}@", config.cloud_ssh_user)
-        };
-        let remote_path_with_slash = format!("{}/", remote_dir);
-        let remote_display = format!("{}{}:{}", user_prefix, config.cloud_ssh_host, remote_path_with_slash);
-        let remote_spec = format!(
-            "{}{}:{}",
-            user_prefix,
-            config.cloud_ssh_host,
-            quote_remote_shell_path(&remote_path_with_slash)
-        );
-        let src = format!("{}/", staging_dir.to_string_lossy().trim_end_matches('/'));
-        let args = vec![
-            "-a".to_string(),
-            "-z".to_string(),
-            "--delete".to_string(),
-            RSYNC_OUT_FORMAT_ARG.to_string(),
-            "--progress".to_string(),
-            "-e".to_string(),
-            build_ssh_rsh_arg(config),
-            src,
-            remote_spec,
-        ];
-        let (preflight_files, preflight_bytes) =
-            run_rsync_dry_run_preflight(&args, SyncDirection::Push).await;
-        hub.publish(ServerEvent::JobProgress {
-            job_id: job_id.clone(),
-            kind: "publish".to_string(),
-            album_id: Some(normalized.clone()),
-            status: "running".to_string(),
-            phase: Some("transferring".to_string()),
-            indeterminate: preflight_files == 0 && preflight_bytes == 0,
-            percent: 75,
-            current_file: None,
-            completed: 0,
-            total: preflight_files,
-            bytes_transferred: Some(0),
-            bytes_total: (preflight_bytes > 0).then_some(preflight_bytes),
-            speed_bps: None,
-            eta_seconds: None,
-            elapsed_seconds: Some(job_started.elapsed().as_secs()),
-            current_file_bytes: None,
-            current_file_total: None,
-            current_file_percent: None,
-            message: format!(
-                "Uploading {} published JPEG(s) to gallery...",
-                preflight_files
-            ),
-            log_entry: Some(JobLogEntry::now(
-                "info",
-                None,
-                format!(
-                    "Uploading {} file(s) to gallery over SSH",
-                    preflight_files
-                ),
-                (preflight_bytes > 0).then_some(preflight_bytes),
-                None,
-                "info",
-            )),
-        });
-        match run_rsync_transfer(RsyncTransferOptions {
-            args,
-            direction: SyncDirection::Push,
-            job_id: &job_id,
-            kind: "publish",
-            album_id: Some(&normalized),
-            cancel_flag: Arc::clone(&cancel_flag),
-            preflight_files,
-            preflight_bytes,
-            percent_range: (75, 99),
-            job_started,
-            timeout: Duration::from_secs(600),
-        })
-        .await
-        {
-            Ok(_) => remote_display,
-            Err(err) => {
-                return fail(
-                    format!("Failed to sync published JPEGs over SSH: {}", err),
-                    warnings,
-                );
+        PublishTargetKind::FolderSsh => {
+            let eff = effective_ssh_config(config, &profile);
+            let remote_dir = format!(
+                "{}/{}",
+                profile.remote_path.trim_end_matches('/'),
+                normalized
+            );
+            if let Err(err) = ensure_ssh_dir(&eff, &remote_dir).await {
+                return fail(format!("Failed to create remote publish dir: {}", err), warnings);
             }
+            let user_prefix = if eff.cloud_ssh_user.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{}@", eff.cloud_ssh_user)
+            };
+            let remote_path_with_slash = format!("{}/", remote_dir);
+            let remote_display = format!("{}{}:{}", user_prefix, eff.cloud_ssh_host, remote_path_with_slash);
+            let remote_spec = format!(
+                "{}{}:{}",
+                user_prefix,
+                eff.cloud_ssh_host,
+                quote_remote_shell_path(&remote_path_with_slash)
+            );
+            let src = format!("{}/", staging_dir.to_string_lossy().trim_end_matches('/'));
+            let args = vec![
+                "-a".to_string(),
+                "-z".to_string(),
+                "--delete".to_string(),
+                RSYNC_OUT_FORMAT_ARG.to_string(),
+                "--progress".to_string(),
+                "-e".to_string(),
+                build_ssh_rsh_arg(&eff),
+                src,
+                remote_spec,
+            ];
+            let (preflight_files, preflight_bytes) =
+                run_rsync_dry_run_preflight(&args, SyncDirection::Push).await;
+            hub.publish(ServerEvent::JobProgress {
+                job_id: job_id.clone(),
+                kind: "publish".to_string(),
+                album_id: Some(normalized.clone()),
+                status: "running".to_string(),
+                phase: Some("transferring".to_string()),
+                indeterminate: preflight_files == 0 && preflight_bytes == 0,
+                percent: 75,
+                current_file: None,
+                completed: 0,
+                total: preflight_files,
+                bytes_transferred: Some(0),
+                bytes_total: (preflight_bytes > 0).then_some(preflight_bytes),
+                speed_bps: None,
+                eta_seconds: None,
+                elapsed_seconds: Some(job_started.elapsed().as_secs()),
+                current_file_bytes: None,
+                current_file_total: None,
+                current_file_percent: None,
+                message: format!(
+                    "Uploading {} published JPEG(s) to {}...",
+                    preflight_files, profile.name
+                ),
+                log_entry: Some(JobLogEntry::now(
+                    "info",
+                    None,
+                    format!(
+                        "Uploading {} file(s) to {} over SSH",
+                        preflight_files, profile.name
+                    ),
+                    (preflight_bytes > 0).then_some(preflight_bytes),
+                    None,
+                    "info",
+                )),
+            });
+            match run_rsync_transfer(RsyncTransferOptions {
+                args,
+                direction: SyncDirection::Push,
+                job_id: &job_id,
+                kind: "publish",
+                album_id: Some(&normalized),
+                cancel_flag: Arc::clone(&cancel_flag),
+                preflight_files,
+                preflight_bytes,
+                percent_range: (75, 99),
+                job_started,
+                timeout: Duration::from_secs(600),
+            })
+            .await
+            {
+                Ok(_) => remote_display,
+                Err(err) => {
+                    return fail(
+                        format!("Failed to sync published JPEGs over SSH: {}", err),
+                        warnings,
+                    );
+                }
+            }
+        }
+        PublishTargetKind::Immich => {
+            let immich_album_name =
+                format_immich_album_name(&profile.immich_album_name_template, &album.summary);
+            let immich_album_id = match ensure_immich_album(
+                &profile,
+                &immich_album_name,
+                rule.remote_album_id.as_deref(),
+            )
+            .await
+            {
+                Ok(id) => id,
+                Err(err) => return fail(err.to_string(), warnings),
+            };
+            rule.remote_album_id = Some(immich_album_id.clone());
+
+            let photo_map: HashMap<&str, &PhotoUnit> =
+                album.photos.iter().map(|p| (p.id.as_str(), p)).collect();
+            let mut assets_to_add = Vec::new();
+            let mut assets_to_delete = Vec::new();
+
+            // Queue removed photos for deletion in Immich
+            for rem_id in &plan.to_remove {
+                if let Some(old_aid) = prev_rule
+                    .published_photos
+                    .get(rem_id)
+                    .and_then(|r| r.remote_asset_id.clone())
+                {
+                    assets_to_delete.push(old_aid);
+                }
+            }
+
+            let upload_candidates: Vec<String> = next_published
+                .iter()
+                .filter(|(_, rec)| rec.remote_asset_id.is_none())
+                .map(|(id, _)| id.clone())
+                .collect();
+            let upload_total = upload_candidates.len();
+
+            for (idx, photo_id) in upload_candidates.into_iter().enumerate() {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return fail("Publish cancelled by user.".to_string(), warnings);
+                }
+                let Some(rec) = next_published.get_mut(&photo_id) else {
+                    continue;
+                };
+                let staged_path = staging_dir.join(&rec.output_file_name);
+                let device_asset_id = format!(
+                    "eridani:{}:{}:{}",
+                    profile.id, normalized, rec.fingerprint
+                );
+                let created_iso = photo_map
+                    .get(photo_id.as_str())
+                    .and_then(|p| p.captured_at.clone())
+                    .unwrap_or_else(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+                let modified_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+                let pct = if upload_total > 0 {
+                    (75.0 + ((idx as f64 / upload_total as f64) * 20.0)).round() as u8
+                } else {
+                    90
+                };
+                hub.publish(ServerEvent::JobProgress {
+                    job_id: job_id.clone(),
+                    kind: "publish".to_string(),
+                    album_id: Some(normalized.clone()),
+                    status: "running".to_string(),
+                    phase: Some("transferring".to_string()),
+                    indeterminate: false,
+                    percent: pct,
+                    current_file: Some(rec.output_file_name.clone()),
+                    completed: idx,
+                    total: upload_total,
+                    bytes_transferred: None,
+                    bytes_total: None,
+                    speed_bps: None,
+                    eta_seconds: None,
+                    elapsed_seconds: Some(job_started.elapsed().as_secs()),
+                    current_file_bytes: Some(rec.size_bytes),
+                    current_file_total: Some(rec.size_bytes),
+                    current_file_percent: Some(50),
+                    message: format!("Uploading {}/{} to Immich...", idx + 1, upload_total),
+                    log_entry: None,
+                });
+
+                match upload_immich_asset(
+                    &profile,
+                    &staged_path,
+                    &device_asset_id,
+                    &created_iso,
+                    &modified_iso,
+                )
+                .await
+                {
+                    Ok(new_asset_id) => {
+                        if let Some(old_aid) = prev_rule
+                            .published_photos
+                            .get(&photo_id)
+                            .and_then(|r| r.remote_asset_id.clone())
+                        {
+                            if old_aid != new_asset_id {
+                                assets_to_delete.push(old_aid);
+                            }
+                        }
+                        rec.remote_asset_id = Some(new_asset_id.clone());
+                        assets_to_add.push(new_asset_id);
+                    }
+                    Err(err) => return fail(err.to_string(), warnings),
+                }
+            }
+
+            if !assets_to_add.is_empty() {
+                if let Err(err) =
+                    add_assets_to_immich_album(&profile, &immich_album_id, &assets_to_add).await
+                {
+                    return fail(err.to_string(), warnings);
+                }
+            }
+            if !assets_to_delete.is_empty() {
+                if let Err(err) = delete_immich_assets(&profile, &assets_to_delete).await {
+                    warnings.push(format!("Warning deleting replaced Immich assets: {}", err));
+                }
+            }
+
+            format!(
+                "{}/albums/{}",
+                normalize_immich_base_url(&profile.immich_url),
+                immich_album_id
+            )
         }
     };
 
@@ -1149,8 +1500,11 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         rule.last_renderer = Some(renderer);
     }
     rule.published_photos = next_published;
-    state.insert(normalized.clone(), rule);
-    if let Err(err) = save_publish_state(&state) {
+    state_all
+        .entry(profile.id.clone())
+        .or_default()
+        .insert(normalized.clone(), rule);
+    if let Err(err) = save_publish_state(&state_all) {
         warnings.push(format!("Failed to save publish state: {}", err));
     }
 
@@ -1192,6 +1546,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
 
     let job = PublishJobResult {
         job_id,
+        profile_id: profile.id,
         album_id: normalized,
         status: PublishJobStatus::Completed,
         started_at,
@@ -1211,75 +1566,98 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
 
 pub async fn unpublish_album(
     config: &AppConfig,
+    profile_id: Option<&str>,
     album_id: &str,
     delete_remote: bool,
 ) -> Result<(bool, String, String)> {
+    let profile = resolve_publish_profile(config, profile_id)
+        .ok_or_else(|| anyhow::anyhow!("No publish profile configured"))?;
     let parsed = validate_album_id(album_id)?;
-    let staging_dir = resolve_album_path(&get_publish_staging_dir(), &parsed.normalized_id)?;
+    let profile_staging_root = get_publish_staging_dir().join(&profile.id);
+    let staging_dir = resolve_album_path(&profile_staging_root, &parsed.normalized_id)?;
     let _ = std::fs::remove_dir_all(&staging_dir);
 
+    let mut state_all = load_publish_state();
+    let profile_state = state_all.entry(profile.id.clone()).or_default();
+    let mut rule = profile_state
+        .get(&parsed.normalized_id)
+        .cloned()
+        .unwrap_or_else(|| default_rule(&parsed.normalized_id, profile));
+
     if delete_remote {
-        let pub_mode = effective_publish_mode(config);
-        if pub_mode == CloudMode::Local && !config.publish_local_path.trim().is_empty()
-        {
-            let local_target_dir = resolve_album_path(
-                Path::new(&config.publish_local_path),
-                &parsed.normalized_id,
-            )?;
-            let _ = std::fs::remove_dir_all(&local_target_dir);
-            if let Some(year_dir) = local_target_dir.parent() {
-                if let Ok(mut rd) = std::fs::read_dir(year_dir) {
-                    if rd.next().is_none() {
-                        let _ = std::fs::remove_dir(year_dir);
+        match profile.kind {
+            PublishTargetKind::FolderLocal => {
+                if !profile.local_path.trim().is_empty() {
+                    let local_target_dir = resolve_album_path(
+                        Path::new(&profile.local_path),
+                        &parsed.normalized_id,
+                    )?;
+                    let _ = std::fs::remove_dir_all(&local_target_dir);
+                    if let Some(year_dir) = local_target_dir.parent() {
+                        if let Ok(mut rd) = std::fs::read_dir(year_dir) {
+                            if rd.next().is_none() {
+                                let _ = std::fs::remove_dir(year_dir);
+                            }
+                        }
                     }
                 }
             }
-        } else if pub_mode == CloudMode::Ssh
-            && !config.cloud_ssh_host.trim().is_empty()
-            && !config.publish_remote_path.trim().is_empty()
-        {
-            let remote_dir = format!(
-                "{}/{}",
-                config.publish_remote_path.trim_end_matches('/'),
-                parsed.normalized_id
-            );
-            let mut args = vec![
-                "-p".to_string(),
-                config.cloud_ssh_port.to_string(),
-                "-o".to_string(),
-                "BatchMode=yes".to_string(),
-                "-o".to_string(),
-                "ConnectTimeout=6".to_string(),
-            ];
-            if !config.cloud_ssh_key_path.trim().is_empty() {
-                args.push("-i".to_string());
-                args.push(config.cloud_ssh_key_path.clone());
+            PublishTargetKind::FolderSsh => {
+                let eff = effective_ssh_config(config, profile);
+                if !eff.cloud_ssh_host.trim().is_empty() && !profile.remote_path.trim().is_empty() {
+                    let remote_dir = format!(
+                        "{}/{}",
+                        profile.remote_path.trim_end_matches('/'),
+                        parsed.normalized_id
+                    );
+                    let mut args = vec![
+                        "-p".to_string(),
+                        eff.cloud_ssh_port.to_string(),
+                        "-o".to_string(),
+                        "BatchMode=yes".to_string(),
+                        "-o".to_string(),
+                        "ConnectTimeout=6".to_string(),
+                    ];
+                    if !eff.cloud_ssh_key_path.trim().is_empty() {
+                        args.push("-i".to_string());
+                        args.push(eff.cloud_ssh_key_path.clone());
+                    }
+                    let target = if eff.cloud_ssh_user.trim().is_empty() {
+                        eff.cloud_ssh_host.clone()
+                    } else {
+                        format!("{}@{}", eff.cloud_ssh_user, eff.cloud_ssh_host)
+                    };
+                    args.push(target);
+                    args.push(format!("rm -rf {}", shell_single_quote(&remote_dir)));
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        Command::new("ssh").args(&args).output(),
+                    )
+                    .await;
+                }
             }
-            let target = if config.cloud_ssh_user.trim().is_empty() {
-                config.cloud_ssh_host.clone()
-            } else {
-                format!("{}@{}", config.cloud_ssh_user, config.cloud_ssh_host)
-            };
-            args.push(target);
-            args.push(format!("rm -rf {}", shell_single_quote(&remote_dir)));
-            let _ = tokio::time::timeout(
-                Duration::from_secs(10),
-                Command::new("ssh").args(&args).output(),
-            )
-            .await;
+            PublishTargetKind::Immich => {
+                let asset_ids: Vec<String> = rule
+                    .published_photos
+                    .values()
+                    .filter_map(|r| r.remote_asset_id.clone())
+                    .collect();
+                if !asset_ids.is_empty() {
+                    let _ = delete_immich_assets(profile, &asset_ids).await;
+                }
+                if let Some(ref album_remote_id) = rule.remote_album_id {
+                    let _ = delete_immich_album(profile, album_remote_id).await;
+                }
+            }
         }
     }
 
-    let mut state = load_publish_state();
-    let mut rule = state
-        .get(&parsed.normalized_id)
-        .cloned()
-        .unwrap_or_else(|| default_rule(&parsed.normalized_id));
     rule.enabled = false;
     rule.published_photos.clear();
+    rule.remote_album_id = None;
     rule.last_published_at = None;
-    state.insert(parsed.normalized_id.clone(), rule);
-    save_publish_state(&state)?;
+    profile_state.insert(parsed.normalized_id.clone(), rule);
+    save_publish_state(&state_all)?;
 
     let message = format!(
         "Unpublished {}{}",
@@ -1293,8 +1671,11 @@ pub async fn unpublish_album(
     Ok((true, parsed.normalized_id, message))
 }
 
-pub async fn publish_all_pending(config: &AppConfig) -> Vec<PublishJobResult> {
-    let overview = get_publish_overview(config).await;
+pub async fn publish_all_pending(
+    config: &AppConfig,
+    profile_id: Option<&str>,
+) -> Vec<PublishJobResult> {
+    let overview = get_publish_overview(config, profile_id).await;
     let mut jobs = Vec::new();
     for alb in overview.albums {
         if alb.enabled
@@ -1303,7 +1684,7 @@ pub async fn publish_all_pending(config: &AppConfig) -> Vec<PublishJobResult> {
                 AlbumPublishStatus::Unpublished | AlbumPublishStatus::Stale
             )
         {
-            jobs.push(publish_album(config, &alb.album_id).await);
+            jobs.push(publish_album(config, Some(&overview.active_profile_id), &alb.album_id).await);
         }
     }
     jobs

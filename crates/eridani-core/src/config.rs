@@ -1,5 +1,8 @@
 use crate::editors::default_editor_config;
-use crate::models::{AppConfig, AppConfigPatch, CloudMode, LibraryRoot};
+use crate::models::{
+    AppConfig, AppConfigPatch, CloudMode, LibraryRoot, PublishProfile, PublishSelectionMode,
+    PublishTargetKind,
+};
 use anyhow::{bail, Result};
 use regex::Regex;
 use std::collections::HashSet;
@@ -8,8 +11,40 @@ use std::sync::OnceLock;
 
 pub const MAX_ALBUM_DEPTH: usize = 6;
 
-pub fn effective_publish_mode(cfg: &AppConfig) -> CloudMode {
-    cfg.publish_mode.unwrap_or(cfg.cloud_mode)
+pub fn default_publish_profiles() -> Vec<PublishProfile> {
+    vec![PublishProfile {
+        id: "default".to_string(),
+        name: "Published Gallery".to_string(),
+        kind: PublishTargetKind::FolderLocal,
+        local_path: String::new(),
+        ssh_host: String::new(),
+        ssh_port: 22,
+        ssh_user: String::new(),
+        ssh_key_path: String::new(),
+        remote_path: String::new(),
+        immich_url: String::new(),
+        immich_api_key: String::new(),
+        immich_album_name_template: "{title}".to_string(),
+        max_edge_px: 2560,
+        jpeg_quality: 85,
+        default_selection_mode: PublishSelectionMode::AllNonRejected,
+        default_min_rating: 3,
+        included_root_ids: Vec::new(),
+    }]
+}
+
+pub fn resolve_publish_profile<'a>(
+    cfg: &'a AppConfig,
+    profile_id: Option<&str>,
+) -> Option<&'a PublishProfile> {
+    if let Some(id) = profile_id {
+        if !id.trim().is_empty() {
+            if let Some(found) = cfg.publish_profiles.iter().find(|p| p.id == id) {
+                return Some(found);
+            }
+        }
+    }
+    cfg.publish_profiles.first()
 }
 
 pub fn get_eridani_home() -> PathBuf {
@@ -94,12 +129,9 @@ pub fn default_config() -> AppConfig {
             .to_string_lossy()
             .into_owned(),
         cloud_remote_path: String::new(),
-        publish_label: "Published Gallery".to_string(),
-        publish_mode: None,
-        publish_remote_path: String::new(),
-        publish_local_path: String::new(),
-        publish_max_edge_px: 2560,
-        publish_jpeg_quality: 85,
+        cloud_rclone_remote: String::new(),
+        cloud_rclone_bin: "rclone".to_string(),
+        publish_profiles: default_publish_profiles(),
         extra_device_paths: Vec::new(),
         editor: default_editor_config(),
         roots: default_roots(),
@@ -128,8 +160,17 @@ pub fn expand_tilde(input: &str) -> String {
 fn expand_config_paths(mut cfg: AppConfig) -> AppConfig {
     cfg.local_root = expand_tilde(&cfg.local_root);
     cfg.cloud_local_path = expand_tilde(&cfg.cloud_local_path);
-    cfg.publish_local_path = expand_tilde(&cfg.publish_local_path);
     cfg.cloud_ssh_key_path = expand_tilde(&cfg.cloud_ssh_key_path);
+    cfg.cloud_rclone_bin = expand_tilde(&cfg.cloud_rclone_bin);
+    cfg.publish_profiles = cfg
+        .publish_profiles
+        .into_iter()
+        .map(|mut p| {
+            p.local_path = expand_tilde(&p.local_path);
+            p.ssh_key_path = expand_tilde(&p.ssh_key_path);
+            p
+        })
+        .collect();
     cfg.editor.app_path = expand_tilde(&cfg.editor.app_path);
     cfg.editor.cli_path = cfg.editor.cli_path.map(|p| expand_tilde(&p));
     cfg.extra_device_paths = cfg
@@ -208,6 +249,37 @@ pub fn validate_roots(roots: &[LibraryRoot]) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_publish_profiles(profiles: &[PublishProfile]) -> Result<()> {
+    if profiles.is_empty() {
+        bail!("publishProfiles must contain at least one publish profile");
+    }
+    let mut seen_ids = HashSet::new();
+    for p in profiles {
+        if !is_valid_root_id(&p.id) {
+            bail!(
+                "Invalid publish profile id \"{}\": use letters, digits, '-' or '_'",
+                p.id
+            );
+        }
+        if !seen_ids.insert(p.id.as_str()) {
+            bail!("Duplicate publish profile id \"{}\"", p.id);
+        }
+        if p.name.trim().is_empty() {
+            bail!("Publish profile \"{}\" name cannot be empty", p.id);
+        }
+        if p.ssh_port == 0 {
+            bail!("Publish profile \"{}\" sshPort must be between 1 and 65535", p.id);
+        }
+        if p.max_edge_px > 12000 {
+            bail!("Publish profile \"{}\" maxEdgePx must be between 0 and 12000", p.id);
+        }
+        if !(60..=100).contains(&p.jpeg_quality) {
+            bail!("Publish profile \"{}\" jpegQuality must be between 60 and 100", p.id);
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_config(cfg: &AppConfig) -> Result<()> {
     if cfg.local_root.trim().is_empty() {
         bail!("localRoot cannot be empty");
@@ -215,15 +287,10 @@ pub fn validate_config(cfg: &AppConfig) -> Result<()> {
     if cfg.cloud_ssh_port == 0 {
         bail!("cloudSshPort must be between 1 and 65535");
     }
-    if cfg.publish_max_edge_px > 12000 {
-        bail!("publishMaxEdgePx must be between 0 and 12000");
-    }
-    if !(60..=100).contains(&cfg.publish_jpeg_quality) {
-        bail!("publishJpegQuality must be between 60 and 100");
-    }
     if cfg.editor.name.trim().is_empty() {
         bail!("editor.name cannot be empty");
     }
+    validate_publish_profiles(&cfg.publish_profiles)?;
     validate_roots(&cfg.roots)?;
     Ok(())
 }
@@ -289,28 +356,19 @@ pub fn save_config(patch: AppConfigPatch) -> Result<AppConfig> {
     if let Some(v) = patch.cloud_remote_path {
         current.cloud_remote_path = v;
     }
-    if let Some(v) = patch.publish_label {
+    if let Some(v) = patch.cloud_rclone_remote {
+        current.cloud_rclone_remote = v.trim().to_string();
+    }
+    if let Some(v) = patch.cloud_rclone_bin {
         let trimmed = v.trim();
-        current.publish_label = if trimmed.is_empty() {
-            "Published Gallery".to_string()
+        current.cloud_rclone_bin = if trimmed.is_empty() {
+            "rclone".to_string()
         } else {
             trimmed.to_string()
         };
     }
-    if let Some(v) = patch.publish_mode {
-        current.publish_mode = Some(v);
-    }
-    if let Some(v) = patch.publish_remote_path {
-        current.publish_remote_path = v;
-    }
-    if let Some(v) = patch.publish_local_path {
-        current.publish_local_path = v;
-    }
-    if let Some(v) = patch.publish_max_edge_px {
-        current.publish_max_edge_px = v;
-    }
-    if let Some(v) = patch.publish_jpeg_quality {
-        current.publish_jpeg_quality = v;
+    if let Some(v) = patch.publish_profiles {
+        current.publish_profiles = v;
     }
     if let Some(v) = patch.extra_device_paths {
         current.extra_device_paths = v;

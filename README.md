@@ -147,6 +147,18 @@ SSH + `rsync` with key authentication is faster, more reliable over Wi-Fi, and w
 
 </details>
 
+### Option D: Object Storage & Cloud Drives via `rclone` (S3, Backblaze B2, Cloudflare R2, WebDAV, Google Drive, OneDrive)
+1. Install [`rclone`](https://rclone.org/) and configure a remote with `rclone config`.
+2. In Eridani **Settings**, click the **rclone Remote (S3 / B2 / R2)** preset.
+3. Click **Detect Remotes** to pick an existing remote (e.g. `b2:my-bucket/PhotoArchive`), then **Test Cloud Connection**.
+4. Works natively on Windows without WSL/Cygwin `rsync`!
+
+### Named Publish Profiles & Direct Immich Publishing
+Configure multiple independent export targets under **Settings → Publish Profiles**:
+- **Local / Synced Folder** (e.g. Nextcloud, PhotoPrism, Synology Photos, client delivery folder)
+- **Remote Server / NAS (SSH)** (with optional dedicated SSH credentials per profile)
+- **Immich API** (direct upload, album creation, fingerprint-based replacement of updated edits, filter pruning, and unpublish cleanup via `x-api-key`)
+
 ---
 
 ## Architecture
@@ -183,3 +195,4 @@ eridani-photo-manager/
 - **Phase 3 (Done):** Cross-platform **Rust backend** (`eridani-core` + Axum `eridani-server`) with `rayon` parallelism, SIMD `fast_image_resize`, static C `libwebp` thumbnails, `img-parts` EXIF/ICC preservation, single-binary embedded web UI, and macOS/Linux/Windows device & launcher support. Legacy Node server removed.
 - **Phase 4 (Done):** **Pass A** (singleflight cloud scan cache, TIFF/DNG IFD seek previews, `redb` cache, thumbnail singleflight/`ETag`/`304`, parallel publishing, Brotli/Gzip, LTO binary, CLI flags), **Pass B** (`notify` + SSE live updates, streaming job progress/cancellation, Lightbox `1`–`5`/`P`/`X` `.xmp` culling, virtualized photo grid, offline cloud covers), and **Pass C** (**Tauri v2** native desktop wrapper with tray icon and native OS pickers).
 - **Phase 5 (Done):** **Open-Source Core Generalization** — user-configurable `LibraryRoot`s (single-root or multi-root, 1–6 level folder discovery, per-root `publishByDefault`), pluggable `EditorConfig` adapters (**RapidRAW**, **Darktable**, **RawTherapee**, **ART**, **Generic**, **Custom CLI**) with auto-detection (`GET /api/editors/detect`), generalized JSON/INI/Darktable-XMP sidecar conflict diffing, customizable ingest folder templates, and removal of all legacy NAS/Synology aliases.
+- **Phase 6 (Done):** **Ecosystem Connectors** — **`rclone` Archive Backend** (`CloudMode::Rclone` for S3/B2/R2/WebDAV/Google Drive/OneDrive and native Windows sync with checksum-verified offload via `rclone check`), **Named Publish Profiles** with independent presets and root filtering, and direct **Immich API** publishing (album sync, incremental asset replacement, filter pruning, and unpublish cleanup).

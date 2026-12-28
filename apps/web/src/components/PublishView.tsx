@@ -13,6 +13,7 @@ import {
   PublishJobResult,
   PublishOverview,
   PublishSelectionMode,
+  PublishTargetKind,
 } from '@eridani/shared';
 import { api, resolveMediaUrl } from '../api/client';
 import { formatBytes, formatShortDate } from '../utils/format';
@@ -20,10 +21,23 @@ import { formatBytes, formatShortDate } from '../utils/format';
 interface PublishViewProps {
   overview: PublishOverview | null;
   publishLabel: string;
+  selectedProfileId?: string;
+  onSelectProfile: (profileId: string) => void;
   onRefresh: () => Promise<void>;
   onOpenAlbum: (albumId: string) => void;
   onGoSettings: () => void;
   onNotify: (msg: string, kind?: 'success' | 'error') => void;
+}
+
+function targetKindLabel(kind: PublishTargetKind): string {
+  switch (kind) {
+    case 'immich':
+      return 'Immich API';
+    case 'folder_ssh':
+      return 'SSH';
+    case 'folder_local':
+      return 'Folder';
+  }
 }
 
 function publishStatusLabel(status: AlbumPublishStatus): string {
@@ -79,6 +93,8 @@ function parseFilterSelectValue(value: string): {
 export function PublishView({
   overview,
   publishLabel,
+  selectedProfileId,
+  onSelectProfile,
   onRefresh,
   onOpenAlbum,
   onGoSettings,
@@ -109,11 +125,13 @@ export function PublishView({
   );
   const totalPublishedJpegs = overview.albums.reduce((s, a) => s + a.publishedCount, 0);
 
+  const activeProfileId = selectedProfileId ?? overview.activeProfileId;
+
   const handleToggleEnabled = async (album: AlbumPublishSummary) => {
     const nextEnabled = !album.enabled;
     setBusyId(`rule:${album.albumId}`);
     try {
-      await api.updatePublishRule(album.albumId, { enabled: nextEnabled });
+      await api.updatePublishRule(album.albumId, { enabled: nextEnabled }, activeProfileId);
       await onRefresh();
       onNotify(
         nextEnabled
@@ -132,7 +150,7 @@ export function PublishView({
     const parsed = parseFilterSelectValue(rawValue);
     setBusyId(`rule:${album.albumId}`);
     try {
-      await api.updatePublishRule(album.albumId, parsed);
+      await api.updatePublishRule(album.albumId, parsed, activeProfileId);
       await onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to update selection filter', 'error');
@@ -144,7 +162,7 @@ export function PublishView({
   const handlePublishAlbum = async (album: AlbumPublishSummary) => {
     setBusyId(`publish:${album.albumId}`);
     try {
-      const job = await api.publishAlbum(album.albumId);
+      const job = await api.publishAlbum(album.albumId, activeProfileId);
       setLastJob(job);
       if (job.status === 'failed') {
         onNotify(job.message, 'error');
@@ -162,7 +180,7 @@ export function PublishView({
   const handlePublishAll = async () => {
     setBusyId('all');
     try {
-      const { jobs } = await api.publishAllPending();
+      const { jobs } = await api.publishAllPending(activeProfileId);
       if (jobs.length === 0) {
         onNotify('No pending or stale albums to publish.', 'success');
       } else {
@@ -187,7 +205,7 @@ export function PublishView({
     setConfirmUnpublishId(null);
     setBusyId(`unpublish:${album.albumId}`);
     try {
-      const res = await api.unpublishAlbum(album.albumId, true);
+      const res = await api.unpublishAlbum(album.albumId, true, activeProfileId);
       setLastJob(null);
       onNotify(res.message, 'success');
       await onRefresh();
@@ -200,6 +218,36 @@ export function PublishView({
 
   return (
     <div>
+      {overview.profiles.length > 0 && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            marginBottom: 14,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div className="segmented" role="tablist" aria-label="Publish profiles">
+            {overview.profiles.map((p) => (
+              <button
+                key={p.id}
+                role="tab"
+                aria-selected={p.id === activeProfileId}
+                className={p.id === activeProfileId ? 'active' : ''}
+                onClick={() => onSelectProfile(p.id)}
+              >
+                {p.name} ({targetKindLabel(p.kind)})
+              </button>
+            ))}
+          </div>
+          <button className="btn btn-ghost btn-sm" onClick={onGoSettings}>
+            Manage Profiles
+          </button>
+        </div>
+      )}
+
       <div className="summary-strip">
         <div className="stat-tile">
           <span className="stat-label">Published Albums</span>

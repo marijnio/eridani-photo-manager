@@ -79,7 +79,7 @@ async fn end_to_end_phase1_and_phase2_workflows() {
     assert_eq!(cfg_status, StatusCode::OK);
     let cfg = init["config"].clone();
     let local_root = cfg["localRoot"].as_str().unwrap().to_string();
-    let pub_root = cfg["publishLocalPath"].as_str().unwrap().to_string();
+    let pub_root = cfg["publishProfiles"][0]["localPath"].as_str().unwrap().to_string();
 
     // 1b. Editor detection endpoint responds cleanly
     let (det_status, det_resp) = send_json(&app, Method::GET, "/api/editors/detect", None).await;
@@ -1051,6 +1051,504 @@ async fn end_to_end_phase1_and_phase2_workflows() {
         .collect();
     assert!(s_ids.contains(&"2026/My Trip"));
     assert!(s_ids.contains(&"Flat Album"));
+
+    // 10. End-to-end Immich publish profile against stateful offline mock curl script
+    {
+        let immich_tmp = tempfile::TempDir::new().unwrap();
+        let immich_state_path = immich_tmp.path().join("immich-state.json");
+        let mock_curl = immich_tmp.path().join("mock-curl.py");
+        let py_script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+from urllib.parse import urlparse, unquote
+
+STATE_PATH = {state_path:?}
+
+def load_state():
+    if os.path.exists(STATE_PATH):
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {{
+        "next_asset": 0,
+        "next_album": 0,
+        "assets": {{}},
+        "albums": {{}},
+        "deleted_assets": [],
+        "deleted_albums": [],
+    }}
+
+def save_state(st):
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(st, f)
+
+def respond(status, body=""):
+    if isinstance(body, (dict, list)):
+        text = json.dumps(body)
+    else:
+        text = str(body)
+    if text:
+        sys.stdout.write(text + "\n" + str(status))
+    else:
+        sys.stdout.write(str(status))
+    sys.exit(0)
+
+method = "GET"
+headers = {{}}
+data = None
+forms = {{}}
+url = None
+
+i = 1
+args = sys.argv[1:]
+while i < len(args):
+    a = args[i]
+    if a == "-X":
+        method = args[i + 1].upper()
+        i += 2
+    elif a == "-H":
+        hdr = args[i + 1]
+        if ":" in hdr:
+            k, v = hdr.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+        i += 2
+    elif a == "-d":
+        data = args[i + 1]
+        i += 2
+    elif a == "-F":
+        kv = args[i + 1]
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            forms[k] = v
+        i += 2
+    elif a in ("-w", "--max-time"):
+        i += 2
+    elif a.startswith("-"):
+        i += 1
+    else:
+        url = a
+        i += 1
+
+if not url:
+    sys.stderr.write("missing url\n")
+    sys.exit(2)
+
+path = unquote(urlparse(url).path).rstrip("/")
+st = load_state()
+
+api_key = headers.get("x-api-key")
+if api_key != "test-immich-key":
+    respond(401, {{"error": "unauthorized"}})
+
+if method == "GET" and path == "/api/users/me":
+    respond(200, {{"name": "Test Photographer", "email": "test@example.com"}})
+
+if method == "GET" and path == "/api/albums":
+    out = [{{"id": aid, "albumName": info["name"]}} for aid, info in st["albums"].items()]
+    respond(200, out)
+
+if method == "POST" and path == "/api/albums":
+    payload = json.loads(data or "{{}}")
+    st["next_album"] += 1
+    aid = f"alb-{{st['next_album']}}"
+    st["albums"][aid] = {{"name": payload.get("albumName", "Untitled"), "assets": []}}
+    save_state(st)
+    respond(201, {{"id": aid}})
+
+if path.startswith("/api/albums/") and path.endswith("/assets") and method == "PUT":
+    aid = path[len("/api/albums/"):-len("/assets")].strip("/")
+    payload = json.loads(data or "{{}}")
+    if aid in st["albums"]:
+        st["albums"][aid]["assets"].extend(payload.get("ids", []))
+        save_state(st)
+    respond(200, [])
+
+if path.startswith("/api/albums/"):
+    aid = path[len("/api/albums/"):].strip("/")
+    if method == "GET":
+        if aid in st["albums"]:
+            respond(200, {{"id": aid, "albumName": st["albums"][aid]["name"]}})
+        else:
+            respond(404, {{}})
+    elif method == "DELETE":
+        st["albums"].pop(aid, None)
+        st["deleted_albums"].append(aid)
+        save_state(st)
+        respond(204, "")
+
+if path == "/api/assets" and method == "POST":
+    asset_field = forms.get("assetData", "")
+    if not asset_field.startswith("@"):
+        respond(400, {{"error": "missing assetData file"}})
+    fpath = asset_field[1:]
+    if not os.path.isfile(fpath) or os.path.getsize(fpath) == 0:
+        respond(400, {{"error": f"invalid assetData file: {{fpath}}"}})
+    st["next_asset"] += 1
+    asset_id = f"asset-{{st['next_asset']}}"
+    st["assets"][asset_id] = {{
+        "size": os.path.getsize(fpath),
+        "deviceAssetId": forms.get("deviceAssetId", ""),
+    }}
+    save_state(st)
+    respond(201, {{"id": asset_id, "status": "created"}})
+
+if path == "/api/assets" and method == "DELETE":
+    payload = json.loads(data or "{{}}")
+    for asset_id in payload.get("ids", []):
+        st["assets"].pop(asset_id, None)
+        st["deleted_assets"].append(asset_id)
+    save_state(st)
+    respond(204, "")
+
+respond(404, {{"error": f"unhandled {{method}} {{path}}"}})
+"#,
+            state_path = immich_state_path.to_string_lossy()
+        );
+        std::fs::write(&mock_curl, py_script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&mock_curl).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&mock_curl, perms).unwrap();
+        }
+
+        let prev_curl = std::env::var_os("ERIDANI_CURL_BIN");
+        std::env::set_var("ERIDANI_CURL_BIN", &mock_curl);
+
+        // Switch back to multi-root pointing at a fresh album for Immich testing
+        let immich_local = immich_tmp.path().join("local");
+        let alb_id = "Gallery/2026/20261228 Immich Trip";
+        let alb_dir = immich_local.join(alb_id);
+        std::fs::create_dir_all(&alb_dir).unwrap();
+        std::fs::copy(orig_jpg_fixture, alb_dir.join("IMG_01.JPG")).unwrap();
+        std::fs::write(
+            alb_dir.join("IMG_01.JPG.xmp"),
+            r#"<rdf:Description xmp:Rating="5" digiKam:PickLabel="3"/>"#,
+        )
+        .unwrap();
+        std::fs::copy(edited_jpg_fixture, alb_dir.join("IMG_02.JPG")).unwrap();
+        std::fs::write(
+            alb_dir.join("IMG_02.JPG.xmp"),
+            r#"<rdf:Description xmp:Rating="3" digiKam:PickLabel="0"/>"#,
+        )
+        .unwrap();
+
+        let (icfg_status, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/config",
+            Some(json!({
+                "localRoot": immich_local.to_string_lossy(),
+                "roots": [{
+                    "id": "gallery",
+                    "path": "Gallery",
+                    "label": "Gallery",
+                    "icon": "camera",
+                    "publishByDefault": true
+                }],
+                "publishProfiles": [{
+                    "id": "immich-test",
+                    "name": "Immich Test",
+                    "kind": "immich",
+                    "immichUrl": "http://mock-immich.invalid",
+                    "immichApiKey": "test-immich-key",
+                    "immichAlbumNameTemplate": "{datePrefix} {title}",
+                    "maxEdgePx": 1200,
+                    "jpegQuality": 85,
+                    "defaultSelectionMode": "all_non_rejected",
+                    "defaultMinRating": 3,
+                    "includedRootIds": []
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(icfg_status, StatusCode::OK);
+
+        // Test profile connection
+        let (pt_status, pt_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/publish/profiles/immich-test/test",
+            None,
+        )
+        .await;
+        assert_eq!(pt_status, StatusCode::OK);
+        assert_eq!(pt_res["reachable"], true, "immich test failed: {}", pt_res);
+        assert!(pt_res["message"].as_str().unwrap().contains("Test Photographer"));
+
+        // Publish album -> 2 assets uploaded & added to album
+        let alb_enc = urlencoding::encode(alb_id);
+        let (ip_status, ip_res) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/publish/albums/{}/run?profileId=immich-test", alb_enc),
+            None,
+        )
+        .await;
+        assert_eq!(ip_status, StatusCode::OK);
+        assert_eq!(ip_res["status"], "completed", "immich publish failed: {}", ip_res);
+        assert_eq!(ip_res["renderedCount"], 2);
+        {
+            let st: Value = serde_json::from_str(&std::fs::read_to_string(&immich_state_path).unwrap()).unwrap();
+            assert_eq!(st["assets"].as_object().unwrap().len(), 2);
+            let albums = st["albums"].as_object().unwrap();
+            assert_eq!(albums.len(), 1);
+            let alb = albums.values().next().unwrap();
+            assert_eq!(alb["name"], "2026-12-28 Immich Trip");
+            assert_eq!(alb["assets"].as_array().unwrap().len(), 2);
+        }
+
+        // Tighten filter to min_rating 5 -> IMG_02 deleted from Immich
+        let (_, _) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/api/publish/albums/{}/rule?profileId=immich-test", alb_enc),
+            Some(json!({ "selectionMode": "min_rating", "minRating": 5 })),
+        )
+        .await;
+        let (_, ip_prune) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/publish/albums/{}/run?profileId=immich-test", alb_enc),
+            None,
+        )
+        .await;
+        assert_eq!(ip_prune["status"], "completed");
+        assert_eq!(ip_prune["removedCount"], 1);
+        {
+            let st: Value = serde_json::from_str(&std::fs::read_to_string(&immich_state_path).unwrap()).unwrap();
+            assert_eq!(st["deleted_assets"].as_array().unwrap().len(), 1);
+        }
+
+        // Unpublish with deleteRemote -> removes remaining asset and album
+        let (iu_status, iu_res) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/publish/albums/{}/unpublish?profileId=immich-test", alb_enc),
+            Some(json!({ "deleteRemote": true })),
+        )
+        .await;
+        assert_eq!(iu_status, StatusCode::OK);
+        assert_eq!(iu_res["ok"], true);
+        {
+            let st: Value = serde_json::from_str(&std::fs::read_to_string(&immich_state_path).unwrap()).unwrap();
+            assert_eq!(st["deleted_assets"].as_array().unwrap().len(), 2);
+            assert_eq!(st["deleted_albums"].as_array().unwrap().len(), 1);
+        }
+
+        if let Some(p) = prev_curl {
+            std::env::set_var("ERIDANI_CURL_BIN", p);
+        } else {
+            std::env::remove_var("ERIDANI_CURL_BIN");
+        }
+    }
+
+    // 11. End-to-end rclone archive backend using a directory-backed mock rclone script
+    {
+        let rclone_tmp = tempfile::TempDir::new().unwrap();
+        let rc_local = rclone_tmp.path().join("local");
+        let rc_remote = rclone_tmp.path().join("remote");
+        std::fs::create_dir_all(rc_local.join("Archive/2026/20261229 Rclone Test")).unwrap();
+        std::fs::create_dir_all(&rc_remote).unwrap();
+        std::fs::copy(
+            orig_jpg_fixture,
+            rc_local.join("Archive/2026/20261229 Rclone Test/RCL01.JPG"),
+        )
+        .unwrap();
+
+        let mock_rclone = rclone_tmp.path().join("mock-rclone.py");
+        let py_script = format!(
+            r#"#!/usr/bin/env python3
+import hashlib, json, os, shutil, sys, datetime
+REMOTE_BASE = {remote:?}
+def resolve(spec):
+    if spec.startswith("mockb2:"):
+        rel = spec[len("mockb2:"):].lstrip("/")
+        if rel.startswith("archive"):
+            rel = rel[len("archive"):].lstrip("/")
+        return os.path.join(REMOTE_BASE, rel) if rel else REMOTE_BASE
+    return spec
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for ch in iter(lambda: f.read(65536), b""): h.update(ch)
+    return h.hexdigest()
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "version":
+    print("rclone v1.68.0-mock")
+elif cmd == "listremotes":
+    print("mockb2:")
+elif cmd == "lsd":
+    p = resolve(sys.argv[2])
+    os.makedirs(p, exist_ok=True)
+elif cmd == "lsjson":
+    p = resolve(sys.argv[-1])
+    out = []
+    if os.path.isdir(p):
+        for root, _, files in os.walk(p):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                rel = os.path.relpath(fp, p).replace("\\", "/")
+                st = os.stat(fp)
+                mt = datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+                out.append({{"Path": rel, "Size": st.st_size, "ModTime": mt, "IsDir": False}})
+    print(json.dumps(out))
+elif cmd == "copyto":
+    src, dst = resolve(sys.argv[2]), resolve(sys.argv[3])
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(src, dst)
+elif cmd == "deletefile":
+    p = resolve(sys.argv[2])
+    if os.path.exists(p): os.remove(p)
+elif cmd == "check":
+    src, dst = resolve(sys.argv[2]), resolve(sys.argv[3])
+    diffs = 0
+    if os.path.isdir(src):
+        for root, _, files in os.walk(src):
+            for fn in files:
+                sp = os.path.join(root, fn)
+                rel = os.path.relpath(sp, src).replace("\\", "/")
+                dp = os.path.join(dst, rel)
+                if not os.path.exists(dp):
+                    print(f"- {{rel}}")
+                    diffs += 1
+                elif sha256(sp) == sha256(dp):
+                    print(f"= {{rel}}")
+                else:
+                    print(f"* {{rel}}")
+                    diffs += 1
+    sys.exit(1 if diffs > 0 else 0)
+elif cmd == "copy":
+    dry = "--dry-run" in sys.argv
+    args = [a for a in sys.argv[2:] if not a.startswith("--")]
+    # skip values following --exclude/--stats/--files-from-raw
+    clean = []
+    i = 2
+    while i < len(sys.argv):
+        a = sys.argv[i]
+        if a in ("--exclude", "--stats", "--files-from-raw"):
+            i += 2
+        elif a.startswith("--"):
+            i += 1
+        else:
+            clean.append(a)
+            i += 1
+    src, dst = resolve(clean[0]), resolve(clean[1])
+    if os.path.isdir(src):
+        for root, _, files in os.walk(src):
+            for fn in files:
+                sp = os.path.join(root, fn)
+                rel = os.path.relpath(sp, src).replace("\\", "/")
+                dp = os.path.join(dst, rel)
+                sz = os.path.getsize(sp)
+                if dry:
+                    if not os.path.exists(dp) or os.path.getsize(dp) != sz:
+                        print(json.dumps({{"level":"notice","msg":"Skipped copy as --dry-run is set","object":rel,"size":sz}}))
+                else:
+                    os.makedirs(os.path.dirname(dp), exist_ok=True)
+                    shutil.copy2(sp, dp)
+                    print(json.dumps({{"level":"info","msg":"Copied (new)","object":rel,"size":sz}}))
+"#,
+            remote = rc_remote.to_string_lossy()
+        );
+        std::fs::write(&mock_rclone, py_script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&mock_rclone).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&mock_rclone, perms).unwrap();
+        }
+
+        let (rcfg_status, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/config",
+            Some(json!({
+                "localRoot": rc_local.to_string_lossy(),
+                "cloudMode": "rclone",
+                "cloudRcloneBin": mock_rclone.to_string_lossy(),
+                "cloudRcloneRemote": "mockb2:archive",
+                "roots": [{
+                    "id": "archive",
+                    "path": "Archive",
+                    "label": "Archive",
+                    "icon": "camera",
+                    "publishByDefault": true
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(rcfg_status, StatusCode::OK);
+
+        // List remotes
+        let (rem_status, rem_json) =
+            send_json(&app, Method::GET, "/api/cloud/rclone-remotes", None).await;
+        assert_eq!(rem_status, StatusCode::OK);
+        assert_eq!(rem_json["available"], true);
+        assert_eq!(rem_json["remotes"], json!(["mockb2:"]));
+
+        // Test connection
+        let (rt_status, rt_json) = send_json(&app, Method::POST, "/api/cloud/test", None).await;
+        assert_eq!(rt_status, StatusCode::OK);
+        assert_eq!(rt_json["reachable"], true);
+        assert_eq!(rt_json["mode"], "rclone");
+
+        let rc_album = "Archive/2026/20261229 Rclone Test";
+        let (_, rc_diff) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/diff",
+            Some(json!({ "albumId": rc_album, "direction": "push" })),
+        )
+        .await;
+        assert_eq!(rc_diff["totalChanges"], 1);
+
+        // Push to mock rclone
+        let (_, rc_push) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/push",
+            Some(json!({ "albumId": rc_album })),
+        )
+        .await;
+        assert_eq!(rc_push["status"], "completed", "rc_push={}", rc_push);
+        assert!(rc_remote.join(rc_album).join("RCL01.JPG").is_file());
+
+        // Checksum-verified compare
+        let (_, rc_cmp) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/compare",
+            Some(json!({ "albumId": rc_album, "verifyChecksums": true })),
+        )
+        .await;
+        assert_eq!(rc_cmp["checksumsVerified"], true);
+        assert_eq!(rc_cmp["syncStatus"], "synced");
+
+        // Safe offload (verified via rclone check)
+        let (_, rc_offload) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/offload",
+            Some(json!({ "albumId": rc_album })),
+        )
+        .await;
+        assert_eq!(rc_offload["status"], "completed", "rc_offload={}", rc_offload);
+        assert!(!rc_local.join(rc_album).exists());
+
+        // Pull back from mock rclone
+        let (_, rc_pull) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/pull",
+            Some(json!({ "albumId": rc_album })),
+        )
+        .await;
+        assert_eq!(rc_pull["status"], "completed", "rc_pull={}", rc_pull);
+        assert!(rc_local.join(rc_album).join("RCL01.JPG").is_file());
+    }
 
     if let Some(p) = prev {
         std::env::set_var("ERIDANI_HOME", p);

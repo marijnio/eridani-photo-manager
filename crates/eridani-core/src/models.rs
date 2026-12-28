@@ -95,6 +95,75 @@ pub struct AlbumSyncBreakdown {
 pub enum CloudMode {
     Ssh,
     Local,
+    Rclone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishTargetKind {
+    FolderLocal,
+    FolderSsh,
+    Immich,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: PublishTargetKind,
+    #[serde(default)]
+    pub local_path: String,
+    #[serde(default)]
+    pub ssh_host: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    #[serde(default)]
+    pub ssh_user: String,
+    #[serde(default)]
+    pub ssh_key_path: String,
+    #[serde(default)]
+    pub remote_path: String,
+    #[serde(default)]
+    pub immich_url: String,
+    #[serde(default)]
+    pub immich_api_key: String,
+    #[serde(default = "default_immich_album_template")]
+    pub immich_album_name_template: String,
+    #[serde(default = "default_max_edge")]
+    pub max_edge_px: u32,
+    #[serde(default = "default_jpeg_quality")]
+    pub jpeg_quality: u8,
+    #[serde(default = "default_publish_selection_mode")]
+    pub default_selection_mode: PublishSelectionMode,
+    #[serde(default = "default_publish_min_rating")]
+    pub default_min_rating: i32,
+    #[serde(default)]
+    pub included_root_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub kind: PublishTargetKind,
+    pub target_display: String,
+    pub configured: bool,
+    pub max_edge_px: u32,
+    pub jpeg_quality: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishTargetTestResult {
+    pub profile_id: String,
+    pub kind: PublishTargetKind,
+    pub reachable: bool,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    pub checked_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,18 +179,11 @@ pub struct AppConfig {
     pub cloud_ssh_user: String,
     pub cloud_ssh_key_path: String,
     pub cloud_remote_path: String,
-    #[serde(default = "default_publish_label")]
-    pub publish_label: String,
     #[serde(default)]
-    pub publish_mode: Option<CloudMode>,
-    #[serde(default)]
-    pub publish_remote_path: String,
-    #[serde(default)]
-    pub publish_local_path: String,
-    #[serde(default = "default_max_edge")]
-    pub publish_max_edge_px: u32,
-    #[serde(default = "default_jpeg_quality")]
-    pub publish_jpeg_quality: u8,
+    pub cloud_rclone_remote: String,
+    #[serde(default = "default_rclone_bin")]
+    pub cloud_rclone_bin: String,
+    pub publish_profiles: Vec<PublishProfile>,
     #[serde(default)]
     pub extra_device_paths: Vec<String>,
     pub editor: EditorConfig,
@@ -136,8 +198,24 @@ fn default_cloud_label() -> String {
     "Cloud Storage".to_string()
 }
 
-fn default_publish_label() -> String {
-    "Published Gallery".to_string()
+fn default_rclone_bin() -> String {
+    "rclone".to_string()
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_immich_album_template() -> String {
+    "{title}".to_string()
+}
+
+fn default_publish_selection_mode() -> PublishSelectionMode {
+    PublishSelectionMode::AllNonRejected
+}
+
+fn default_publish_min_rating() -> i32 {
+    3
 }
 
 fn default_max_edge() -> u32 {
@@ -164,12 +242,9 @@ pub struct AppConfigPatch {
     pub cloud_ssh_user: Option<String>,
     pub cloud_ssh_key_path: Option<String>,
     pub cloud_remote_path: Option<String>,
-    pub publish_label: Option<String>,
-    pub publish_mode: Option<CloudMode>,
-    pub publish_remote_path: Option<String>,
-    pub publish_local_path: Option<String>,
-    pub publish_max_edge_px: Option<u32>,
-    pub publish_jpeg_quality: Option<u8>,
+    pub cloud_rclone_remote: Option<String>,
+    pub cloud_rclone_bin: Option<String>,
+    pub publish_profiles: Option<Vec<PublishProfile>>,
     pub extra_device_paths: Option<Vec<String>>,
     pub editor: Option<EditorConfig>,
     pub roots: Option<Vec<LibraryRoot>>,
@@ -367,6 +442,8 @@ pub struct CloudConnectionStatus {
     pub latency_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rsync_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rclone_version: Option<String>,
     pub checked_at: String,
 }
 
@@ -581,6 +658,8 @@ pub struct PublishedPhotoRecord {
     pub output_file_name: String,
     pub fingerprint: String,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_asset_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -594,6 +673,8 @@ pub struct AlbumPublishRule {
     pub last_published_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_renderer: Option<PublishRenderer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_album_id: Option<String>,
     #[serde(default)]
     pub published_photos: HashMap<String, PublishedPhotoRecord>,
 }
@@ -659,6 +740,7 @@ pub enum PublishJobStatus {
 #[serde(rename_all = "camelCase")]
 pub struct PublishJobResult {
     pub job_id: String,
+    pub profile_id: String,
     pub album_id: String,
     pub status: PublishJobStatus,
     pub started_at: String,
@@ -676,6 +758,10 @@ pub struct PublishJobResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishOverview {
+    pub active_profile_id: String,
+    pub active_profile_name: String,
+    pub active_profile_kind: PublishTargetKind,
+    pub profiles: Vec<PublishProfileSummary>,
     pub target_path: String,
     pub target_configured: bool,
     pub editor_cli: EditorCliInfo,

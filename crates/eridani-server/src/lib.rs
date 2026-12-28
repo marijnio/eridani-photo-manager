@@ -27,9 +27,10 @@ use eridani_core::{
         SyncResolveRequest,
     },
     publish::{
-        get_publish_overview, publish_album, publish_all_pending, unpublish_album,
-        update_album_publish_rule,
+        get_publish_overview, publish_album, publish_all_pending, test_publish_profile,
+        unpublish_album, update_album_publish_rule,
     },
+    rclone::list_rclone_remotes,
     sandbox::{get_sandbox_status, initialize_sandbox},
     scanner::{
         get_album_detail, invalidate_cloud_scan_cache, list_merged_albums_with_refresh,
@@ -147,6 +148,18 @@ async fn put_config_handler(Json(patch): Json<AppConfigPatch>) -> Response {
 
 async fn detect_editors_handler() -> impl IntoResponse {
     Json(json!({ "editors": detect_installed_editors() }))
+}
+
+async fn rclone_remotes_handler() -> impl IntoResponse {
+    let config = load_config();
+    match list_rclone_remotes(&config.cloud_rclone_bin).await {
+        Ok(remotes) => Json(json!({ "available": true, "remotes": remotes })),
+        Err(err) => Json(json!({
+            "available": false,
+            "remotes": [],
+            "error": err.to_string()
+        })),
+    }
 }
 
 async fn cloud_test_handler() -> impl IntoResponse {
@@ -917,30 +930,48 @@ async fn sync_offload_handler(Json(body): Json<AlbumIdBody>) -> impl IntoRespons
     Json(res)
 }
 
-async fn publish_status_handler() -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct ProfileQuery {
+    #[serde(rename = "profileId")]
+    profile_id: Option<String>,
+}
+
+async fn publish_test_profile_handler(AxumPath(profile_id): AxumPath<String>) -> Response {
     let config = load_config();
-    Json(get_publish_overview(&config).await)
+    match test_publish_profile(&config, &profile_id).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => err_json(StatusCode::NOT_FOUND, err.to_string()),
+    }
+}
+
+async fn publish_status_handler(Query(query): Query<ProfileQuery>) -> impl IntoResponse {
+    let config = load_config();
+    Json(get_publish_overview(&config, query.profile_id.as_deref()).await)
 }
 
 async fn publish_rule_handler(
     AxumPath(album_id): AxumPath<String>,
+    Query(query): Query<ProfileQuery>,
     Json(patch): Json<PublishRulePatch>,
 ) -> Response {
     let config = load_config();
     let decoded = decode_param(&album_id);
-    match update_album_publish_rule(&config, &decoded, patch).await {
+    match update_album_publish_rule(&config, query.profile_id.as_deref(), &decoded, patch).await {
         Ok(summary) => Json(summary).into_response(),
         Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
 
-async fn publish_run_handler(AxumPath(album_id): AxumPath<String>) -> Response {
+async fn publish_run_handler(
+    AxumPath(album_id): AxumPath<String>,
+    Query(query): Query<ProfileQuery>,
+) -> Response {
     let config = load_config();
     let decoded = decode_param(&album_id);
     if validate_album_id(&decoded).is_err() {
         return err_json(StatusCode::BAD_REQUEST, "Invalid album ID");
     }
-    let res = publish_album(&config, &decoded).await;
+    let res = publish_album(&config, query.profile_id.as_deref(), &decoded).await;
     invalidate_cloud_scan_cache();
     emit_library_changed("publish_completed", Some(res.album_id.clone()));
     Json(res).into_response()
@@ -954,12 +985,20 @@ struct UnpublishBody {
 
 async fn publish_unpublish_handler(
     AxumPath(album_id): AxumPath<String>,
+    Query(query): Query<ProfileQuery>,
     body: Option<Json<UnpublishBody>>,
 ) -> Response {
     let config = load_config();
     let decoded = decode_param(&album_id);
     let delete_remote = body.and_then(|b| b.delete_remote).unwrap_or(true);
-    match unpublish_album(&config, &decoded, delete_remote).await {
+    match unpublish_album(
+        &config,
+        query.profile_id.as_deref(),
+        &decoded,
+        delete_remote,
+    )
+    .await
+    {
         Ok((ok, id, message)) => {
             invalidate_cloud_scan_cache();
             emit_library_changed("unpublished", Some(id.clone()));
@@ -969,9 +1008,9 @@ async fn publish_unpublish_handler(
     }
 }
 
-async fn publish_run_all_handler() -> impl IntoResponse {
+async fn publish_run_all_handler(Query(query): Query<ProfileQuery>) -> impl IntoResponse {
     let config = load_config();
-    let jobs = publish_all_pending(&config).await;
+    let jobs = publish_all_pending(&config, query.profile_id.as_deref()).await;
     invalidate_cloud_scan_cache();
     emit_library_changed("publish_all_completed", None);
     Json(json!({ "jobs": jobs }))
@@ -1056,6 +1095,7 @@ pub fn build_router() -> Router {
         .route("/api/config", get(get_config_handler).put(put_config_handler))
         .route("/api/editors/detect", get(detect_editors_handler))
         .route("/api/cloud/test", post(cloud_test_handler))
+        .route("/api/cloud/rclone-remotes", get(rclone_remotes_handler))
         .route("/api/sandbox/status", get(sandbox_status_handler))
         .route("/api/sandbox/init", post(sandbox_init_handler))
         .route(
@@ -1107,6 +1147,10 @@ pub fn build_router() -> Router {
         .route("/api/sync/pull", post(sync_pull_handler))
         .route("/api/sync/offload", post(sync_offload_handler))
         .route("/api/publish/status", get(publish_status_handler))
+        .route(
+            "/api/publish/profiles/{profileId}/test",
+            post(publish_test_profile_handler),
+        )
         .route(
             "/api/publish/albums/{albumId}/rule",
             put(publish_rule_handler),

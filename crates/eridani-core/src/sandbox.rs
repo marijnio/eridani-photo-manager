@@ -5,7 +5,8 @@ use crate::config::{
 use crate::exif::reset_exif_memory_cache;
 use crate::models::{
     AppConfig, AppConfigPatch, CloudMode, EditorConfig, EditorKind, FileEntryMeta, LibraryRoot,
-    PublishRulePatch, PublishSelectionMode, SandboxStatus, SyncBaselineFile,
+    PublishProfile, PublishRulePatch, PublishSelectionMode, PublishTargetKind, SandboxStatus,
+    SyncBaselineFile,
 };
 use crate::publish::{clear_recent_publish_jobs, publish_album, update_album_publish_rule};
 use crate::scanner::classify_file_kind;
@@ -509,14 +510,32 @@ pub async fn initialize_sandbox() -> Result<(AppConfig, SandboxStatus)> {
         export_command_template: None,
     };
 
+    let sandbox_profiles = vec![PublishProfile {
+        id: "sandbox-gallery".to_string(),
+        name: "Sandbox Gallery".to_string(),
+        kind: PublishTargetKind::FolderLocal,
+        local_path: photos_root.to_string_lossy().into_owned(),
+        ssh_host: String::new(),
+        ssh_port: 22,
+        ssh_user: String::new(),
+        ssh_key_path: String::new(),
+        remote_path: String::new(),
+        immich_url: String::new(),
+        immich_api_key: String::new(),
+        immich_album_name_template: "{title}".to_string(),
+        max_edge_px: 2560,
+        jpeg_quality: 85,
+        default_selection_mode: PublishSelectionMode::AllNonRejected,
+        default_min_rating: 3,
+        included_root_ids: Vec::new(),
+    }];
+
     let updated = save_config(AppConfigPatch {
         local_root: Some(local_root.to_string_lossy().into_owned()),
         cloud_mode: Some(CloudMode::Local),
         cloud_label: Some("Sandbox Cloud".to_string()),
         cloud_local_path: Some(cloud_root.to_string_lossy().into_owned()),
-        publish_label: Some("Sandbox Gallery".to_string()),
-        publish_mode: Some(CloudMode::Local),
-        publish_local_path: Some(photos_root.to_string_lossy().into_owned()),
+        publish_profiles: Some(sandbox_profiles),
         extra_device_paths: Some(vec![sd_root.to_string_lossy().into_owned()]),
         roots: Some(sandbox_roots),
         editor: Some(sandbox_editor),
@@ -589,6 +608,7 @@ pub async fn initialize_sandbox() -> Result<(AppConfig, SandboxStatus)> {
 
     update_album_publish_rule(
         &updated,
+        Some("sandbox-gallery"),
         film_rel,
         PublishRulePatch {
             enabled: Some(true),
@@ -597,10 +617,11 @@ pub async fn initialize_sandbox() -> Result<(AppConfig, SandboxStatus)> {
         },
     )
     .await?;
-    publish_album(&updated, film_rel).await;
+    publish_album(&updated, Some("sandbox-gallery"), film_rel).await;
 
     update_album_publish_rule(
         &updated,
+        Some("sandbox-gallery"),
         ridge,
         PublishRulePatch {
             enabled: Some(true),

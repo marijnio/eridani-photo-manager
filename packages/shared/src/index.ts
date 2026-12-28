@@ -61,7 +61,54 @@ export interface AlbumSyncBreakdown {
   hasBaseline: boolean;
 }
 
-export type CloudMode = 'ssh' | 'local';
+export type CloudMode = 'ssh' | 'local' | 'rclone';
+
+export type PublishTargetKind = 'folder_local' | 'folder_ssh' | 'immich';
+
+export interface PublishProfile {
+  id: string;
+  name: string;
+  kind: PublishTargetKind;
+  localPath: string;
+  sshHost: string;
+  sshPort: number;
+  sshUser: string;
+  sshKeyPath: string;
+  remotePath: string;
+  immichUrl: string;
+  immichApiKey: string;
+  immichAlbumNameTemplate: string;
+  maxEdgePx: number;
+  jpegQuality: number;
+  defaultSelectionMode: PublishSelectionMode;
+  defaultMinRating: number;
+  includedRootIds: string[];
+}
+
+export interface PublishProfileSummary {
+  id: string;
+  name: string;
+  kind: PublishTargetKind;
+  targetDisplay: string;
+  configured: boolean;
+  maxEdgePx: number;
+  jpegQuality: number;
+}
+
+export interface PublishTargetTestResult {
+  profileId: string;
+  kind: PublishTargetKind;
+  reachable: boolean;
+  message: string;
+  latencyMs?: number;
+  checkedAt: string;
+}
+
+export interface RcloneRemotesResponse {
+  available: boolean;
+  remotes: string[];
+  error?: string;
+}
 
 export interface AppConfig {
   localRoot: string;
@@ -76,18 +123,12 @@ export interface AppConfig {
   cloudSshUser: string;
   cloudSshKeyPath: string;
   cloudRemotePath: string;
-  /** User-customizable display name for the published gallery target */
-  publishLabel: string;
-  /** Independent transport mode for publishing (defaults to cloudMode when omitted) */
-  publishMode?: CloudMode;
-  /** Published gallery remote path when effective publish mode is 'ssh' */
-  publishRemotePath: string;
-  /** Published gallery local/synced/mounted path when effective publish mode is 'local' */
-  publishLocalPath: string;
-  /** Max long edge in pixels for published web JPEGs (0 = full resolution) */
-  publishMaxEdgePx: number;
-  /** JPEG quality (60-100) for published web JPEGs */
-  publishJpegQuality: number;
+  /** Used when cloudMode === 'rclone' (S3, B2, R2, WebDAV, Google Drive, OneDrive, etc.) */
+  cloudRcloneRemote: string;
+  /** Optional path to rclone binary (defaults to "rclone" on PATH) */
+  cloudRcloneBin: string;
+  /** Named one-way publishing targets (folders, SSH targets, Immich API servers) */
+  publishProfiles: PublishProfile[];
   /** Additional local folders to watch as ingest devices (e.g. sandbox SD card) */
   extraDevicePaths: string[];
   /** Configured RAW editor adapter & sidecar extensions */
@@ -208,6 +249,7 @@ export interface CloudConnectionStatus {
   message: string;
   latencyMs?: number;
   rsyncVersion?: string;
+  rcloneVersion?: string;
   checkedAt: string;
 }
 
@@ -369,6 +411,7 @@ export interface AlbumPublishSummary {
 
 export interface PublishJobResult {
   jobId: string;
+  profileId: string;
   albumId: string;
   status: 'completed' | 'failed';
   startedAt: string;
@@ -384,6 +427,10 @@ export interface PublishJobResult {
 }
 
 export interface PublishOverview {
+  activeProfileId: string;
+  activeProfileName: string;
+  activeProfileKind: PublishTargetKind;
+  profiles: PublishProfileSummary[];
   targetPath: string;
   targetConfigured: boolean;
   editorCli: EditorCliInfo;
