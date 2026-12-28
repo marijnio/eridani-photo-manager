@@ -6,12 +6,13 @@ import {
   CloudUpload,
   ExternalLink,
   FolderOpen,
+  GitCompareArrows,
   HardDrive,
   Sparkles,
 } from 'lucide-react';
 import { AlbumDetail, PhotoRatingPatch, PhotoUnit } from '@eridani/shared';
 import { resolveMediaUrl } from '../api/client';
-import { formatBytes } from '../utils/format';
+import { formatBytes, getFileManagerLabel } from '../utils/format';
 import { SyncBadge } from './AlbumGrid';
 import { Lightbox } from './Lightbox';
 
@@ -19,11 +20,12 @@ interface PhotoGridProps {
   album: AlbumDetail;
   scrollContainerRef?: RefObject<HTMLDivElement | null>;
   onBack: () => void;
-  onOpenRapidRaw: (albumId: string, filename?: string) => void;
-  onRevealFinder: (albumId: string, filename?: string) => void;
+  onOpenEditor: (albumId: string, filename?: string) => void;
+  onRevealFileManager: (albumId: string, filename?: string) => void;
   onPushAlbum: (albumId: string) => void;
   onPullAlbum: (albumId: string) => void;
   onOffloadAlbum: (albumId: string) => void;
+  onCompareAlbum?: (albumId: string, albumTitle?: string) => void;
   onRatePhoto: (albumId: string, photo: PhotoUnit, patch: PhotoRatingPatch) => void;
   onRenderEditedPreviews?: (albumId: string) => void;
   onEditedPreviewCached?: (albumId: string, photoId: string) => void;
@@ -40,11 +42,12 @@ export function PhotoGrid({
   album,
   scrollContainerRef,
   onBack,
-  onOpenRapidRaw,
-  onRevealFinder,
+  onOpenEditor,
+  onRevealFileManager,
   onPushAlbum,
   onPullAlbum,
   onOffloadAlbum,
+  onCompareAlbum,
   onRatePhoto,
   onRenderEditedPreviews,
   onEditedPreviewCached,
@@ -54,6 +57,7 @@ export function PhotoGrid({
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const gridContainerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(960);
+  const editorName = album.editorCli?.editorName || 'Editor';
 
   useEffect(() => {
     const el = gridContainerRef.current;
@@ -70,14 +74,14 @@ export function PhotoGrid({
   const uncachedEditedCount = useMemo(
     () =>
       album.photos.filter(
-        (p) => p.hasRapidRawEdits && !p.editedPreviewCached && p.location !== 'nas',
+        (p) => p.hasEdits && !p.editedPreviewCached && p.location !== 'cloud',
       ).length,
     [album.photos],
   );
 
   const visiblePhotos = useMemo(() => {
     return album.photos.filter((p) => {
-      if (filter === 'edited') return p.hasRapidRawEdits;
+      if (filter === 'edited') return p.hasEdits;
       if (filter === 'picks') return p.xmp?.pickFlag === 'pick' || (p.xmp?.rating ?? 0) >= 4;
       if (filter === 'raw') return Boolean(p.rawFile);
       return true;
@@ -127,7 +131,7 @@ export function PhotoGrid({
               <SyncBadge status={album.syncStatus} />
             </div>
             <div className="mono" style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-              {album.id} · {album.photos.length} shots · {formatBytes(album.hasLocal ? album.localBytes : album.nasBytes)}
+              {album.id} · {album.photos.length} shots · {formatBytes(album.hasLocal ? album.localBytes : album.cloudBytes)}
             </div>
           </div>
         </div>
@@ -137,19 +141,19 @@ export function PhotoGrid({
             <>
               <button
                 className="btn btn-sm"
-                onClick={() => onOpenRapidRaw(album.id)}
+                onClick={() => onOpenEditor(album.id)}
               >
                 <ExternalLink size={14} />
-                Open in RapidRAW
+                Open in {editorName}
               </button>
               <button
                 className="btn btn-sm"
-                onClick={() => onRevealFinder(album.id)}
+                onClick={() => onRevealFileManager(album.id)}
               >
                 <FolderOpen size={14} />
-                Finder
+                {getFileManagerLabel()}
               </button>
-              {album.rapidRawCliAvailable && uncachedEditedCount > 0 && onRenderEditedPreviews && (
+              {album.editorCli?.available && uncachedEditedCount > 0 && onRenderEditedPreviews && (
                 <button
                   id="btn-album-render-edits"
                   className="btn btn-sm"
@@ -165,7 +169,29 @@ export function PhotoGrid({
             </>
           )}
 
-          {(album.syncStatus === 'local_only' || album.syncStatus === 'out_of_sync') && (
+          {album.hasLocal && album.hasCloud && onCompareAlbum && album.syncStatus !== 'conflict' && (
+            <button
+              id="btn-album-compare"
+              className="btn btn-sm"
+              onClick={() => onCompareAlbum(album.id, album.title)}
+            >
+              <GitCompareArrows size={14} />
+              Compare
+            </button>
+          )}
+
+          {album.syncStatus === 'conflict' && onCompareAlbum && (
+            <button
+              id="btn-album-resolve"
+              className="btn btn-danger btn-sm"
+              onClick={() => onCompareAlbum(album.id, album.title)}
+            >
+              <GitCompareArrows size={14} />
+              Resolve Conflicts
+            </button>
+          )}
+
+          {(album.syncStatus === 'local_only' || album.syncStatus === 'local_ahead') && (
             <button
               id="btn-album-push"
               className="btn btn-primary btn-sm"
@@ -173,11 +199,11 @@ export function PhotoGrid({
               onClick={() => onPushAlbum(album.id)}
             >
               <CloudUpload size={14} />
-              {busyAction === `push:${album.id}` ? 'Syncing...' : 'Sync to NAS'}
+              {busyAction === `push:${album.id}` ? 'Syncing...' : 'Sync to Cloud'}
             </button>
           )}
 
-          {album.syncStatus === 'nas_only' && (
+          {(album.syncStatus === 'cloud_only' || album.syncStatus === 'cloud_ahead') && (
             <button
               id="btn-album-pull"
               className="btn btn-primary btn-sm"
@@ -185,7 +211,7 @@ export function PhotoGrid({
               onClick={() => onPullAlbum(album.id)}
             >
               <CloudDownload size={14} />
-              {busyAction === `pull:${album.id}` ? 'Pulling...' : 'Pull to Mac'}
+              {busyAction === `pull:${album.id}` ? 'Pulling...' : 'Pull to Local'}
             </button>
           )}
 
@@ -197,7 +223,7 @@ export function PhotoGrid({
               onClick={() => onOffloadAlbum(album.id)}
             >
               <HardDrive size={14} />
-              {busyAction === `offload:${album.id}` ? 'Verifying...' : 'Offload from Mac'}
+              {busyAction === `offload:${album.id}` ? 'Verifying...' : 'Offload Local'}
             </button>
           )}
         </div>
@@ -224,7 +250,7 @@ export function PhotoGrid({
         </div>
 
         <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-          RAW + JPEG + <span className="mono">.rrdata</span> + <span className="mono">.xmp</span> grouped per shot
+          RAW + JPEG + edit sidecars + <span className="mono">.xmp</span> grouped per shot
         </div>
       </div>
 
@@ -279,13 +305,13 @@ export function PhotoGrid({
                           ) : (
                             <div className="album-cover-empty">
                               <HardDrive size={18} />
-                              <span>NAS Only</span>
+                              <span>Cloud Only</span>
                             </div>
                           )}
 
                           <div className="photo-overlay-top">
                             <span className="format-pill">{formatLabel(photo)}</span>
-                            {photo.hasRapidRawEdits && <span className="edited-pill">Edited</span>}
+                            {photo.hasEdits && <span className="edited-pill">Edited</span>}
                           </div>
                         </div>
 
@@ -308,12 +334,12 @@ export function PhotoGrid({
                             </div>
                           </div>
 
-                          {photo.location !== 'nas' && (
+                          {photo.location !== 'cloud' && (
                             <button
                               className="btn btn-ghost btn-sm"
-                              title="Open in RapidRAW"
+                              title={`Open in ${editorName}`}
                               onClick={() =>
-                                onOpenRapidRaw(
+                                onOpenEditor(
                                   album.id,
                                   photo.rawFile?.name ?? photo.jpegFile?.name ?? photo.otherImageFile?.name,
                                 )
@@ -337,14 +363,14 @@ export function PhotoGrid({
         <Lightbox
           photos={visiblePhotos}
           index={lightboxIndex}
-          rapidRawCliAvailable={album.rapidRawCliAvailable}
+          editorCli={album.editorCli}
           onChangeIndex={setLightboxIndex}
           onClose={() => setLightboxIndex(null)}
-          onOpenRapidRaw={(p) =>
-            onOpenRapidRaw(album.id, p.rawFile?.name ?? p.jpegFile?.name ?? p.otherImageFile?.name)
+          onOpenEditor={(p) =>
+            onOpenEditor(album.id, p.rawFile?.name ?? p.jpegFile?.name ?? p.otherImageFile?.name)
           }
-          onRevealFinder={(p) =>
-            onRevealFinder(album.id, p.rawFile?.name ?? p.jpegFile?.name ?? p.otherImageFile?.name)
+          onRevealFileManager={(p) =>
+            onRevealFileManager(album.id, p.rawFile?.name ?? p.jpegFile?.name ?? p.otherImageFile?.name)
           }
           onRatePhoto={(p, patch) => onRatePhoto(album.id, p, patch)}
           onEditedPreviewCached={(photoId) => onEditedPreviewCached?.(album.id, photoId)}

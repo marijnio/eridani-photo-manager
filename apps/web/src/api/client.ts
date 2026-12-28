@@ -2,21 +2,24 @@ import {
   AlbumDetail,
   AlbumPublishSummary,
   AlbumSummary,
+  AlbumSyncComparison,
   AppConfig,
+  CloudConnectionStatus,
+  DetectedEditor,
   IngestDevice,
   IngestRequest,
   IngestResult,
   IngestScanResult,
-  NasConnectionStatus,
-  PhotoCategory,
   PhotoRatingPatch,
   PublishJobResult,
   PublishOverview,
   PublishSelectionMode,
   RenderAlbumPreviewsResult,
   SandboxStatus,
+  SyncConflictInspection,
   SyncDiffResult,
   SyncJobResult,
+  SyncResolveRequest,
   XmpMetadata,
 } from '@eridani/shared';
 
@@ -65,24 +68,25 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
-  testNas: () => apiJson<NasConnectionStatus>('/api/nas/test', { method: 'POST' }),
+  testCloud: () => apiJson<CloudConnectionStatus>('/api/cloud/test', { method: 'POST' }),
+  detectEditors: () => apiJson<{ editors: DetectedEditor[] }>('/api/editors/detect'),
   initSandbox: () =>
     apiJson<{ config: AppConfig; status: SandboxStatus }>('/api/sandbox/init', {
       method: 'POST',
     }),
 
   listAlbums: (forceRefresh = false) =>
-    apiJson<{ albums: AlbumSummary[]; nasReachable: boolean; nasError?: string }>(
+    apiJson<{ albums: AlbumSummary[]; cloudReachable: boolean; cloudError?: string }>(
       forceRefresh ? '/api/albums?refresh=1' : '/api/albums',
     ),
   getAlbum: (albumId: string) =>
     apiJson<AlbumDetail>(`/api/albums/${encodeURIComponent(albumId)}`),
-  createAlbum: (payload: { category: PhotoCategory; year: string; folderName: string }) =>
+  createAlbum: (payload: { rootId?: string; relativePath?: string; albumId?: string }) =>
     apiJson<{ albumId: string; localPath: string }>('/api/albums', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  openInApp: (albumId: string, action: 'rapidraw' | 'finder', filename?: string) =>
+  openInApp: (albumId: string, action: 'editor' | 'file_manager', filename?: string) =>
     apiJson<{ ok: boolean; message: string }>(`/api/albums/${encodeURIComponent(albumId)}/open`, {
       method: 'POST',
       body: JSON.stringify({ action, filename }),
@@ -121,15 +125,30 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ albumId, direction }),
     }),
-  pushAlbum: (albumId: string) =>
+  compareAlbum: (albumId: string, verifyChecksums = false) =>
+    apiJson<AlbumSyncComparison>('/api/sync/compare', {
+      method: 'POST',
+      body: JSON.stringify({ albumId, verifyChecksums }),
+    }),
+  inspectSyncConflict: (albumId: string, photoId: string, relativePath?: string) =>
+    apiJson<SyncConflictInspection>('/api/sync/inspect', {
+      method: 'POST',
+      body: JSON.stringify({ albumId, photoId, relativePath }),
+    }),
+  resolveSync: (payload: SyncResolveRequest) =>
+    apiJson<SyncJobResult>('/api/sync/resolve', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  pushAlbum: (albumId: string, force = false) =>
     apiJson<SyncJobResult>('/api/sync/push', {
       method: 'POST',
-      body: JSON.stringify({ albumId }),
+      body: JSON.stringify({ albumId, force }),
     }),
-  pullAlbum: (albumId: string) =>
+  pullAlbum: (albumId: string, force = false) =>
     apiJson<SyncJobResult>('/api/sync/pull', {
       method: 'POST',
-      body: JSON.stringify({ albumId }),
+      body: JSON.stringify({ albumId, force }),
     }),
   offloadAlbum: (albumId: string) =>
     apiJson<SyncJobResult>('/api/sync/offload', {

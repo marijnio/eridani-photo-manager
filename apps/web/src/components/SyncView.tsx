@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
   CloudDownload,
   CloudUpload,
   Eye,
+  GitCompareArrows,
   HardDrive,
   History,
   RefreshCw,
@@ -19,14 +21,16 @@ import { SyncBadge } from './AlbumGrid';
 
 interface SyncViewProps {
   albums: AlbumSummary[];
-  nasReachable: boolean;
-  nasError?: string;
+  cloudReachable: boolean;
+  cloudError?: string;
+  cloudLabel: string;
   liveJobs: LiveJobState[];
   onCancelJob: (jobId: string) => void;
   onRefresh: () => Promise<void>;
   onPushAlbum: (albumId: string) => Promise<void>;
   onPullAlbum: (albumId: string) => Promise<void>;
   onOffloadAlbum: (albumId: string) => Promise<void>;
+  onCompareAlbum: (albumId: string, albumTitle?: string) => void;
   onOpenAlbum: (albumId: string) => void;
   busyAction: string | null;
   onNotify: (msg: string, kind?: 'success' | 'error') => void;
@@ -34,14 +38,16 @@ interface SyncViewProps {
 
 export function SyncView({
   albums,
-  nasReachable,
-  nasError,
+  cloudReachable,
+  cloudError,
+  cloudLabel,
   liveJobs,
   onCancelJob,
   onRefresh,
   onPushAlbum,
   onPullAlbum,
   onOffloadAlbum,
+  onCompareAlbum,
   onOpenAlbum,
   busyAction,
   onNotify,
@@ -49,6 +55,7 @@ export function SyncView({
   const [diffs, setDiffs] = useState<Record<string, SyncDiffResult>>({});
   const [loadingDiffId, setLoadingDiffId] = useState<string | null>(null);
   const [confirmOffloadId, setConfirmOffloadId] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'conflict' | 'local' | 'cloud' | 'synced'>('all');
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const [recentJobs, setRecentJobs] = useState<SyncJobResult[]>([]);
@@ -67,13 +74,44 @@ export function SyncView({
     loadHistory();
   }, [loadHistory, busyAction]);
 
-  const localOnlyCount = albums.filter((a) => a.syncStatus === 'local_only').length;
-  const outOfSyncCount = albums.filter((a) => a.syncStatus === 'out_of_sync').length;
+  const conflictCount = albums.filter((a) => a.syncStatus === 'conflict').length;
+  const localPendingCount = albums.filter(
+    (a) => a.syncStatus === 'local_only' || a.syncStatus === 'local_ahead',
+  ).length;
+  const cloudAheadCount = albums.filter((a) => a.syncStatus === 'cloud_ahead').length;
   const syncedCount = albums.filter((a) => a.syncStatus === 'synced').length;
-  const nasOnlyCount = albums.filter((a) => a.syncStatus === 'nas_only').length;
+  const cloudOnlyCount = albums.filter((a) => a.syncStatus === 'cloud_only').length;
+
+  const visibleAlbums = useMemo(() => {
+    const filtered = albums.filter((a) => {
+      if (statusFilter === 'conflict') return a.syncStatus === 'conflict';
+      if (statusFilter === 'local')
+        return a.syncStatus === 'local_only' || a.syncStatus === 'local_ahead';
+      if (statusFilter === 'cloud')
+        return a.syncStatus === 'cloud_ahead' || a.syncStatus === 'cloud_only';
+      if (statusFilter === 'synced') return a.syncStatus === 'synced';
+      return true;
+    });
+    return filtered.slice().sort((a, b) => {
+      const rank = (s: typeof a.syncStatus) =>
+        s === 'conflict'
+          ? 0
+          : s === 'cloud_ahead'
+            ? 1
+            : s === 'local_ahead'
+              ? 2
+              : s === 'local_only'
+                ? 3
+                : s === 'synced'
+                  ? 4
+                  : 5;
+      return rank(a.syncStatus) - rank(b.syncStatus);
+    });
+  }, [albums, statusFilter]);
 
   const handlePreviewDiff = async (album: AlbumSummary) => {
-    const direction = album.syncStatus === 'nas_only' ? 'pull' : 'push';
+    const direction =
+      album.syncStatus === 'cloud_only' || album.syncStatus === 'cloud_ahead' ? 'pull' : 'push';
     setLoadingDiffId(album.id);
     try {
       const res = await api.previewDiff(album.id, direction);
@@ -87,43 +125,75 @@ export function SyncView({
 
   return (
     <div>
-      <div className="summary-strip">
-        <div className="stat-tile">
-          <span className="stat-label">Local Only</span>
+      <div className="summary-strip" style={{ gridTemplateColumns: 'repeat(5, minmax(0, 1fr))' }}>
+        <button
+          type="button"
+          className={`stat-tile stat-tile-btn ${statusFilter === 'conflict' ? 'active' : ''}`}
+          onClick={() => setStatusFilter(statusFilter === 'conflict' ? 'all' : 'conflict')}
+        >
+          <span className="stat-label">Conflicts</span>
+          <span
+            className="stat-value"
+            style={{ color: conflictCount > 0 ? 'var(--status-danger)' : 'var(--text-secondary)' }}
+          >
+            {conflictCount}
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`stat-tile stat-tile-btn ${statusFilter === 'local' ? 'active' : ''}`}
+          onClick={() => setStatusFilter(statusFilter === 'local' ? 'all' : 'local')}
+        >
+          <span className="stat-label">Local Ahead / Only</span>
           <span className="stat-value" style={{ color: 'var(--status-local)' }}>
-            {localOnlyCount}
+            {localPendingCount}
           </span>
-        </div>
-        <div className="stat-tile">
-          <span className="stat-label">Edits Pending</span>
+        </button>
+        <button
+          type="button"
+          className={`stat-tile stat-tile-btn ${statusFilter === 'cloud' ? 'active' : ''}`}
+          onClick={() => setStatusFilter(statusFilter === 'cloud' ? 'all' : 'cloud')}
+        >
+          <span className="stat-label">Cloud Ahead / Only</span>
           <span className="stat-value" style={{ color: 'var(--status-pending)' }}>
-            {outOfSyncCount}
+            {cloudAheadCount}
+            {cloudOnlyCount > 0 && (
+              <span style={{ fontSize: 13, color: 'var(--text-muted)', marginLeft: 6 }}>
+                +{cloudOnlyCount}
+              </span>
+            )}
           </span>
-        </div>
-        <div className="stat-tile">
-          <span className="stat-label">Synced (Mac + NAS)</span>
+        </button>
+        <button
+          type="button"
+          className={`stat-tile stat-tile-btn ${statusFilter === 'synced' ? 'active' : ''}`}
+          onClick={() => setStatusFilter(statusFilter === 'synced' ? 'all' : 'synced')}
+        >
+          <span className="stat-label">Synced (Local + Cloud)</span>
           <span className="stat-value" style={{ color: 'var(--status-synced)' }}>
             {syncedCount}
           </span>
-        </div>
-        <div className="stat-tile">
-          <span className="stat-label">Archived on NAS</span>
-          <span className="stat-value" style={{ color: 'var(--text-secondary)' }}>
-            {nasOnlyCount}
-          </span>
-        </div>
+        </button>
+        <button
+          type="button"
+          className={`stat-tile stat-tile-btn ${statusFilter === 'all' ? 'active' : ''}`}
+          onClick={() => setStatusFilter('all')}
+        >
+          <span className="stat-label">Total Albums</span>
+          <span className="stat-value">{albums.length}</span>
+        </button>
       </div>
 
-      {!nasReachable && (
+      {!cloudReachable && (
         <div
           className="panel-card"
           style={{ marginBottom: 18, borderColor: 'rgba(217, 107, 107, 0.35)' }}
         >
           <div style={{ fontWeight: 600, color: 'var(--status-danger)' }}>
-            Synology NAS is currently unreachable
+            {cloudLabel} is currently unreachable
           </div>
           <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-            {nasError || 'Check your SSH connection or mounted share in Settings.'}
+            {cloudError || 'Check your SSH connection or synced folder in Settings.'}
           </div>
         </div>
       )}
@@ -138,7 +208,7 @@ export function SyncView({
       >
         <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
           All transfers use <span className="mono">rsync</span> with dry-run previews and checksum
-          verification before offloading from Mac.
+          verification before offloading local copies.
         </div>
         <button className="btn btn-sm" onClick={() => onRefresh()}>
           <RefreshCw size={14} />
@@ -147,24 +217,36 @@ export function SyncView({
       </div>
 
       <div className="sync-list">
-        {albums.map((album) => {
+        {visibleAlbums.map((album) => {
           const diff = diffs[album.id];
           const activeJob = liveJobs.find(
             (j) =>
               j.albumId === album.id &&
               j.status === 'running' &&
-              (j.kind === 'sync_push' || j.kind === 'sync_pull' || j.kind === 'sync_offload'),
+              (j.kind === 'sync_push' ||
+                j.kind === 'sync_pull' ||
+                j.kind === 'sync_offload' ||
+                j.kind === 'sync_resolve'),
           );
+          const isConflict = album.syncStatus === 'conflict';
           const canPush =
-            nasReachable && (album.syncStatus === 'local_only' || album.syncStatus === 'out_of_sync');
-          const canPull = nasReachable && album.syncStatus === 'nas_only';
-          const canOffload = nasReachable && album.syncStatus === 'synced' && album.hasLocal;
+            cloudReachable &&
+            (album.syncStatus === 'local_only' || album.syncStatus === 'local_ahead');
+          const canPull =
+            cloudReachable &&
+            (album.syncStatus === 'cloud_only' || album.syncStatus === 'cloud_ahead');
+          const canCompare = cloudReachable && album.hasLocal && album.hasCloud;
+          const canOffload = cloudReachable && album.syncStatus === 'synced' && album.hasLocal;
+          const bd = album.syncBreakdown;
+          const localDelta = (bd?.localOnlyFiles ?? 0) + (bd?.localModifiedFiles ?? 0);
+          const cloudDelta = (bd?.cloudOnlyFiles ?? 0) + (bd?.cloudModifiedFiles ?? 0);
+          const deletedDelta = (bd?.localDeletedFiles ?? 0) + (bd?.cloudDeletedFiles ?? 0);
 
           return (
-            <div key={album.id} className="sync-row">
+            <div key={album.id} className={`sync-row ${isConflict ? 'is-conflict' : ''}`}>
               <div className="sync-row-main">
                 <div className="sync-row-info">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 9, flexWrap: 'wrap' }}>
                     <button
                       className="btn-ghost"
                       style={{
@@ -179,21 +261,55 @@ export function SyncView({
                       {album.title}
                     </button>
                     <SyncBadge status={album.syncStatus} />
+                    {bd && localDelta > 0 && (
+                      <span className="delta-chip local mono">↑ {localDelta} local</span>
+                    )}
+                    {bd && cloudDelta > 0 && (
+                      <span className="delta-chip cloud mono">↓ {cloudDelta} cloud</span>
+                    )}
+                    {bd && bd.conflictFiles > 0 && (
+                      <span className="delta-chip conflict mono">
+                        <AlertTriangle size={11} /> {bd.conflictFiles} conflict
+                      </span>
+                    )}
+                    {bd && deletedDelta > 0 && (
+                      <span className="delta-chip deleted mono">✕ {deletedDelta} deleted</span>
+                    )}
                   </div>
                   <div className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {album.id} · Mac:{' '}
+                    {album.id} · Local:{' '}
                     {album.hasLocal
                       ? `${album.localFileCount} files (${formatBytes(album.localBytes)})`
                       : '—'}{' '}
-                    · NAS:{' '}
-                    {album.hasNas
-                      ? `${album.nasFileCount} files (${formatBytes(album.nasBytes)})`
+                    · Cloud:{' '}
+                    {album.hasCloud
+                      ? `${album.cloudFileCount} files (${formatBytes(album.cloudBytes)})`
                       : '—'}
                   </div>
                 </div>
 
                 <div className="sync-row-actions">
-                  {nasReachable && (canPush || canPull) && (
+                  {canCompare && !isConflict && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => onCompareAlbum(album.id, album.title)}
+                    >
+                      <GitCompareArrows size={13} />
+                      Compare
+                    </button>
+                  )}
+
+                  {isConflict && (
+                    <button
+                      className="btn btn-danger btn-sm"
+                      onClick={() => onCompareAlbum(album.id, album.title)}
+                    >
+                      <GitCompareArrows size={13} />
+                      Compare &amp; Resolve
+                    </button>
+                  )}
+
+                  {cloudReachable && !canCompare && (canPush || canPull) && (
                     <button
                       className="btn btn-sm"
                       disabled={loadingDiffId === album.id}
@@ -219,7 +335,7 @@ export function SyncView({
                       }}
                     >
                       <CloudUpload size={13} />
-                      {busyAction === `push:${album.id}` ? 'Syncing...' : 'Push to NAS'}
+                      {busyAction === `push:${album.id}` ? 'Syncing...' : 'Push to Cloud'}
                     </button>
                   )}
 
@@ -238,7 +354,7 @@ export function SyncView({
                       }}
                     >
                       <CloudDownload size={13} />
-                      {busyAction === `pull:${album.id}` ? 'Pulling...' : 'Pull to Mac'}
+                      {busyAction === `pull:${album.id}` ? 'Pulling...' : 'Pull to Local'}
                     </button>
                   )}
 
@@ -249,7 +365,7 @@ export function SyncView({
                       onClick={() => setConfirmOffloadId(album.id)}
                     >
                       <HardDrive size={13} />
-                      Offload from Mac
+                      Offload Local
                     </button>
                   )}
 
@@ -267,7 +383,7 @@ export function SyncView({
                         <ShieldCheck size={13} />
                         {busyAction === `offload:${album.id}`
                           ? 'Verifying...'
-                          : 'Confirm Verify & Remove Mac Copy'}
+                          : 'Confirm Verify & Remove Local Copy'}
                       </button>
                       <button
                         className="btn btn-ghost btn-sm"
@@ -347,7 +463,7 @@ export function SyncView({
                     }}
                   >
                     <span style={{ fontWeight: 600 }}>
-                      Dry-Run Preview ({diff.direction === 'push' ? 'Mac → NAS' : 'NAS → Mac'}) —{' '}
+                      Dry-Run Preview ({diff.direction === 'push' ? 'Local → Cloud' : 'Cloud → Local'}) —{' '}
                       {diff.totalChanges} file{diff.totalChanges === 1 ? '' : 's'}
                       {diff.totalBytes && diff.totalBytes > 0
                         ? ` · ${formatBytes(diff.totalBytes)}`
@@ -467,7 +583,9 @@ export function SyncView({
                     ? 'PUSH'
                     : job.action === 'pull'
                       ? 'PULL'
-                      : 'OFFLOAD';
+                      : job.action === 'resolve'
+                        ? 'RESOLVE'
+                        : 'OFFLOAD';
                 return (
                   <div key={job.jobId} className="sync-history-row">
                     <div
@@ -475,7 +593,17 @@ export function SyncView({
                       onClick={() => setExpandedJobId(isExpanded ? null : job.jobId)}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                        <span className={`live-job-log-action act-${job.action === 'push' ? 'upload' : job.action === 'pull' ? 'download' : 'delete'}`}>
+                        <span
+                          className={`live-job-log-action act-${
+                            job.action === 'push'
+                              ? 'upload'
+                              : job.action === 'pull'
+                                ? 'download'
+                                : job.action === 'resolve'
+                                  ? 'update'
+                                  : 'delete'
+                          }`}
+                        >
                           {actionLabel}
                         </span>
                         <span style={{ fontWeight: 500, fontSize: 13 }}>
@@ -486,7 +614,7 @@ export function SyncView({
                             job.status === 'completed'
                               ? 'badge-synced'
                               : job.status === 'failed'
-                                ? 'badge-nas_unreachable'
+                                ? 'badge-cloud_unreachable'
                                 : 'badge-out_of_sync'
                           }`}
                         >

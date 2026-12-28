@@ -19,6 +19,7 @@ import { formatBytes, formatShortDate } from '../utils/format';
 
 interface PublishViewProps {
   overview: PublishOverview | null;
+  publishLabel: string;
   onRefresh: () => Promise<void>;
   onOpenAlbum: (albumId: string) => void;
   onGoSettings: () => void;
@@ -49,9 +50,9 @@ function publishBadgeClass(status: AlbumPublishStatus): string {
     case 'unpublished':
       return 'badge-local_only';
     case 'needs_local_pull':
-      return 'badge-nas_unreachable';
+      return 'badge-cloud_unreachable';
     case 'disabled':
-      return 'badge-nas_only';
+      return 'badge-cloud_only';
   }
 }
 
@@ -77,26 +78,27 @@ function parseFilterSelectValue(value: string): {
 
 export function PublishView({
   overview,
+  publishLabel,
   onRefresh,
   onOpenAlbum,
   onGoSettings,
   onNotify,
 }: PublishViewProps) {
-  const [showWork, setShowWork] = useState(false);
+  const [showPrivateRoots, setShowPrivateRoots] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmUnpublishId, setConfirmUnpublishId] = useState<string | null>(null);
   const [lastJob, setLastJob] = useState<PublishJobResult | null>(null);
 
   const visibleAlbums = useMemo(() => {
     if (!overview) return [];
-    return overview.albums.filter((a) => showWork || a.category !== 'Work');
-  }, [overview, showWork]);
+    return overview.albums.filter((a) => showPrivateRoots || a.rootPublishByDefault);
+  }, [overview, showPrivateRoots]);
 
   if (!overview) {
     return (
       <div className="empty-state">
         <h2>Loading publish status...</h2>
-        <p>Checking RapidRAW CLI availability and comparing album fingerprints.</p>
+        <p>Checking editor CLI availability and comparing album fingerprints.</p>
       </div>
     );
   }
@@ -115,7 +117,7 @@ export function PublishView({
       await onRefresh();
       onNotify(
         nextEnabled
-          ? `${album.title} enabled for Synology Photos publishing.`
+          ? `${album.title} enabled for ${publishLabel} publishing.`
           : `${album.title} removed from active publish queue.`,
         'success',
       );
@@ -169,7 +171,7 @@ export function PublishView({
         onNotify(
           failed > 0
             ? `Published ${jobs.length - failed}/${jobs.length} albums (${failed} failed).`
-            : `Published ${jobs.length} album${jobs.length === 1 ? '' : 's'} to Synology Photos.`,
+            : `Published ${jobs.length} album${jobs.length === 1 ? '' : 's'} to ${publishLabel}.`,
           failed > 0 ? 'error' : 'success',
         );
       }
@@ -222,10 +224,12 @@ export function PublishView({
             style={{
               fontSize: 15,
               paddingTop: 6,
-              color: overview.rapidRawCli.available ? 'var(--status-synced)' : 'var(--accent)',
+              color: overview.editorCli.available ? 'var(--status-synced)' : 'var(--accent)',
             }}
           >
-            {overview.rapidRawCli.available ? 'RapidRAW CLI' : 'Fallback Preview'}
+            {overview.editorCli.available
+              ? `${overview.editorCli.editorName} CLI`
+              : 'Fallback Preview'}
           </span>
         </div>
       </div>
@@ -244,7 +248,7 @@ export function PublishView({
         >
           <div>
             <div style={{ fontWeight: 600, color: 'var(--status-danger)' }}>
-              Synology Photos target folder is not configured
+              {publishLabel} target folder is not configured
             </div>
             <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
               Set your <span className="mono">Published/</span> path in Settings before publishing.
@@ -316,12 +320,12 @@ export function PublishView({
             }}
           >
             <input
-              id="toggle-show-work"
+              id="toggle-show-private"
               type="checkbox"
-              checked={showWork}
-              onChange={(e) => setShowWork(e.target.checked)}
+              checked={showPrivateRoots}
+              onChange={(e) => setShowPrivateRoots(e.target.checked)}
             />
-            Show Work albums (private by default)
+            Show private roots (hidden by default)
           </label>
         </div>
 
@@ -348,8 +352,8 @@ export function PublishView({
         <div className="empty-state">
           <h2>No publishable albums found</h2>
           <p>
-            Only <span className="mono">Personal/</span> and <span className="mono">Analog/</span>{' '}
-            albums are shown by default to keep <span className="mono">Work/</span> shoots private.
+            Configure library roots in Settings, or toggle &ldquo;Show private roots&rdquo; above to
+            include roots marked private by default.
           </p>
         </div>
       ) : (
@@ -414,8 +418,8 @@ export function PublishView({
                         <span className={`badge ${publishBadgeClass(album.status)}`}>
                           {publishStatusLabel(album.status)}
                         </span>
-                        <span className="cat-tag">{album.category}</span>
-                        {album.category === 'Work' && (
+                        <span className="cat-tag">{album.rootLabel}</span>
+                        {!album.rootPublishByDefault && (
                           <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                             Private by default
                           </span>
@@ -423,8 +427,8 @@ export function PublishView({
                       </div>
 
                       <div className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                        {album.datePrefix ?? album.year} · {album.eligibleCount} eligible
-                        {album.editedCount > 0 ? ` · ${album.editedCount} edited (.rrdata)` : ''}
+                        {album.datePrefix ?? album.year ?? album.rootLabel} · {album.eligibleCount} eligible
+                        {album.editedCount > 0 ? ` · ${album.editedCount} edited` : ''}
                         {album.toRenderCount > 0 ? ` · ${album.toRenderCount} to render` : ''}
                         {album.toRemoveCount > 0 ? ` · ${album.toRemoveCount} to remove` : ''}
                         {album.lastPublishedAt

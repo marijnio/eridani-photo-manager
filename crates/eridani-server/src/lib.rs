@@ -12,27 +12,33 @@ use axum::{
 use eridani_core::{
     cache_db,
     config::{
-        load_config, parse_and_validate_album_id, resolve_album_path, resolve_safe_album_file,
-        save_config,
+        build_album_id_in_root, load_config, resolve_album_path, resolve_safe_album_file,
+        save_config, validate_album_id,
     },
     devices::list_ingest_devices,
+    editors::{
+        check_editor_cli, detect_installed_editors, open_in_editor, resolve_edit_source,
+        reveal_in_file_manager,
+    },
     events::{emit_library_changed, global_event_hub, ServerEvent},
     ingest::{run_ingest, scan_ingest_device},
-    models::{AppConfigPatch, IngestRequest, PhotoCategory, PickFlag, PublishRulePatch, SyncDirection},
+    models::{
+        AppConfigPatch, IngestRequest, PickFlag, PublishRulePatch, SyncDirection,
+        SyncResolveRequest,
+    },
     publish::{
         get_publish_overview, publish_album, publish_all_pending, unpublish_album,
         update_album_publish_rule,
     },
-    rapidraw::{check_rapidraw_cli, open_in_rapidraw, reveal_in_file_manager},
     sandbox::{get_sandbox_status, initialize_sandbox},
     scanner::{
-        get_album_detail, invalidate_nas_scan_cache, list_merged_albums_with_refresh,
-        resolve_rapidraw_edit_source,
+        get_album_detail, invalidate_cloud_scan_cache, list_merged_albums_with_refresh,
     },
     sync::{
-        list_recent_sync_jobs, offload_album_from_mac, preview_album_sync, run_album_sync,
-        test_nas_connection,
+        check_safe_one_way_sync, execute_sync_resolution, list_recent_sync_jobs,
+        offload_album_from_local, preview_album_sync, run_album_sync, test_cloud_connection,
     },
+    sync_compare::{compare_album, inspect_sync_conflict, render_compare_preview},
     thumbnails::{
         compute_edited_thumbnail_etag, compute_thumbnail_etag,
         get_or_create_edited_thumbnail_dedup, get_or_create_thumbnail_dedup,
@@ -130,7 +136,7 @@ async fn get_config_handler() -> impl IntoResponse {
 async fn put_config_handler(Json(patch): Json<AppConfigPatch>) -> Response {
     match save_config(patch) {
         Ok(config) => {
-            invalidate_nas_scan_cache();
+            invalidate_cloud_scan_cache();
             notify_config_reloaded();
             emit_library_changed("config_updated", None);
             Json(json!({ "config": config })).into_response()
@@ -139,9 +145,13 @@ async fn put_config_handler(Json(patch): Json<AppConfigPatch>) -> Response {
     }
 }
 
-async fn nas_test_handler() -> impl IntoResponse {
+async fn detect_editors_handler() -> impl IntoResponse {
+    Json(json!({ "editors": detect_installed_editors() }))
+}
+
+async fn cloud_test_handler() -> impl IntoResponse {
     let config = load_config();
-    Json(test_nas_connection(&config).await)
+    Json(test_cloud_connection(&config).await)
 }
 
 async fn sandbox_status_handler() -> impl IntoResponse {
@@ -151,7 +161,7 @@ async fn sandbox_status_handler() -> impl IntoResponse {
 async fn sandbox_init_handler() -> Response {
     match initialize_sandbox().await {
         Ok((config, status)) => {
-            invalidate_nas_scan_cache();
+            invalidate_cloud_scan_cache();
             notify_config_reloaded();
             emit_library_changed("sandbox_initialized", None);
             Json(json!({ "config": config, "status": status })).into_response()
@@ -177,22 +187,32 @@ async fn list_albums_handler(Query(query): Query<ListAlbumsQuery>) -> impl IntoR
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateAlbumBody {
-    category: PhotoCategory,
-    year: String,
-    folder_name: String,
+    root_id: Option<String>,
+    relative_path: Option<String>,
+    album_id: Option<String>,
 }
 
 async fn create_album_handler(Json(body): Json<CreateAlbumBody>) -> Response {
     let config = load_config();
-    let album_id = format!(
-        "{}/{}/{}",
-        body.category.as_str(),
-        body.year,
-        body.folder_name.trim()
-    );
-    let parsed = match parse_and_validate_album_id(&album_id) {
-        Ok(p) => p,
-        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    let parsed = if let Some(ref direct) = body.album_id {
+        match validate_album_id(direct) {
+            Ok(p) => p,
+            Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+        }
+    } else {
+        let Some(ref root_id) = body.root_id else {
+            return err_json(StatusCode::BAD_REQUEST, "Provide rootId and relativePath, or albumId");
+        };
+        let Some(ref rel) = body.relative_path else {
+            return err_json(StatusCode::BAD_REQUEST, "relativePath is required");
+        };
+        let Some(root) = config.roots.iter().find(|r| r.id == *root_id) else {
+            return err_json(StatusCode::BAD_REQUEST, format!("Unknown library root \"{}\"", root_id));
+        };
+        match build_album_id_in_root(root, rel.trim()) {
+            Ok(p) => p,
+            Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+        }
     };
     let local_path = match resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)
     {
@@ -202,7 +222,7 @@ async fn create_album_handler(Json(body): Json<CreateAlbumBody>) -> Response {
     if let Err(err) = std::fs::create_dir_all(&local_path) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
     }
-    invalidate_nas_scan_cache();
+    invalidate_cloud_scan_cache();
     emit_library_changed("album_created", Some(parsed.normalized_id.clone()));
     Json(json!({
         "albumId": parsed.normalized_id,
@@ -216,21 +236,21 @@ async fn get_album_handler(AxumPath(album_id): AxumPath<String>) -> Response {
     let decoded = decode_param(&album_id);
     match get_album_detail(&config, &decoded).await {
         Ok(Some(detail)) => {
-            // Warm up to 3 offline covers in the background for local albums.
             if detail.summary.has_local {
                 if let Ok(local_dir) =
                     resolve_album_path(Path::new(&config.local_root), &detail.summary.id)
                 {
                     let norm_id = detail.summary.id.clone();
+                    let editor_kind = config.editor.kind;
                     let preview_entries: Vec<(String, Option<String>)> = detail
                         .photos
                         .iter()
                         .filter_map(|u| {
                             if u.edited_preview_cached {
-                                if let (Some(src), Some(rr)) =
-                                    (resolve_rapidraw_edit_source(u), u.rrdata_file.as_ref())
+                                if let (Some(src), Some(sc)) =
+                                    (resolve_edit_source(u), u.edit_sidecar_file.as_ref())
                                 {
-                                    return Some((src.name.clone(), Some(rr.name.clone())));
+                                    return Some((src.name.clone(), Some(sc.name.clone())));
                                 }
                             }
                             u.jpeg_file
@@ -244,6 +264,7 @@ async fn get_album_handler(AxumPath(album_id): AxumPath<String>) -> Response {
                     if !preview_entries.is_empty() {
                         tokio::task::spawn_blocking(move || {
                             warm_album_offline_covers_with_edits(
+                                editor_kind,
                                 &norm_id,
                                 &local_dir,
                                 &preview_entries,
@@ -264,7 +285,7 @@ async fn album_cover_handler(
     headers: HeaderMap,
 ) -> Response {
     let decoded_album = decode_param(&album_id);
-    let parsed = match parse_and_validate_album_id(&decoded_album) {
+    let parsed = match validate_album_id(&decoded_album) {
         Ok(p) => p,
         Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
     };
@@ -315,7 +336,7 @@ async fn album_thumb_handler(
     };
     let decoded_album = decode_param(&album_id);
     let decoded_file = decode_param(&filename);
-    let parsed = match parse_and_validate_album_id(&decoded_album) {
+    let parsed = match validate_album_id(&decoded_album) {
         Ok(p) => p,
         Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
     };
@@ -330,13 +351,13 @@ async fn album_thumb_handler(
         }
     }
     if resolved_file.is_none()
-        && config.nas_mode == eridani_core::models::NasMode::Local
-        && !config.nas_local_path.trim().is_empty()
+        && config.cloud_mode == eridani_core::models::CloudMode::Local
+        && !config.cloud_local_path.trim().is_empty()
     {
-        if let Ok(nas_dir) =
-            resolve_album_path(Path::new(&config.nas_local_path), &parsed.normalized_id)
+        if let Ok(cloud_dir) =
+            resolve_album_path(Path::new(&config.cloud_local_path), &parsed.normalized_id)
         {
-            match resolve_safe_album_file(&nas_dir, &decoded_file) {
+            match resolve_safe_album_file(&cloud_dir, &decoded_file) {
                 Ok(cand) if cand.is_file() => resolved_file = Some(cand),
                 Ok(_) => {}
                 Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
@@ -391,16 +412,16 @@ async fn photo_edited_preview_handler(
     };
     let decoded_album = decode_param(&album_id);
     let decoded_photo = decode_param(&photo_id);
-    let parsed = match parse_and_validate_album_id(&decoded_album) {
+    let parsed = match validate_album_id(&decoded_album) {
         Ok(p) => p,
         Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
     };
 
-    let cli = check_rapidraw_cli(&config);
-    if !cli.available {
+    let cli = check_editor_cli(&config.editor);
+    if !cli.supports_headless_render || !cli.available {
         return err_json(
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("RapidRAW CLI is not available at {}", cli.binary_path),
+            format!("{} CLI is not available at {}", config.editor.name, cli.binary_path),
         );
     }
 
@@ -413,37 +434,39 @@ async fn photo_edited_preview_handler(
     let Some(photo) = detail.photos.iter().find(|p| p.id == decoded_photo) else {
         return err_json(StatusCode::NOT_FOUND, "Photo not found");
     };
-    let (Some(ref rr_meta), Some(src_meta)) =
-        (&photo.rrdata_file, resolve_rapidraw_edit_source(photo))
+    let (Some(ref sc_meta), Some(src_meta)) =
+        (&photo.edit_sidecar_file, resolve_edit_source(photo))
     else {
-        return err_json(StatusCode::NOT_FOUND, "Photo has no RapidRAW .rrdata edit");
+        return err_json(StatusCode::NOT_FOUND, "Photo has no edit sidecar");
     };
 
     let mut resolved_pair: Option<(PathBuf, PathBuf)> = None;
     let candidate_roots = [
         Some(PathBuf::from(&config.local_root)),
-        (config.nas_mode == eridani_core::models::NasMode::Local
-            && !config.nas_local_path.trim().is_empty())
-        .then(|| PathBuf::from(&config.nas_local_path)),
+        (config.cloud_mode == eridani_core::models::CloudMode::Local
+            && !config.cloud_local_path.trim().is_empty())
+        .then(|| PathBuf::from(&config.cloud_local_path)),
     ];
     for root in candidate_roots.into_iter().flatten() {
         if let Ok(album_dir) = resolve_album_path(&root, &parsed.normalized_id) {
             let src_res = resolve_safe_album_file(&album_dir, &src_meta.name);
-            let rr_res = resolve_safe_album_file(&album_dir, &rr_meta.name);
-            if let (Ok(src_path), Ok(rr_path)) = (src_res, rr_res) {
-                if src_path.is_file() && rr_path.is_file() {
-                    resolved_pair = Some((src_path, rr_path));
+            let sc_res = resolve_safe_album_file(&album_dir, &sc_meta.name);
+            if let (Ok(src_path), Ok(sc_path)) = (src_res, sc_res) {
+                if src_path.is_file() && sc_path.is_file() {
+                    resolved_pair = Some((src_path, sc_path));
                     break;
                 }
             }
         }
     }
 
-    let Some((source_path, rrdata_path)) = resolved_pair else {
-        return err_json(StatusCode::NOT_FOUND, "Source or .rrdata file not found locally");
+    let Some((source_path, sidecar_path)) = resolved_pair else {
+        return err_json(StatusCode::NOT_FOUND, "Source or sidecar file not found locally");
     };
 
-    if let Ok(etag) = compute_edited_thumbnail_etag(&source_path, &rrdata_path, variant) {
+    if let Ok(etag) =
+        compute_edited_thumbnail_etag(config.editor.kind, &source_path, &sidecar_path, variant)
+    {
         if etag_matches(&headers, &etag) {
             return Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
@@ -454,7 +477,7 @@ async fn photo_edited_preview_handler(
         }
     }
 
-    match get_or_create_edited_thumbnail_dedup(cli.binary_path, source_path, rrdata_path, variant)
+    match get_or_create_edited_thumbnail_dedup(config.editor, source_path, sidecar_path, variant)
         .await
     {
         Ok(out) => Response::builder()
@@ -471,16 +494,16 @@ async fn photo_edited_preview_handler(
 async fn render_album_previews_handler(AxumPath(album_id): AxumPath<String>) -> Response {
     let config = load_config();
     let decoded = decode_param(&album_id);
-    let parsed = match parse_and_validate_album_id(&decoded) {
+    let parsed = match validate_album_id(&decoded) {
         Ok(p) => p,
         Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
     };
 
-    let cli = check_rapidraw_cli(&config);
-    if !cli.available {
+    let cli = check_editor_cli(&config.editor);
+    if !cli.supports_headless_render || !cli.available {
         return err_json(
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("RapidRAW CLI is not available at {}", cli.binary_path),
+            format!("{} CLI is not available at {}", config.editor.name, cli.binary_path),
         );
     }
 
@@ -504,7 +527,7 @@ async fn rate_photo_handler(
     let config = load_config();
     let decoded_album = decode_param(&album_id);
     let decoded_photo = decode_param(&photo_id);
-    let parsed = match parse_and_validate_album_id(&decoded_album) {
+    let parsed = match validate_album_id(&decoded_album) {
         Ok(p) => p,
         Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
     };
@@ -518,7 +541,7 @@ async fn rate_photo_handler(
     let Some(photo) = detail.photos.iter().find(|p| p.id == decoded_photo) else {
         return err_json(StatusCode::NOT_FOUND, "Photo not found");
     };
-    if photo.location == eridani_core::models::PhotoLocation::Nas {
+    if photo.location == eridani_core::models::PhotoLocation::Cloud {
         return err_json(
             StatusCode::BAD_REQUEST,
             "Pull this album locally before editing ratings or flags.",
@@ -565,7 +588,7 @@ async fn rate_photo_handler(
 
     match write_res {
         Ok(Ok(xmp)) => {
-            invalidate_nas_scan_cache();
+            invalidate_cloud_scan_cache();
             emit_library_changed("photo_rated", Some(parsed.normalized_id.clone()));
             Json(json!({
                 "ok": true,
@@ -592,7 +615,7 @@ async fn open_album_handler(
 ) -> Response {
     let config = load_config();
     let decoded = decode_param(&album_id);
-    let parsed = match parse_and_validate_album_id(&decoded) {
+    let parsed = match validate_album_id(&decoded) {
         Ok(p) => p,
         Err(err) => {
             return (
@@ -627,10 +650,10 @@ async fn open_album_handler(
         _ => local_dir,
     };
 
-    let res = if body.action == "finder" {
+    let res = if body.action == "file_manager" || body.action == "finder" {
         reveal_in_file_manager(&target).await
     } else {
-        open_in_rapidraw(&config, &target).await
+        open_in_editor(&config.editor, &target).await
     };
     match res {
         Ok((ok, message)) => Json(json!({ "ok": ok, "message": message })).into_response(),
@@ -717,7 +740,7 @@ async fn run_ingest_handler(Json(payload): Json<IngestRequest>) -> Response {
     };
     match run_ingest(&config, &device, &payload).await {
         Ok(res) => {
-            invalidate_nas_scan_cache();
+            invalidate_cloud_scan_cache();
             emit_library_changed("ingest_completed", Some(res.album_id.clone()));
             Json(res).into_response()
         }
@@ -748,28 +771,148 @@ async fn sync_diff_handler(Json(body): Json<SyncDiffBody>) -> Response {
 #[serde(rename_all = "camelCase")]
 struct AlbumIdBody {
     album_id: String,
+    #[serde(default)]
+    force: bool,
 }
 
-async fn sync_push_handler(Json(body): Json<AlbumIdBody>) -> impl IntoResponse {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncCompareBody {
+    album_id: String,
+    #[serde(default)]
+    verify_checksums: bool,
+}
+
+async fn sync_compare_handler(Json(body): Json<SyncCompareBody>) -> Response {
     let config = load_config();
+    match compare_album(&config, &body.album_id, body.verify_checksums).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncInspectBody {
+    album_id: String,
+    photo_id: String,
+    relative_path: Option<String>,
+}
+
+async fn sync_inspect_handler(Json(body): Json<SyncInspectBody>) -> Response {
+    let config = load_config();
+    match inspect_sync_conflict(
+        &config,
+        &body.album_id,
+        &body.photo_id,
+        body.relative_path.as_deref(),
+    )
+    .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ComparePreviewQuery {
+    kind: Option<String>,
+    #[serde(rename = "v")]
+    _v: Option<String>,
+}
+
+async fn sync_compare_preview_handler(
+    AxumPath((album_id, side, relative_path)): AxumPath<(String, String, String)>,
+    Query(query): Query<ComparePreviewQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let config = load_config();
+    let decoded_album = decode_param(&album_id);
+    let decoded_file = decode_param(&relative_path);
+    let kind = query.kind.as_deref().unwrap_or("image");
+
+    match render_compare_preview(&config, &decoded_album, &side, &decoded_file, kind).await {
+        Ok(out) => {
+            if etag_matches(&headers, &out.etag) {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, format!("\"{}\"", out.etag))
+                    .header(header::CACHE_CONTROL, "private, max-age=3600")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| {
+                        err_json(StatusCode::INTERNAL_SERVER_ERROR, "Response error")
+                    });
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, out.content_type)
+                .header(header::ETAG, format!("\"{}\"", out.etag))
+                .header(header::CACHE_CONTROL, "private, max-age=3600")
+                .body(Body::from(out.bytes))
+                .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Response error"))
+        }
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn sync_resolve_handler(Json(payload): Json<SyncResolveRequest>) -> impl IntoResponse {
+    let config = load_config();
+    let res = execute_sync_resolution(&config, payload).await;
+    invalidate_cloud_scan_cache();
+    emit_library_changed("sync_resolve", Some(res.album_id.clone()));
+    Json(res)
+}
+
+async fn sync_push_handler(Json(body): Json<AlbumIdBody>) -> Response {
+    let config = load_config();
+    if !body.force {
+        if let Ok(Some(comparison)) =
+            check_safe_one_way_sync(&config, &body.album_id, SyncDirection::Push).await
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "Album has conflicts, deletions, or newer cloud changes. Use Compare & Resolve to choose which versions to keep.",
+                    "code": "sync_conflict",
+                    "comparison": comparison
+                })),
+            )
+                .into_response();
+        }
+    }
     let res = run_album_sync(&config, &body.album_id, SyncDirection::Push).await;
-    invalidate_nas_scan_cache();
+    invalidate_cloud_scan_cache();
     emit_library_changed("sync_push", Some(res.album_id.clone()));
-    Json(res)
+    Json(res).into_response()
 }
 
-async fn sync_pull_handler(Json(body): Json<AlbumIdBody>) -> impl IntoResponse {
+async fn sync_pull_handler(Json(body): Json<AlbumIdBody>) -> Response {
     let config = load_config();
+    if !body.force {
+        if let Ok(Some(comparison)) =
+            check_safe_one_way_sync(&config, &body.album_id, SyncDirection::Pull).await
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "Album has conflicts, deletions, or local changes. Use Compare & Resolve to choose which versions to keep.",
+                    "code": "sync_conflict",
+                    "comparison": comparison
+                })),
+            )
+                .into_response();
+        }
+    }
     let res = run_album_sync(&config, &body.album_id, SyncDirection::Pull).await;
-    invalidate_nas_scan_cache();
+    invalidate_cloud_scan_cache();
     emit_library_changed("sync_pull", Some(res.album_id.clone()));
-    Json(res)
+    Json(res).into_response()
 }
 
 async fn sync_offload_handler(Json(body): Json<AlbumIdBody>) -> impl IntoResponse {
     let config = load_config();
-    let res = offload_album_from_mac(&config, &body.album_id).await;
-    invalidate_nas_scan_cache();
+    let res = offload_album_from_local(&config, &body.album_id).await;
+    invalidate_cloud_scan_cache();
     emit_library_changed("sync_offload", Some(res.album_id.clone()));
     Json(res)
 }
@@ -794,11 +937,11 @@ async fn publish_rule_handler(
 async fn publish_run_handler(AxumPath(album_id): AxumPath<String>) -> Response {
     let config = load_config();
     let decoded = decode_param(&album_id);
-    if parse_and_validate_album_id(&decoded).is_err() {
+    if validate_album_id(&decoded).is_err() {
         return err_json(StatusCode::BAD_REQUEST, "Invalid album ID");
     }
     let res = publish_album(&config, &decoded).await;
-    invalidate_nas_scan_cache();
+    invalidate_cloud_scan_cache();
     emit_library_changed("publish_completed", Some(res.album_id.clone()));
     Json(res).into_response()
 }
@@ -818,7 +961,7 @@ async fn publish_unpublish_handler(
     let delete_remote = body.and_then(|b| b.delete_remote).unwrap_or(true);
     match unpublish_album(&config, &decoded, delete_remote).await {
         Ok((ok, id, message)) => {
-            invalidate_nas_scan_cache();
+            invalidate_cloud_scan_cache();
             emit_library_changed("unpublished", Some(id.clone()));
             Json(json!({ "ok": ok, "albumId": id, "message": message })).into_response()
         }
@@ -829,7 +972,7 @@ async fn publish_unpublish_handler(
 async fn publish_run_all_handler() -> impl IntoResponse {
     let config = load_config();
     let jobs = publish_all_pending(&config).await;
-    invalidate_nas_scan_cache();
+    invalidate_cloud_scan_cache();
     emit_library_changed("publish_all_completed", None);
     Json(json!({ "jobs": jobs }))
 }
@@ -911,7 +1054,8 @@ pub fn build_router() -> Router {
         .route("/api/health", get(health))
         .route("/api/jobs/{jobId}/cancel", post(cancel_job_handler))
         .route("/api/config", get(get_config_handler).put(put_config_handler))
-        .route("/api/nas/test", post(nas_test_handler))
+        .route("/api/editors/detect", get(detect_editors_handler))
+        .route("/api/cloud/test", post(cloud_test_handler))
         .route("/api/sandbox/status", get(sandbox_status_handler))
         .route("/api/sandbox/init", post(sandbox_init_handler))
         .route(
@@ -952,6 +1096,13 @@ pub fn build_router() -> Router {
         .route("/api/ingest/run", post(run_ingest_handler))
         .route("/api/sync/jobs", get(sync_jobs_handler))
         .route("/api/sync/diff", post(sync_diff_handler))
+        .route("/api/sync/compare", post(sync_compare_handler))
+        .route("/api/sync/inspect", post(sync_inspect_handler))
+        .route(
+            "/api/sync/compare-preview/{albumId}/{side}/{relativePath}",
+            get(sync_compare_preview_handler),
+        )
+        .route("/api/sync/resolve", post(sync_resolve_handler))
         .route("/api/sync/push", post(sync_push_handler))
         .route("/api/sync/pull", post(sync_pull_handler))
         .route("/api/sync/offload", post(sync_offload_handler))

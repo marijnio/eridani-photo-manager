@@ -6,7 +6,6 @@ import {
   AppConfig,
   IngestDevice,
   LiveJobState,
-  PhotoCategory,
   PhotoRatingPatch,
   PhotoUnit,
   PublishOverview,
@@ -21,6 +20,7 @@ import { IngestView } from './components/IngestView';
 import { SyncView } from './components/SyncView';
 import { PublishView } from './components/PublishView';
 import { SettingsView } from './components/SettingsView';
+import { SyncCompareModal } from './components/SyncCompareModal';
 import { LiveJobBar } from './components/LiveJobBar';
 
 interface ToastState {
@@ -37,14 +37,15 @@ export function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [sandbox, setSandbox] = useState<SandboxStatus | null>(null);
   const [albums, setAlbums] = useState<AlbumSummary[]>([]);
-  const [nasReachable, setNasReachable] = useState(false);
-  const [nasError, setNasError] = useState<string | undefined>();
+  const [cloudReachable, setCloudReachable] = useState(false);
+  const [cloudError, setCloudError] = useState<string | undefined>();
   const [devices, setDevices] = useState<IngestDevice[]>([]);
   const [publishOverview, setPublishOverview] = useState<PublishOverview | null>(null);
 
-  const [selectedCategory, setSelectedCategory] = useState<PhotoCategory | 'all'>('all');
+  const [selectedRootId, setSelectedRootId] = useState<string | 'all'>('all');
   const [selectedYear, setSelectedYear] = useState<string | 'all'>('all');
   const [activeAlbum, setActiveAlbum] = useState<AlbumDetail | null>(null);
+  const [compareTarget, setCompareTarget] = useState<{ albumId: string; title?: string } | null>(null);
   const [liveJobs, setLiveJobs] = useState<LiveJobState[]>([]);
 
   const [loading, setLoading] = useState(true);
@@ -84,8 +85,8 @@ export function App() {
         setConfig(cfgRes.config);
         setSandbox(cfgRes.sandbox);
         setAlbums(albRes.albums);
-        setNasReachable(albRes.nasReachable);
-        setNasError(albRes.nasError);
+        setCloudReachable(albRes.cloudReachable);
+        setCloudError(albRes.cloudError);
         setDevices(devRes.devices);
         if (pubRes) setPublishOverview(pubRes);
       } catch (err) {
@@ -117,8 +118,8 @@ export function App() {
             api.getPublishStatus().catch(() => null),
           ]);
           setAlbums(albRes.albums);
-          setNasReachable(albRes.nasReachable);
-          setNasError(albRes.nasError);
+          setCloudReachable(albRes.cloudReachable);
+          setCloudError(albRes.cloudError);
           if (pubRes) setPublishOverview(pubRes);
           const currentOpen = activeAlbumIdRef.current;
           if (currentOpen && (!albumId || albumId === currentOpen)) {
@@ -369,7 +370,7 @@ export function App() {
       setActiveAlbum(null);
       await refreshAll(true);
       setActiveTab('albums');
-      notify('Local Sandbox initialized with sample albums, RapidRAW sidecars, and SD card.', 'success');
+      notify('Local Sandbox initialized with sample roots, multi-editor sidecars, and SD card.', 'success');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Sandbox creation failed', 'error');
     } finally {
@@ -496,7 +497,7 @@ export function App() {
 
   const handleOpenExternal = async (
     albumId: string,
-    action: 'rapidraw' | 'finder',
+    action: 'editor' | 'file_manager',
     filename?: string,
   ) => {
     try {
@@ -507,18 +508,25 @@ export function App() {
     }
   };
 
+  const cloudLabel = config?.cloudLabel?.trim() || 'Cloud Storage';
+  const publishLabel = config?.publishLabel?.trim() || 'Published Gallery';
+
   const pageMeta = (() => {
     if (activeTab === 'albums' && activeAlbum) {
       return {
         title: activeAlbum.title,
-        subtitle: `${activeAlbum.category} · ${activeAlbum.year}`,
+        subtitle: `${activeAlbum.rootLabel}${activeAlbum.year ? ` · ${activeAlbum.year}` : ''}`,
       };
     }
     if (activeTab === 'albums') {
+      const activeRoot =
+        selectedRootId === 'all'
+          ? null
+          : config?.roots.find((r) => r.id === selectedRootId);
       const scope =
-        selectedCategory === 'all'
+        selectedRootId === 'all'
           ? 'All Archive Roots'
-          : `${selectedCategory} Archive`;
+          : `${activeRoot?.label ?? selectedRootId} Archive`;
       return {
         title: 'Photo Archive',
         subtitle: `${scope}${selectedYear !== 'all' ? ` · ${selectedYear}` : ''}`,
@@ -527,24 +535,24 @@ export function App() {
     if (activeTab === 'ingest') {
       return {
         title: 'Camera Ingest',
-        subtitle: 'Copy RAW + JPEG pairs from connected SD cards to your Mac workspace',
+        subtitle: 'Copy RAW + JPEG pairs from connected cameras or SD cards to your local workspace',
       };
     }
     if (activeTab === 'sync') {
       return {
-        title: 'Synology NAS Sync',
-        subtitle: 'Inspect rsync diffs, push edits, pull archived shoots, and safely offload from Mac',
+        title: cloudLabel,
+        subtitle: 'Inspect diffs, sync edits, pull archived shoots, and safely offload local copies',
       };
     }
     if (activeTab === 'publish') {
       return {
-        title: 'Publish to Synology Photos',
-        subtitle: 'One-way web JPEG export via RapidRAW CLI with automatic stale-edit detection',
+        title: 'Publish Gallery',
+        subtitle: 'One-way web JPEG export with automatic stale-edit detection',
       };
     }
     return {
       title: 'Settings',
-      subtitle: 'Configure local archive paths, Synology SSH + rsync, and RapidRAW',
+      subtitle: 'Configure local workspace, cloud storage, published gallery, and editor',
     };
   })();
 
@@ -564,9 +572,9 @@ export function App() {
         albums={albums}
         devices={devices}
         publishPendingCount={publishPendingCount}
-        selectedCategory={selectedCategory}
-        onSelectCategory={(cat) => {
-          setSelectedCategory(cat);
+        selectedRootId={selectedRootId}
+        onSelectRoot={(rootId) => {
+          setSelectedRootId(rootId);
           setActiveAlbum(null);
         }}
         selectedYear={selectedYear}
@@ -574,7 +582,8 @@ export function App() {
           setSelectedYear(y);
           setActiveAlbum(null);
         }}
-        nasReachable={nasReachable}
+        cloudReachable={cloudReachable}
+        cloudLabel={cloudLabel}
         config={config}
       />
 
@@ -610,7 +619,7 @@ export function App() {
           {loading ? (
             <div className="empty-state">
               <h2>Scanning archive...</h2>
-              <p>Reading local folders and checking Synology NAS status.</p>
+              <p>Reading local folders and checking cloud storage status.</p>
             </div>
           ) : activeTab === 'albums' ? (
             activeAlbum ? (
@@ -618,11 +627,12 @@ export function App() {
                 album={activeAlbum}
                 scrollContainerRef={scrollBodyRef}
                 onBack={() => setActiveAlbum(null)}
-                onOpenRapidRaw={(id, file) => handleOpenExternal(id, 'rapidraw', file)}
-                onRevealFinder={(id, file) => handleOpenExternal(id, 'finder', file)}
+                onOpenEditor={(id, file) => handleOpenExternal(id, 'editor', file)}
+                onRevealFileManager={(id, file) => handleOpenExternal(id, 'file_manager', file)}
                 onPushAlbum={handlePushAlbum}
                 onPullAlbum={handlePullAlbum}
                 onOffloadAlbum={handleOffloadAlbum}
+                onCompareAlbum={(id, title) => setCompareTarget({ albumId: id, title })}
                 onRatePhoto={handleRatePhoto}
                 onRenderEditedPreviews={handleRenderEditedPreviews}
                 onEditedPreviewCached={handleMarkPhotoPreviewCached}
@@ -631,7 +641,7 @@ export function App() {
             ) : (
               <AlbumGrid
                 albums={albums}
-                selectedCategory={selectedCategory}
+                selectedRootId={selectedRootId}
                 selectedYear={selectedYear}
                 onOpenAlbum={openAlbum}
                 onLaunchSandbox={handleLaunchSandbox}
@@ -641,6 +651,7 @@ export function App() {
             )
           ) : activeTab === 'ingest' ? (
             <IngestView
+              config={config}
               devices={devices}
               onRefreshDevices={async () => {
                 const res = await api.listDevices();
@@ -655,14 +666,16 @@ export function App() {
           ) : activeTab === 'sync' ? (
             <SyncView
               albums={albums}
-              nasReachable={nasReachable}
-              nasError={nasError}
+              cloudReachable={cloudReachable}
+              cloudError={cloudError}
+              cloudLabel={cloudLabel}
               liveJobs={liveJobs}
               onCancelJob={handleCancelJob}
               onRefresh={() => refreshAll(true)}
               onPushAlbum={handlePushAlbum}
               onPullAlbum={handlePullAlbum}
               onOffloadAlbum={handleOffloadAlbum}
+              onCompareAlbum={(id, title) => setCompareTarget({ albumId: id, title })}
               onOpenAlbum={openAlbum}
               busyAction={busyAction}
               onNotify={notify}
@@ -670,6 +683,7 @@ export function App() {
           ) : activeTab === 'publish' ? (
             <PublishView
               overview={publishOverview}
+              publishLabel={publishLabel}
               onRefresh={() => refreshAll(true)}
               onOpenAlbum={openAlbum}
               onGoSettings={() => setActiveTab('settings')}
@@ -690,6 +704,23 @@ export function App() {
           )}
         </div>
       </main>
+
+      {compareTarget && (
+        <SyncCompareModal
+          albumId={compareTarget.albumId}
+          albumTitle={compareTarget.title}
+          cloudLabel={cloudLabel}
+          onClose={() => setCompareTarget(null)}
+          onResolved={async () => {
+            await refreshAll(true);
+            if (activeAlbumIdRef.current === compareTarget.albumId) {
+              const updated = await api.getAlbum(compareTarget.albumId).catch(() => null);
+              if (updated) setActiveAlbum(updated);
+            }
+          }}
+          onNotify={notify}
+        />
+      )}
 
       {toast && (
         <div className={`toast ${toast.kind}`} role="status">

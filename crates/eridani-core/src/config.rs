@@ -1,6 +1,16 @@
-use crate::models::{AppConfig, AppConfigPatch, NasMode, PhotoCategory, PHOTO_CATEGORIES};
+use crate::editors::default_editor_config;
+use crate::models::{AppConfig, AppConfigPatch, CloudMode, LibraryRoot};
 use anyhow::{bail, Result};
+use regex::Regex;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub const MAX_ALBUM_DEPTH: usize = 6;
+
+pub fn effective_publish_mode(cfg: &AppConfig) -> CloudMode {
+    cfg.publish_mode.unwrap_or(cfg.cloud_mode)
+}
 
 pub fn get_eridani_home() -> PathBuf {
     if let Ok(custom) = std::env::var("ERIDANI_HOME") {
@@ -37,14 +47,31 @@ pub fn get_publish_staging_dir() -> PathBuf {
     get_cache_dir().join("publish-staging")
 }
 
-pub fn default_rapidraw_app_path() -> String {
-    if cfg!(target_os = "macos") {
-        "/Applications/RapidRAW.app".to_string()
-    } else if cfg!(target_os = "windows") {
-        r"C:\Program Files\RapidRAW\RapidRAW.exe".to_string()
-    } else {
-        "RapidRAW".to_string()
-    }
+pub fn get_sync_state_db_path() -> PathBuf {
+    get_eridani_home().join("sync-state.redb")
+}
+
+pub fn get_compare_staging_dir() -> PathBuf {
+    get_cache_dir().join("compare-staging")
+}
+
+pub fn default_roots() -> Vec<LibraryRoot> {
+    vec![
+        LibraryRoot {
+            id: "library".to_string(),
+            path: "Library".to_string(),
+            label: "Library".to_string(),
+            icon: "camera".to_string(),
+            publish_by_default: true,
+        },
+        LibraryRoot {
+            id: "private".to_string(),
+            path: "Private".to_string(),
+            label: "Private".to_string(),
+            icon: "briefcase".to_string(),
+            publish_by_default: false,
+        },
+    ]
 }
 
 pub fn default_config() -> AppConfig {
@@ -55,24 +82,28 @@ pub fn default_config() -> AppConfig {
             .join("EridaniArchive")
             .to_string_lossy()
             .into_owned(),
-        nas_mode: NasMode::Ssh,
-        nas_local_path: String::new(),
-        nas_ssh_host: String::new(),
-        nas_ssh_port: 22,
-        nas_ssh_user: String::new(),
-        nas_ssh_key_path: home
+        cloud_mode: CloudMode::Ssh,
+        cloud_label: "Cloud Storage".to_string(),
+        cloud_local_path: String::new(),
+        cloud_ssh_host: String::new(),
+        cloud_ssh_port: 22,
+        cloud_ssh_user: String::new(),
+        cloud_ssh_key_path: home
             .join(".ssh")
             .join("id_ed25519")
             .to_string_lossy()
             .into_owned(),
-        nas_remote_path: "/volume1/PhotoArchive".to_string(),
-        synology_photos_remote_path: "/volume1/photo/Published".to_string(),
-        synology_photos_local_path: String::new(),
+        cloud_remote_path: String::new(),
+        publish_label: "Published Gallery".to_string(),
+        publish_mode: None,
+        publish_remote_path: String::new(),
+        publish_local_path: String::new(),
         publish_max_edge_px: 2560,
         publish_jpeg_quality: 85,
         extra_device_paths: Vec::new(),
-        rapid_raw_app_path: default_rapidraw_app_path(),
-        categories: PHOTO_CATEGORIES.to_vec(),
+        editor: default_editor_config(),
+        roots: default_roots(),
+        ingest_folder_template: "{year}/{dateCompact} {title}".to_string(),
         sandbox_active: false,
     }
 }
@@ -96,9 +127,11 @@ pub fn expand_tilde(input: &str) -> String {
 
 fn expand_config_paths(mut cfg: AppConfig) -> AppConfig {
     cfg.local_root = expand_tilde(&cfg.local_root);
-    cfg.nas_local_path = expand_tilde(&cfg.nas_local_path);
-    cfg.synology_photos_local_path = expand_tilde(&cfg.synology_photos_local_path);
-    cfg.nas_ssh_key_path = expand_tilde(&cfg.nas_ssh_key_path);
+    cfg.cloud_local_path = expand_tilde(&cfg.cloud_local_path);
+    cfg.publish_local_path = expand_tilde(&cfg.publish_local_path);
+    cfg.cloud_ssh_key_path = expand_tilde(&cfg.cloud_ssh_key_path);
+    cfg.editor.app_path = expand_tilde(&cfg.editor.app_path);
+    cfg.editor.cli_path = cfg.editor.cli_path.map(|p| expand_tilde(&p));
     cfg.extra_device_paths = cfg
         .extra_device_paths
         .into_iter()
@@ -107,12 +140,80 @@ fn expand_config_paths(mut cfg: AppConfig) -> AppConfig {
     cfg
 }
 
+pub fn is_valid_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.starts_with('.')
+        && seg != "@eaDir"
+        && !seg.contains('\0')
+        && !seg.contains('/')
+        && !seg.contains('\\')
+}
+
+pub fn is_four_digit_year(seg: &str) -> bool {
+    if seg.len() != 4 || !seg.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    matches!(seg.parse::<u16>(), Ok(1900..=2199))
+}
+
+fn is_valid_root_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+pub fn validate_roots(roots: &[LibraryRoot]) -> Result<()> {
+    if roots.is_empty() {
+        bail!("roots must contain at least one library root");
+    }
+    let mut seen_ids = HashSet::new();
+    for root in roots {
+        if !is_valid_root_id(&root.id) {
+            bail!(
+                "Invalid library root id \"{}\": use letters, digits, '-' or '_'",
+                root.id
+            );
+        }
+        if !seen_ids.insert(root.id.as_str()) {
+            bail!("Duplicate library root id \"{}\"", root.id);
+        }
+        if root.label.trim().is_empty() {
+            bail!("Library root \"{}\" label cannot be empty", root.id);
+        }
+    }
+
+    if roots.len() == 1 && roots[0].path.trim().is_empty() {
+        return Ok(());
+    }
+
+    let mut seen_paths = HashSet::new();
+    for root in roots {
+        let p = root.path.trim();
+        if p.is_empty() {
+            bail!("In multi-root mode, every library root must specify a non-empty folder path");
+        }
+        if !is_valid_segment(p) {
+            bail!(
+                "Invalid library root path \"{}\": must be a single safe folder name",
+                p
+            );
+        }
+        if !seen_paths.insert(p) {
+            bail!("Duplicate library root path \"{}\"", p);
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_config(cfg: &AppConfig) -> Result<()> {
     if cfg.local_root.trim().is_empty() {
         bail!("localRoot cannot be empty");
     }
-    if cfg.nas_ssh_port == 0 {
-        bail!("nasSshPort must be between 1 and 65535");
+    if cfg.cloud_ssh_port == 0 {
+        bail!("cloudSshPort must be between 1 and 65535");
     }
     if cfg.publish_max_edge_px > 12000 {
         bail!("publishMaxEdgePx must be between 0 and 12000");
@@ -120,18 +221,15 @@ pub fn validate_config(cfg: &AppConfig) -> Result<()> {
     if !(60..=100).contains(&cfg.publish_jpeg_quality) {
         bail!("publishJpegQuality must be between 60 and 100");
     }
-    if cfg.categories.is_empty() {
-        bail!("categories must contain at least one root category");
+    if cfg.editor.name.trim().is_empty() {
+        bail!("editor.name cannot be empty");
     }
+    validate_roots(&cfg.roots)?;
     Ok(())
 }
 
-pub fn load_config() -> AppConfig {
-    let path = get_config_path();
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return default_config();
-    };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+pub fn parse_config_str(raw: &str) -> AppConfig {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
         return default_config();
     };
     let mut base = match serde_json::to_value(default_config()) {
@@ -149,37 +247,64 @@ pub fn load_config() -> AppConfig {
     }
 }
 
+pub fn load_config() -> AppConfig {
+    let path = get_config_path();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return default_config();
+    };
+    parse_config_str(&raw)
+}
+
 pub fn save_config(patch: AppConfigPatch) -> Result<AppConfig> {
     let mut current = load_config();
     if let Some(v) = patch.local_root {
         current.local_root = v;
     }
-    if let Some(v) = patch.nas_mode {
-        current.nas_mode = v;
+    if let Some(v) = patch.cloud_mode {
+        current.cloud_mode = v;
     }
-    if let Some(v) = patch.nas_local_path {
-        current.nas_local_path = v;
+    if let Some(v) = patch.cloud_label {
+        let trimmed = v.trim();
+        current.cloud_label = if trimmed.is_empty() {
+            "Cloud Storage".to_string()
+        } else {
+            trimmed.to_string()
+        };
     }
-    if let Some(v) = patch.nas_ssh_host {
-        current.nas_ssh_host = v;
+    if let Some(v) = patch.cloud_local_path {
+        current.cloud_local_path = v;
     }
-    if let Some(v) = patch.nas_ssh_port {
-        current.nas_ssh_port = v;
+    if let Some(v) = patch.cloud_ssh_host {
+        current.cloud_ssh_host = v;
     }
-    if let Some(v) = patch.nas_ssh_user {
-        current.nas_ssh_user = v;
+    if let Some(v) = patch.cloud_ssh_port {
+        current.cloud_ssh_port = v;
     }
-    if let Some(v) = patch.nas_ssh_key_path {
-        current.nas_ssh_key_path = v;
+    if let Some(v) = patch.cloud_ssh_user {
+        current.cloud_ssh_user = v;
     }
-    if let Some(v) = patch.nas_remote_path {
-        current.nas_remote_path = v;
+    if let Some(v) = patch.cloud_ssh_key_path {
+        current.cloud_ssh_key_path = v;
     }
-    if let Some(v) = patch.synology_photos_remote_path {
-        current.synology_photos_remote_path = v;
+    if let Some(v) = patch.cloud_remote_path {
+        current.cloud_remote_path = v;
     }
-    if let Some(v) = patch.synology_photos_local_path {
-        current.synology_photos_local_path = v;
+    if let Some(v) = patch.publish_label {
+        let trimmed = v.trim();
+        current.publish_label = if trimmed.is_empty() {
+            "Published Gallery".to_string()
+        } else {
+            trimmed.to_string()
+        };
+    }
+    if let Some(v) = patch.publish_mode {
+        current.publish_mode = Some(v);
+    }
+    if let Some(v) = patch.publish_remote_path {
+        current.publish_remote_path = v;
+    }
+    if let Some(v) = patch.publish_local_path {
+        current.publish_local_path = v;
     }
     if let Some(v) = patch.publish_max_edge_px {
         current.publish_max_edge_px = v;
@@ -190,11 +315,19 @@ pub fn save_config(patch: AppConfigPatch) -> Result<AppConfig> {
     if let Some(v) = patch.extra_device_paths {
         current.extra_device_paths = v;
     }
-    if let Some(v) = patch.rapid_raw_app_path {
-        current.rapid_raw_app_path = v;
+    if let Some(v) = patch.editor {
+        current.editor = v;
     }
-    if let Some(v) = patch.categories {
-        current.categories = v;
+    if let Some(v) = patch.roots {
+        current.roots = v;
+    }
+    if let Some(v) = patch.ingest_folder_template {
+        let trimmed = v.trim();
+        current.ingest_folder_template = if trimmed.is_empty() {
+            "{year}/{dateCompact} {title}".to_string()
+        } else {
+            trimmed.to_string()
+        };
     }
     if let Some(v) = patch.sandbox_active {
         current.sandbox_active = v;
@@ -209,59 +342,115 @@ pub fn save_config(patch: AppConfigPatch) -> Result<AppConfig> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedAlbumId {
-    pub category: PhotoCategory,
-    pub year: String,
+pub struct NormalizedAlbumId {
+    pub segments: Vec<String>,
     pub folder_name: String,
+    pub year: Option<String>,
     pub normalized_id: String,
 }
 
-pub fn parse_and_validate_album_id(album_id: &str) -> Result<ParsedAlbumId> {
+pub fn infer_year_from_segments(segments: &[String]) -> Option<String> {
+    if segments.is_empty() {
+        return None;
+    }
+    // Prefer the parent directory immediately above the album folder if it's a 4-digit year.
+    if segments.len() >= 2 && is_four_digit_year(&segments[segments.len() - 2]) {
+        return Some(segments[segments.len() - 2].clone());
+    }
+    // Next check any ancestor segment (from deepest upward) that is a 4-digit year.
+    for seg in segments[..segments.len() - 1].iter().rev() {
+        if is_four_digit_year(seg) {
+            return Some(seg.clone());
+        }
+    }
+    // Finally check if the folder name itself begins with YYYY-MM-DD or YYYYMMDD.
+    static DATE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let re = DATE_PREFIX_RE.get_or_init(|| Regex::new(r"^(\d{4})-?\d{2}-?\d{2}(?:[\s_-]|$)").unwrap());
+    let folder = &segments[segments.len() - 1];
+    if let Some(cap) = re.captures(folder) {
+        if is_four_digit_year(&cap[1]) {
+            return Some(cap[1].to_string());
+        }
+    }
+    if is_four_digit_year(folder) {
+        return Some(folder.clone());
+    }
+    None
+}
+
+pub fn validate_album_id(album_id: &str) -> Result<NormalizedAlbumId> {
     let cleaned = album_id.replace('\\', "/");
     let trimmed = cleaned.trim_matches('/');
+    if trimmed.is_empty() {
+        bail!("Album ID cannot be empty");
+    }
     let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.len() != 3 {
+    if parts.len() > MAX_ALBUM_DEPTH {
         bail!(
-            "Invalid album ID \"{}\": expected Category/Year/AlbumName",
-            album_id
+            "Invalid album ID \"{}\": maximum folder depth is {}",
+            album_id,
+            MAX_ALBUM_DEPTH
         );
     }
-    let category_raw = parts[0];
-    let year = parts[1];
-    let folder_name = parts[2];
-
-    let Some(category) = PhotoCategory::from_str_exact(category_raw) else {
-        bail!("Invalid category \"{}\"", category_raw);
-    };
-    if year.len() != 4 || !year.chars().all(|c| c.is_ascii_digit()) {
-        bail!("Invalid year \"{}\"", year);
+    for part in &parts {
+        if !is_valid_segment(part) {
+            bail!("Invalid album path segment \"{}\" in \"{}\"", part, album_id);
+        }
     }
-    if folder_name.is_empty()
-        || folder_name == "."
-        || folder_name == ".."
-        || folder_name.contains('\0')
-        || folder_name.contains('/')
-        || folder_name.contains('\\')
-    {
-        bail!("Invalid album folder name \"{}\"", folder_name);
-    }
-
-    Ok(ParsedAlbumId {
-        category,
-        year: year.to_string(),
-        folder_name: folder_name.to_string(),
-        normalized_id: format!("{}/{}/{}", category.as_str(), year, folder_name),
+    let segments: Vec<String> = parts.into_iter().map(|s| s.to_string()).collect();
+    let folder_name = segments.last().cloned().unwrap_or_default();
+    let year = infer_year_from_segments(&segments);
+    let normalized_id = segments.join("/");
+    Ok(NormalizedAlbumId {
+        segments,
+        folder_name,
+        year,
+        normalized_id,
     })
 }
 
+pub fn is_single_root_mode(roots: &[LibraryRoot]) -> bool {
+    roots.len() == 1 && roots[0].path.trim().is_empty()
+}
+
+pub fn match_album_root<'a>(roots: &'a [LibraryRoot], album_id: &str) -> Option<&'a LibraryRoot> {
+    if is_single_root_mode(roots) {
+        return Some(&roots[0]);
+    }
+    let cleaned = album_id.replace('\\', "/");
+    let first = cleaned
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("");
+    roots.iter().find(|r| r.path == first)
+}
+
+pub fn build_album_id_in_root(
+    root: &LibraryRoot,
+    relative_path: &str,
+) -> Result<NormalizedAlbumId> {
+    let rel_clean = relative_path.replace('\\', "/");
+    let rel_trimmed = rel_clean.trim_matches('/');
+    if rel_trimmed.is_empty() {
+        bail!("Relative album path cannot be empty");
+    }
+    let combined = if root.path.trim().is_empty() {
+        rel_trimmed.to_string()
+    } else {
+        format!("{}/{}", root.path.trim_matches('/'), rel_trimmed)
+    };
+    validate_album_id(&combined)
+}
+
 pub fn resolve_album_path(root_dir: &Path, album_id: &str) -> Result<PathBuf> {
-    let parsed = parse_and_validate_album_id(album_id)?;
+    let parsed = validate_album_id(album_id)?;
     let abs_root = std::path::absolute(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
-    let target = abs_root
-        .join(parsed.category.as_str())
-        .join(&parsed.year)
-        .join(&parsed.folder_name);
-    if !target.starts_with(&abs_root) {
+    let mut target = abs_root.clone();
+    for seg in &parsed.segments {
+        target.push(seg);
+    }
+    if !target.starts_with(&abs_root) || target == abs_root {
         bail!("Path traversal rejected");
     }
     Ok(target)
@@ -296,17 +485,103 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_album_ids_and_rejects_traversal() {
-        let ok = parse_and_validate_album_id("Personal/2026/20260821 Tschengla").unwrap();
-        assert_eq!(ok.category, PhotoCategory::Personal);
-        assert_eq!(ok.year, "2026");
-        assert_eq!(ok.folder_name, "20260821 Tschengla");
-        assert_eq!(ok.normalized_id, "Personal/2026/20260821 Tschengla");
+    fn validates_flexible_album_ids_and_rejects_traversal() {
+        let one = validate_album_id("Flat Album").unwrap();
+        assert_eq!(one.normalized_id, "Flat Album");
+        assert_eq!(one.folder_name, "Flat Album");
+        assert_eq!(one.year, None);
 
-        assert!(parse_and_validate_album_id("Personal/2026/..").is_err());
-        assert!(parse_and_validate_album_id("InvalidRoot/2026/Test").is_err());
-        assert!(parse_and_validate_album_id("Work/26/ShortYear").is_err());
-        assert!(parse_and_validate_album_id("Work/2026/a/b").is_err());
+        let two = validate_album_id("Film/Portra 400 City Walk").unwrap();
+        assert_eq!(two.normalized_id, "Film/Portra 400 City Walk");
+        assert_eq!(two.year, None);
+
+        let three = validate_album_id("Personal/2026/20260821 Mountain Ridge").unwrap();
+        assert_eq!(three.year.as_deref(), Some("2026"));
+        assert_eq!(three.folder_name, "20260821 Mountain Ridge");
+
+        let four = validate_album_id("Projects/ClientA/20260904 Studio Session").unwrap();
+        assert_eq!(four.year.as_deref(), Some("2026"));
+        assert_eq!(four.folder_name, "20260904 Studio Session");
+
+        assert!(validate_album_id("").is_err());
+        assert!(validate_album_id("Personal/2026/..").is_err());
+        assert!(validate_album_id("Personal/.hidden/Album").is_err());
+        assert!(validate_album_id("a/b/c/d/e/f/g").is_err());
+        assert!(validate_album_id("Personal/@eaDir/Album").is_err());
+    }
+
+    #[test]
+    fn matches_single_and_multi_roots() {
+        let multi = vec![
+            LibraryRoot {
+                id: "personal".into(),
+                path: "Personal".into(),
+                label: "Personal".into(),
+                icon: "user".into(),
+                publish_by_default: true,
+            },
+            LibraryRoot {
+                id: "projects".into(),
+                path: "Projects".into(),
+                label: "Projects".into(),
+                icon: "briefcase".into(),
+                publish_by_default: false,
+            },
+        ];
+        assert_eq!(
+            match_album_root(&multi, "Projects/ClientA/Shoot").unwrap().id,
+            "projects"
+        );
+        assert!(match_album_root(&multi, "Unknown/Shoot").is_none());
+
+        let single = vec![LibraryRoot {
+            id: "default".into(),
+            path: "".into(),
+            label: "Archive".into(),
+            icon: "camera".into(),
+            publish_by_default: true,
+        }];
+        assert!(is_single_root_mode(&single));
+        assert_eq!(
+            match_album_root(&single, "2026/Any Shoot").unwrap().id,
+            "default"
+        );
+        assert_eq!(
+            build_album_id_in_root(&single[0], "2026/My Trip")
+                .unwrap()
+                .normalized_id,
+            "2026/My Trip"
+        );
+    }
+
+    #[test]
+    fn validates_roots_constraints() {
+        assert!(validate_roots(&[]).is_err());
+        assert!(validate_roots(&[
+            LibraryRoot {
+                id: "a".into(),
+                path: "".into(),
+                label: "A".into(),
+                icon: "camera".into(),
+                publish_by_default: true,
+            },
+            LibraryRoot {
+                id: "b".into(),
+                path: "B".into(),
+                label: "B".into(),
+                icon: "folder".into(),
+                publish_by_default: true,
+            },
+        ])
+        .is_err());
+        assert!(validate_roots(&[LibraryRoot {
+            id: "bad".into(),
+            path: "a/b".into(),
+            label: "Bad".into(),
+            icon: "folder".into(),
+            publish_by_default: true,
+        }])
+        .is_err());
     }
 
     #[test]

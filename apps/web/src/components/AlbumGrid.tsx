@@ -1,12 +1,12 @@
 import { useMemo, useState } from 'react';
 import { Folder, HardDrive, Search, Sparkles, Sliders } from 'lucide-react';
-import { AlbumSummary, AlbumSyncStatus, PhotoCategory } from '@eridani/shared';
+import { AlbumSummary, AlbumSyncStatus } from '@eridani/shared';
 import { resolveMediaUrl } from '../api/client';
 import { formatBytes, statusLabel } from '../utils/format';
 
 interface AlbumGridProps {
   albums: AlbumSummary[];
-  selectedCategory: PhotoCategory | 'all';
+  selectedRootId: string | 'all';
   selectedYear: string | 'all';
   onOpenAlbum: (albumId: string) => void;
   onLaunchSandbox: () => void;
@@ -14,11 +14,11 @@ interface AlbumGridProps {
   launchingSandbox: boolean;
 }
 
-type StatusFilter = 'all' | 'pending' | 'synced' | 'nas_only';
+type StatusFilter = 'all' | 'pending' | 'conflict' | 'synced' | 'cloud_only';
 
 export function AlbumGrid({
   albums,
-  selectedCategory,
+  selectedRootId,
   selectedYear,
   onOpenAlbum,
   onLaunchSandbox,
@@ -28,35 +28,45 @@ export function AlbumGrid({
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
 
+  const hasConflicts = albums.some((a) => a.syncStatus === 'conflict');
+
   const filtered = useMemo(() => {
     return albums.filter((album) => {
-      if (selectedCategory !== 'all' && album.category !== selectedCategory) return false;
+      if (selectedRootId !== 'all' && album.rootId !== selectedRootId) return false;
       if (selectedYear !== 'all' && album.year !== selectedYear) return false;
       if (statusFilter === 'pending') {
-        if (album.syncStatus !== 'local_only' && album.syncStatus !== 'out_of_sync') return false;
+        if (
+          album.syncStatus !== 'local_only' &&
+          album.syncStatus !== 'local_ahead' &&
+          album.syncStatus !== 'cloud_ahead' &&
+          album.syncStatus !== 'conflict'
+        )
+          return false;
+      } else if (statusFilter === 'conflict') {
+        if (album.syncStatus !== 'conflict') return false;
       } else if (statusFilter === 'synced') {
         if (album.syncStatus !== 'synced') return false;
-      } else if (statusFilter === 'nas_only') {
-        if (album.syncStatus !== 'nas_only') return false;
+      } else if (statusFilter === 'cloud_only') {
+        if (album.syncStatus !== 'cloud_only') return false;
       }
       if (query.trim()) {
         const q = query.trim().toLowerCase();
-        const hay = `${album.title} ${album.folderName} ${album.category} ${album.year}`.toLowerCase();
+        const hay = `${album.title} ${album.folderName} ${album.rootLabel} ${album.year ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [albums, selectedCategory, selectedYear, statusFilter, query]);
+  }, [albums, selectedRootId, selectedYear, statusFilter, query]);
 
   if (albums.length === 0) {
     return (
       <div className="empty-state">
         <h2>No photo albums found yet</h2>
         <p>
-          Eridani reads your real folder tree directly—no catalog import required. Point it at your
-          Mac workspace (<span className="mono">Work / Personal / Analog → YYYY → Album</span>) and
-          Synology NAS, or launch a self-contained local sandbox to try ingest, RapidRAW sidecars,
-          and rsync sync risk-free.
+          Eridani reads your real folder tree directly—no catalog import required. Configure your
+          library roots (single-root or multi-root, any folder depth) and cloud storage in Settings,
+          or launch a self-contained local sandbox to try ingest, multi-editor sidecars, and rsync
+          sync risk-free.
         </p>
         <div style={{ display: 'flex', gap: 10, marginTop: 6, flexWrap: 'wrap' }}>
           <button
@@ -70,7 +80,7 @@ export function AlbumGrid({
           </button>
           <button id="btn-configure-folders" className="btn" onClick={onGoSettings}>
             <Sliders size={15} />
-            Configure Mac &amp; Synology NAS
+            Configure Local &amp; Cloud
           </button>
         </div>
       </div>
@@ -97,8 +107,9 @@ export function AlbumGrid({
             [
               ['all', 'All'],
               ['pending', 'Needs Sync'],
+              ...(hasConflicts ? ([['conflict', 'Conflicts']] as [StatusFilter, string][]) : []),
               ['synced', 'Synced'],
-              ['nas_only', 'NAS Only'],
+              ['cloud_only', 'Cloud Only'],
             ] as [StatusFilter, string][]
           ).map(([key, label]) => (
             <button
@@ -127,7 +138,7 @@ export function AlbumGrid({
                 : thumbs.length === 2
                   ? 'thumbs-2'
                   : 'thumbs-1';
-            const displaySize = album.hasLocal ? album.localBytes : album.nasBytes;
+            const displaySize = album.hasLocal ? album.localBytes : album.cloudBytes;
 
             return (
               <button
@@ -142,10 +153,10 @@ export function AlbumGrid({
                     ))
                   ) : (
                     <div className="album-cover-empty">
-                      {album.syncStatus === 'nas_only' ? (
+                      {album.syncStatus === 'cloud_only' ? (
                         <>
                           <HardDrive size={22} />
-                          <span>Archived on NAS (pull to view)</span>
+                          <span>In cloud only (pull to view)</span>
                         </>
                       ) : (
                         <>
@@ -161,7 +172,7 @@ export function AlbumGrid({
                   <div className="album-card-top">
                     <div style={{ minWidth: 0 }}>
                       <div className="album-date">
-                        {album.datePrefix ?? album.year}
+                        {album.datePrefix ?? album.year ?? album.rootLabel}
                       </div>
                       <div className="album-title">{album.title}</div>
                     </div>
@@ -170,7 +181,7 @@ export function AlbumGrid({
 
                   <div className="album-meta-row">
                     <div className="meta-chips">
-                      <span className="cat-tag">{album.category}</span>
+                      <span className="cat-tag">{album.rootLabel}</span>
                       <span className="mono">
                         {album.localPhotoCount} shot{album.localPhotoCount === 1 ? '' : 's'}
                       </span>

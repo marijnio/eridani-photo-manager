@@ -1,13 +1,13 @@
 use crate::cache_db;
 use crate::config::{
-    get_thumbs_dir, parse_and_validate_album_id, resolve_album_path, resolve_safe_album_file,
+    get_thumbs_dir, resolve_album_path, resolve_safe_album_file, validate_album_id,
 };
 use crate::dng_preview::{extract_embedded_jpeg_from_raw, DEFAULT_MAX_BYTES_TO_SCAN};
+use crate::editors::{check_editor_cli, render_with_editor_cli, resolve_edit_source};
 use crate::events::{emit_library_changed, global_event_hub, JobLogEntry, ServerEvent};
 use crate::exif::{read_exif_orientation, read_exif_orientation_from_bytes};
-use crate::models::{AppConfig, NasMode, RenderAlbumPreviewsResult};
-use crate::rapidraw::{check_rapidraw_cli, render_with_rapidraw_cli};
-use crate::scanner::{get_album_detail, resolve_rapidraw_edit_source};
+use crate::models::{AppConfig, CloudMode, EditorConfig, EditorKind, RenderAlbumPreviewsResult};
+use crate::scanner::get_album_detail;
 use anyhow::{bail, Context, Result};
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, IntoImageView, ResizeOptions, Resizer};
@@ -353,34 +353,46 @@ fn sha256_prefix_32(input: &str) -> String {
     hex::encode(hasher.finalize())[..32].to_string()
 }
 
-pub fn compute_edited_pair_key(source_file_path: &Path, rrdata_file_path: &Path) -> Result<String> {
+pub fn compute_edited_pair_key(
+    editor_kind: EditorKind,
+    source_file_path: &Path,
+    sidecar_file_path: &Path,
+) -> Result<String> {
     let (src_len, src_mtime_ms) = file_sig_components(source_file_path)?;
-    let (rr_len, rr_mtime_ms) = file_sig_components(rrdata_file_path)?;
+    let (sc_len, sc_mtime_ms) = file_sig_components(sidecar_file_path)?;
     Ok(sha256_prefix_32(&format!(
-        "rapidraw-edit-v1|{}|{}|{}|{}|{}",
+        "editor-edit-v2|{:?}|{}|{}|{}|{}|{}",
+        editor_kind,
         source_file_path.to_string_lossy(),
         src_len,
         src_mtime_ms,
-        rr_len,
-        rr_mtime_ms
+        sc_len,
+        sc_mtime_ms
     )))
 }
 
 pub fn compute_edited_thumbnail_etag(
+    editor_kind: EditorKind,
     source_file_path: &Path,
-    rrdata_file_path: &Path,
+    sidecar_file_path: &Path,
     variant: ThumbnailVariant,
 ) -> Result<String> {
-    let pair_key = compute_edited_pair_key(source_file_path, rrdata_file_path)?;
+    let pair_key = compute_edited_pair_key(editor_kind, source_file_path, sidecar_file_path)?;
     Ok(sha256_prefix_32(&format!("{}|{}", pair_key, variant.as_str())))
 }
 
 pub fn is_edited_thumbnail_cached(
+    editor_kind: EditorKind,
     source_file_path: &Path,
-    rrdata_file_path: &Path,
+    sidecar_file_path: &Path,
     variant: ThumbnailVariant,
 ) -> bool {
-    let Ok(etag) = compute_edited_thumbnail_etag(source_file_path, rrdata_file_path, variant) else {
+    let Ok(etag) = compute_edited_thumbnail_etag(
+        editor_kind,
+        source_file_path,
+        sidecar_file_path,
+        variant,
+    ) else {
         return false;
     };
     get_thumbs_dir().join(format!("{}.webp", etag)).is_file()
@@ -442,7 +454,7 @@ pub fn encode_and_cache_edited_variants(
     )
 }
 
-fn rapidraw_preview_semaphore() -> &'static Arc<Semaphore> {
+fn editor_preview_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(2)))
 }
@@ -490,16 +502,16 @@ impl Drop for JobRegistrationGuard {
     }
 }
 
-/// Bounded-concurrency + singleflight RapidRAW edited preview generator.
-/// Keyed by `(source, .rrdata)` pair key so concurrent Grid + Preview requests
-/// share a single RapidRAW CLI invocation and write both WebP variants.
+/// Bounded-concurrency + singleflight edited preview generator.
+/// Keyed by `(editor_kind, source, sidecar)` so concurrent Grid + Preview requests
+/// share a single editor CLI invocation and write both WebP variants.
 pub async fn get_or_create_edited_thumbnail_dedup(
-    cli_path: String,
+    editor: EditorConfig,
     source_file_path: PathBuf,
-    rrdata_file_path: PathBuf,
+    sidecar_file_path: PathBuf,
     variant: ThumbnailVariant,
 ) -> Result<ThumbnailOutput> {
-    let pair_key = compute_edited_pair_key(&source_file_path, &rrdata_file_path)?;
+    let pair_key = compute_edited_pair_key(editor.kind, &source_file_path, &sidecar_file_path)?;
     let preview_etag = sha256_prefix_32(&format!("{}|{}", pair_key, ThumbnailVariant::Preview.as_str()));
     let grid_etag = sha256_prefix_32(&format!("{}|{}", pair_key, ThumbnailVariant::Grid.as_str()));
     let requested_etag = match variant {
@@ -545,7 +557,6 @@ pub async fn get_or_create_edited_thumbnail_dedup(
                 etag: requested_etag,
             });
         }
-        // Leader failed or didn't write cache; fall through to render directly.
     }
 
     let _guard = tx_opt.map(|tx| EditedInflightGuard {
@@ -553,9 +564,8 @@ pub async fn get_or_create_edited_thumbnail_dedup(
         tx,
     });
 
-    let _permit = rapidraw_preview_semaphore().acquire().await?;
+    let _permit = editor_preview_semaphore().acquire().await?;
 
-    // Re-check cache after acquiring semaphore in case another request just completed.
     let cached_clone = cached_path.clone();
     if let Ok(Ok(cached)) = tokio::task::spawn_blocking(move || std::fs::read(&cached_clone)).await {
         return Ok(ThumbnailOutput {
@@ -571,14 +581,21 @@ pub async fn get_or_create_edited_thumbnail_dedup(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_jpg = thumbs_dir.join(format!(
-        "rr-preview-{}-{}-{}.jpg",
+        "ed-preview-{}-{}-{}.jpg",
         pair_key,
         std::process::id(),
         stamp
     ));
     let tmp_guard = TempFileGuard(tmp_jpg);
 
-    render_with_rapidraw_cli(&cli_path, &source_file_path, &tmp_guard.0, 90).await?;
+    render_with_editor_cli(
+        &editor,
+        &source_file_path,
+        Some(&sidecar_file_path),
+        &tmp_guard.0,
+        90,
+    )
+    .await?;
 
     let tmp_read_path = tmp_guard.0.clone();
     let out = tokio::task::spawn_blocking(move || -> Result<ThumbnailOutput> {
@@ -590,16 +607,26 @@ pub async fn get_or_create_edited_thumbnail_dedup(
     Ok(out)
 }
 
-/// Batch-renders all uncached RapidRAW edited previews in an album using up to 2
+/// Batch-renders all uncached edited previews in an album using up to 2
 /// concurrent CLI workers, streaming progress/cancellation via the global SSE hub.
 pub async fn render_album_edited_previews(
     config: &AppConfig,
     album_id: &str,
 ) -> Result<RenderAlbumPreviewsResult> {
-    let parsed = parse_and_validate_album_id(album_id)?;
-    let cli = check_rapidraw_cli(config);
+    let parsed = validate_album_id(album_id)?;
+    let cli = check_editor_cli(&config.editor);
+    if !cli.supports_headless_render {
+        bail!(
+            "Configured editor \"{}\" does not support headless preview rendering",
+            config.editor.name
+        );
+    }
     if !cli.available {
-        bail!("RapidRAW CLI is not available at {}", cli.binary_path);
+        bail!(
+            "{} CLI is not available at {}",
+            config.editor.name,
+            cli.binary_path
+        );
     }
 
     let Some(detail) = get_album_detail(config, &parsed.normalized_id).await? else {
@@ -608,8 +635,8 @@ pub async fn render_album_edited_previews(
 
     let album_dir = if detail.summary.has_local {
         resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)?
-    } else if config.nas_mode == NasMode::Local && !config.nas_local_path.trim().is_empty() {
-        resolve_album_path(Path::new(&config.nas_local_path), &parsed.normalized_id)?
+    } else if config.cloud_mode == CloudMode::Local && !config.cloud_local_path.trim().is_empty() {
+        resolve_album_path(Path::new(&config.cloud_local_path), &parsed.normalized_id)?
     } else {
         bail!("Album is not accessible locally: {}", parsed.normalized_id);
     };
@@ -618,26 +645,35 @@ pub async fn render_album_edited_previews(
     let mut tasks: Vec<(String, PathBuf, PathBuf)> = Vec::new();
 
     for photo in &detail.photos {
-        let (Some(ref rr_meta), Some(src_meta)) =
-            (&photo.rrdata_file, resolve_rapidraw_edit_source(photo))
+        let (Some(ref sc_meta), Some(src_meta)) =
+            (&photo.edit_sidecar_file, resolve_edit_source(photo))
         else {
             continue;
         };
         let Ok(src_path) = resolve_safe_album_file(&album_dir, &src_meta.name) else {
             continue;
         };
-        let Ok(rr_path) = resolve_safe_album_file(&album_dir, &rr_meta.name) else {
+        let Ok(sc_path) = resolve_safe_album_file(&album_dir, &sc_meta.name) else {
             continue;
         };
-        if !src_path.is_file() || !rr_path.is_file() {
+        if !src_path.is_file() || !sc_path.is_file() {
             continue;
         }
-        let both_cached = is_edited_thumbnail_cached(&src_path, &rr_path, ThumbnailVariant::Preview)
-            && is_edited_thumbnail_cached(&src_path, &rr_path, ThumbnailVariant::Grid);
+        let both_cached = is_edited_thumbnail_cached(
+            config.editor.kind,
+            &src_path,
+            &sc_path,
+            ThumbnailVariant::Preview,
+        ) && is_edited_thumbnail_cached(
+            config.editor.kind,
+            &src_path,
+            &sc_path,
+            ThumbnailVariant::Grid,
+        );
         if both_cached {
             skipped_count += 1;
         } else {
-            tasks.push((photo.display_name.clone(), src_path, rr_path));
+            tasks.push((photo.display_name.clone(), src_path, sc_path));
         }
     }
 
@@ -681,7 +717,7 @@ pub async fn render_album_edited_previews(
         current_file_bytes: None,
         current_file_total: None,
         current_file_percent: None,
-        message: format!("Rendering {} edited preview(s) via RapidRAW...", total),
+        message: format!("Rendering {} edited preview(s) via {}...", total, config.editor.name),
         log_entry: Some(JobLogEntry::now(
             "info",
             None,
@@ -697,12 +733,12 @@ pub async fn render_album_edited_previews(
     let cancelled_hit = Arc::new(AtomicBool::new(false));
     let mut join_set = JoinSet::new();
 
-    for (display_name, src_path, rr_path) in tasks {
+    for (display_name, src_path, sc_path) in tasks {
         let sem_c = Arc::clone(&sem);
         let cancel_c = Arc::clone(&cancel_flag);
         let cancelled_hit_c = Arc::clone(&cancelled_hit);
         let done_c = Arc::clone(&done_counter);
-        let cli_path = cli.binary_path.clone();
+        let editor_c = config.editor.clone();
         let job_id_c = job_id.clone();
         let norm_c = norm_id.clone();
 
@@ -714,9 +750,9 @@ pub async fn render_album_edited_previews(
             }
 
             let res = get_or_create_edited_thumbnail_dedup(
-                cli_path,
+                editor_c,
                 src_path,
-                rr_path,
+                sc_path,
                 ThumbnailVariant::Preview,
             )
             .await;
@@ -870,35 +906,39 @@ pub async fn render_album_edited_previews(
 }
 
 /// Generates (if needed) and persists up to 3 grid WebP covers in redb so
-/// offloaded NAS-only albums retain offline cover thumbnails.
+/// offloaded cloud-only albums retain offline cover thumbnails.
 pub fn warm_album_offline_covers(album_id: &str, local_dir: &Path, preview_filenames: &[String]) {
     let entries: Vec<(String, Option<String>)> = preview_filenames
         .iter()
         .take(3)
         .map(|name| (name.clone(), None))
         .collect();
-    warm_album_offline_covers_with_edits(album_id, local_dir, &entries);
+    warm_album_offline_covers_with_edits(EditorKind::Generic, album_id, local_dir, &entries);
 }
 
-/// Like `warm_album_offline_covers`, preferring an already-cached RapidRAW edited
-/// grid WebP when `(source_name, Some(rrdata_name))` has one on disk. Never spawns CLI.
+/// Like `warm_album_offline_covers`, preferring an already-cached edited
+/// grid WebP when `(source_name, Some(sidecar_name))` has one on disk. Never spawns CLI.
 pub fn warm_album_offline_covers_with_edits(
+    editor_kind: EditorKind,
     album_id: &str,
     local_dir: &Path,
     covers: &[(String, Option<String>)],
 ) {
     let thumbs_dir = get_thumbs_dir();
-    for (idx, (filename, rrdata_name)) in covers.iter().take(3).enumerate() {
+    for (idx, (filename, sc_name)) in covers.iter().take(3).enumerate() {
         let path = local_dir.join(filename);
         if !path.is_file() {
             continue;
         }
-        if let Some(rr_name) = rrdata_name {
-            let rr_path = local_dir.join(rr_name);
-            if rr_path.is_file() {
-                if let Ok(etag) =
-                    compute_edited_thumbnail_etag(&path, &rr_path, ThumbnailVariant::Grid)
-                {
+        if let Some(sc_name) = sc_name {
+            let sc_path = local_dir.join(sc_name);
+            if sc_path.is_file() {
+                if let Ok(etag) = compute_edited_thumbnail_etag(
+                    editor_kind,
+                    &path,
+                    &sc_path,
+                    ThumbnailVariant::Grid,
+                ) {
                     if let Ok(bytes) = std::fs::read(thumbs_dir.join(format!("{}.webp", etag))) {
                         if !bytes.is_empty() {
                             cache_db::put_album_cover(album_id, idx, &bytes);
@@ -957,24 +997,57 @@ mod tests {
     }
 
     #[test]
-    fn edited_etag_invalidates_on_source_or_rrdata_change() {
+    fn edited_etag_invalidates_on_source_sidecar_or_editor_change() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("IMG_001.DNG");
         let rr = dir.path().join("IMG_001.DNG.rrdata");
         std::fs::write(&src, b"raw-bytes-v1").unwrap();
         std::fs::write(&rr, br#"{"exposure":0}"#).unwrap();
 
-        let p1 = compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Preview).unwrap();
-        let g1 = compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Grid).unwrap();
+        let p1 = compute_edited_thumbnail_etag(
+            EditorKind::RapidRaw,
+            &src,
+            &rr,
+            ThumbnailVariant::Preview,
+        )
+        .unwrap();
+        let g1 = compute_edited_thumbnail_etag(
+            EditorKind::RapidRaw,
+            &src,
+            &rr,
+            ThumbnailVariant::Grid,
+        )
+        .unwrap();
         assert_eq!(p1.len(), 32);
         assert_ne!(p1, g1);
 
+        let p_dt = compute_edited_thumbnail_etag(
+            EditorKind::Darktable,
+            &src,
+            &rr,
+            ThumbnailVariant::Preview,
+        )
+        .unwrap();
+        assert_ne!(p1, p_dt);
+
         std::fs::write(&rr, br#"{"exposure":1.25}"#).unwrap();
-        let p2 = compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Preview).unwrap();
+        let p2 = compute_edited_thumbnail_etag(
+            EditorKind::RapidRaw,
+            &src,
+            &rr,
+            ThumbnailVariant::Preview,
+        )
+        .unwrap();
         assert_ne!(p1, p2);
 
         std::fs::write(&src, b"raw-bytes-v2-longer").unwrap();
-        let p3 = compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Preview).unwrap();
+        let p3 = compute_edited_thumbnail_etag(
+            EditorKind::RapidRaw,
+            &src,
+            &rr,
+            ThumbnailVariant::Preview,
+        )
+        .unwrap();
         assert_ne!(p2, p3);
     }
 
@@ -987,9 +1060,20 @@ mod tests {
         std::fs::write(&src, b"src-placeholder").unwrap();
         std::fs::write(&rr, br#"{"edit":true}"#).unwrap();
 
-        let preview_etag =
-            compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Preview).unwrap();
-        let grid_etag = compute_edited_thumbnail_etag(&src, &rr, ThumbnailVariant::Grid).unwrap();
+        let preview_etag = compute_edited_thumbnail_etag(
+            EditorKind::RapidRaw,
+            &src,
+            &rr,
+            ThumbnailVariant::Preview,
+        )
+        .unwrap();
+        let grid_etag = compute_edited_thumbnail_etag(
+            EditorKind::RapidRaw,
+            &src,
+            &rr,
+            ThumbnailVariant::Grid,
+        )
+        .unwrap();
 
         let preview_path = thumbs_dir.path().join(format!("{}.webp", preview_etag));
         let grid_path = thumbs_dir.path().join(format!("{}.webp", grid_etag));

@@ -1,49 +1,112 @@
-export const PHOTO_CATEGORIES = ['Work', 'Personal', 'Analog'] as const;
-export type PhotoCategory = (typeof PHOTO_CATEGORIES)[number];
+export interface LibraryRoot {
+  id: string;
+  /** Relative folder path under archive root. Empty string "" means single-root archive. */
+  path: string;
+  label: string;
+  icon: string;
+  publishByDefault: boolean;
+}
+
+export type EditorKind =
+  | 'rapid_raw'
+  | 'darktable'
+  | 'raw_therapee'
+  | 'art'
+  | 'generic'
+  | 'custom';
+
+export interface EditorConfig {
+  kind: EditorKind;
+  name: string;
+  appPath: string;
+  cliPath?: string;
+  sidecarExtensions: string[];
+  exportCommandTemplate?: string;
+}
+
+export interface EditorCliInfo {
+  available: boolean;
+  editorKind: EditorKind;
+  editorName: string;
+  binaryPath: string;
+  supportsHeadlessRender: boolean;
+}
+
+export interface DetectedEditor {
+  kind: EditorKind;
+  name: string;
+  appPath: string;
+  cliPath?: string;
+  cliAvailable: boolean;
+}
 
 export type AlbumSyncStatus =
   | 'local_only'
   | 'synced'
-  | 'out_of_sync'
-  | 'nas_only'
-  | 'nas_unreachable';
+  | 'local_ahead'
+  | 'cloud_ahead'
+  | 'conflict'
+  | 'cloud_only'
+  | 'cloud_unreachable';
 
-export type NasMode = 'ssh' | 'local';
+export interface AlbumSyncBreakdown {
+  localOnlyFiles: number;
+  cloudOnlyFiles: number;
+  localModifiedFiles: number;
+  cloudModifiedFiles: number;
+  localDeletedFiles: number;
+  cloudDeletedFiles: number;
+  conflictFiles: number;
+  identicalFiles: number;
+  hasBaseline: boolean;
+}
+
+export type CloudMode = 'ssh' | 'local';
 
 export interface AppConfig {
   localRoot: string;
-  nasMode: NasMode;
-  /** Used when nasMode === 'local' (great for mounted SMB shares or local sandbox testing) */
-  nasLocalPath: string;
-  /** Used when nasMode === 'ssh' (recommended Synology SSH + rsync setup) */
-  nasSshHost: string;
-  nasSshPort: number;
-  nasSshUser: string;
-  nasSshKeyPath: string;
-  nasRemotePath: string;
-  /** Phase 2 target: Synology Photos published root (e.g. /volume1/photo/Published) */
-  synologyPhotosRemotePath: string;
-  /** Used when nasMode === 'local' (mounted SMB share or local sandbox published folder) */
-  synologyPhotosLocalPath: string;
+  cloudMode: CloudMode;
+  /** User-customizable display name for the cloud storage destination */
+  cloudLabel: string;
+  /** Used when cloudMode === 'local' (cloud-synced folder, external drive, mounted SMB/NFS share, or sandbox) */
+  cloudLocalPath: string;
+  /** Used when cloudMode === 'ssh' (remote server, private cloud, or NAS over SSH + rsync) */
+  cloudSshHost: string;
+  cloudSshPort: number;
+  cloudSshUser: string;
+  cloudSshKeyPath: string;
+  cloudRemotePath: string;
+  /** User-customizable display name for the published gallery target */
+  publishLabel: string;
+  /** Independent transport mode for publishing (defaults to cloudMode when omitted) */
+  publishMode?: CloudMode;
+  /** Published gallery remote path when effective publish mode is 'ssh' */
+  publishRemotePath: string;
+  /** Published gallery local/synced/mounted path when effective publish mode is 'local' */
+  publishLocalPath: string;
   /** Max long edge in pixels for published web JPEGs (0 = full resolution) */
   publishMaxEdgePx: number;
   /** JPEG quality (60-100) for published web JPEGs */
   publishJpegQuality: number;
   /** Additional local folders to watch as ingest devices (e.g. sandbox SD card) */
   extraDevicePaths: string[];
-  /** Path to RapidRAW app or binary on macOS */
-  rapidRawAppPath: string;
-  /** Categories recognized at root of local & NAS archive */
-  categories: PhotoCategory[];
+  /** Configured RAW editor adapter & sidecar extensions */
+  editor: EditorConfig;
+  /** User-configured archive roots (single empty-path root or multiple top-level folders) */
+  roots: LibraryRoot[];
+  /** Default relative folder template for camera ingest */
+  ingestFolderTemplate: string;
   /** Whether sandbox mode is active */
   sandboxActive: boolean;
 }
+
+export type FileKind = 'raw' | 'jpeg' | 'image' | 'video' | 'edit_sidecar' | 'xmp' | 'other';
 
 export interface FileEntryMeta {
   name: string;
   size: number;
   mtimeMs: number;
-  kind: 'raw' | 'jpeg' | 'image' | 'video' | 'rrdata' | 'xmp' | 'other';
+  kind: FileKind;
 }
 
 export interface XmpMetadata {
@@ -76,54 +139,58 @@ export interface PhotoUnit {
   rawFile?: FileEntryMeta;
   jpegFile?: FileEntryMeta;
   otherImageFile?: FileEntryMeta;
-  rrdataFile?: FileEntryMeta;
+  editSidecarFile?: FileEntryMeta;
+  editSidecarEditor?: EditorKind;
   xmpFile?: FileEntryMeta;
-  hasRapidRawEdits: boolean;
+  hasEdits: boolean;
   totalBytes: number;
   capturedAt?: string;
   mtimeMs: number;
   xmp?: XmpMetadata;
   exif?: ExifSummary;
   /** Location of this photo unit */
-  location: 'local' | 'nas' | 'both';
+  location: 'local' | 'cloud' | 'both';
   /** URL path for thumbnail preview if available */
   thumbnailUrl?: string;
-  /** URL path for RapidRAW-rendered edited preview if .rrdata exists */
+  /** URL path for editor-rendered edited preview if edit sidecar exists */
   editedThumbnailUrl?: string;
   /** True when both Preview and Grid edited WebP variants are cached on disk */
   editedPreviewCached?: boolean;
 }
 
 export interface AlbumSummary {
-  /** Relative path from archive root, e.g. "Personal/2026/20260821 Tschengla" */
+  /** Normalized relative path from archive root, e.g. "Personal/2026/20260821 Mountain Ridge" */
   id: string;
-  category: PhotoCategory;
-  year: string;
+  rootId: string;
+  rootLabel: string;
+  rootPublishByDefault: boolean;
+  year?: string;
   folderName: string;
   datePrefix?: string;
   title: string;
   syncStatus: AlbumSyncStatus;
   hasLocal: boolean;
-  hasNas: boolean;
+  hasCloud: boolean;
   localPhotoCount: number;
   localFileCount: number;
   localBytes: number;
-  nasFileCount: number;
-  nasBytes: number;
+  cloudFileCount: number;
+  cloudBytes: number;
   rawCount: number;
   jpegCount: number;
   editedCount: number;
   latestMtimeMs: number;
   coverThumbnails: string[];
-  /** True if local and NAS differ in file count, size, or modified timestamps */
+  /** True if local and cloud differ in file count, size, or modified timestamps */
   hasPendingChanges: boolean;
+  syncBreakdown?: AlbumSyncBreakdown;
   localPath?: string;
-  nasPath?: string;
+  cloudPath?: string;
 }
 
 export interface AlbumDetail extends AlbumSummary {
   photos: PhotoUnit[];
-  rapidRawCliAvailable?: boolean;
+  editorCli: EditorCliInfo;
 }
 
 export interface RenderAlbumPreviewsResult {
@@ -135,8 +202,8 @@ export interface RenderAlbumPreviewsResult {
   warnings: string[];
 }
 
-export interface NasConnectionStatus {
-  mode: NasMode;
+export interface CloudConnectionStatus {
+  mode: CloudMode;
   reachable: boolean;
   message: string;
   latencyMs?: number;
@@ -164,7 +231,7 @@ export interface SyncDiffResult {
 export interface SyncJobResult {
   jobId: string;
   albumId: string;
-  action: 'push' | 'pull' | 'offload';
+  action: 'push' | 'pull' | 'offload' | 'resolve';
   status: 'running' | 'completed' | 'failed';
   startedAt: string;
   finishedAt?: string;
@@ -195,7 +262,7 @@ export interface IngestCandidatePhoto {
     absolutePath: string;
     size: number;
     mtimeMs: number;
-    kind: 'raw' | 'jpeg' | 'image' | 'video' | 'rrdata' | 'xmp' | 'other';
+    kind: FileKind;
   }[];
   capturedDate: string; // YYYY-MM-DD
   capturedDateCompact: string; // YYYYMMDD
@@ -228,9 +295,8 @@ export interface IngestScanResult {
 export interface IngestRequest {
   deviceId: string;
   photoIds: string[];
-  category: PhotoCategory;
-  year: string;
-  albumFolderName: string;
+  rootId: string;
+  relativeAlbumPath: string;
   skipAlreadyImported: boolean;
 }
 
@@ -271,14 +337,16 @@ export interface AlbumPublishRule {
   selectionMode: PublishSelectionMode;
   minRating: number;
   lastPublishedAt?: string;
-  lastRenderer?: 'rapidraw' | 'fallback' | 'mixed';
+  lastRenderer?: 'editor_cli' | 'fallback' | 'mixed';
   publishedPhotos: Record<string, PublishedPhotoRecord>;
 }
 
 export interface AlbumPublishSummary {
   albumId: string;
-  category: PhotoCategory;
-  year: string;
+  rootId: string;
+  rootLabel: string;
+  rootPublishByDefault: boolean;
+  year?: string;
   title: string;
   folderName: string;
   datePrefix?: string;
@@ -295,7 +363,7 @@ export interface AlbumPublishSummary {
   toRemoveCount: number;
   publishedBytes: number;
   lastPublishedAt?: string;
-  lastRenderer?: 'rapidraw' | 'fallback' | 'mixed';
+  lastRenderer?: 'editor_cli' | 'fallback' | 'mixed';
   canRenderLocally: boolean;
 }
 
@@ -309,7 +377,7 @@ export interface PublishJobResult {
   skippedCount: number;
   removedCount: number;
   bytesPublished: number;
-  renderer: 'rapidraw' | 'fallback' | 'mixed' | 'none';
+  renderer: 'editor_cli' | 'fallback' | 'mixed' | 'none';
   targetPath: string;
   message: string;
   warnings: string[];
@@ -318,10 +386,7 @@ export interface PublishJobResult {
 export interface PublishOverview {
   targetPath: string;
   targetConfigured: boolean;
-  rapidRawCli: {
-    available: boolean;
-    binaryPath: string;
-  };
+  editorCli: EditorCliInfo;
   albums: AlbumPublishSummary[];
   recentJobs: PublishJobResult[];
 }
@@ -448,6 +513,148 @@ export interface LiveJobState {
   transferredCount?: number;
   durationMs?: number;
   averageSpeedBps?: number;
+}
+
+export interface SyncBaselineFile {
+  size: number;
+  localMtimeMs: number;
+  cloudMtimeMs: number;
+  contentSha256?: string;
+}
+
+export type FileSyncState =
+  | 'identical'
+  | 'local_new'
+  | 'cloud_new'
+  | 'local_modified'
+  | 'cloud_modified'
+  | 'local_deleted'
+  | 'cloud_deleted'
+  | 'conflict_both_modified'
+  | 'conflict_modify_delete';
+
+export type SyncResolutionAction =
+  | 'noop'
+  | 'push_to_cloud'
+  | 'pull_to_local'
+  | 'keep_both'
+  | 'merge_xmp'
+  | 'delete_local'
+  | 'delete_cloud'
+  | 'skip'
+  | 'unresolved';
+
+export type NewerSide = 'local' | 'cloud' | 'same';
+
+export interface SyncCompareFileItem {
+  relativePath: string;
+  photoId: string;
+  fileKind: FileEntryMeta['kind'];
+  state: FileSyncState;
+  defaultAction: SyncResolutionAction;
+  requiresDecision: boolean;
+  noBaseline: boolean;
+  newerSide?: NewerSide;
+  local?: FileEntryMeta;
+  cloud?: FileEntryMeta;
+  baseline?: SyncBaselineFile;
+  checksumVerified: boolean;
+  canMergeXmp: boolean;
+}
+
+export interface SyncComparePhotoGroup {
+  photoId: string;
+  displayName: string;
+  hasConflict: boolean;
+  requiresDecision: boolean;
+  thumbnailUrl?: string;
+  files: SyncCompareFileItem[];
+}
+
+export interface AlbumSyncComparison {
+  albumId: string;
+  syncStatus: AlbumSyncStatus;
+  breakdown: AlbumSyncBreakdown;
+  baselineUpdatedAt?: string;
+  checksumsVerified: boolean;
+  cloudReachable: boolean;
+  groups: SyncComparePhotoGroup[];
+  files: SyncCompareFileItem[];
+}
+
+export interface XmpFieldDiff {
+  field: string;
+  label: string;
+  localValue: string;
+  cloudValue: string;
+}
+
+export interface XmpConflictDiff {
+  relativePath: string;
+  local?: XmpMetadata;
+  cloud?: XmpMetadata;
+  fields: XmpFieldDiff[];
+  addedKeywordsLocal: string[];
+  addedKeywordsCloud: string[];
+  mergedPreview: XmpMetadata;
+  bytesIdentical: boolean;
+}
+
+export interface SidecarFieldDiff {
+  path: string;
+  label: string;
+  localValue: unknown;
+  cloudValue: unknown;
+}
+
+export interface SidecarConflictDiff {
+  relativePath: string;
+  format: 'json' | 'ini' | 'darktable_xmp' | string;
+  editorLabel: string;
+  diffs: SidecarFieldDiff[];
+  localUpdatedAt?: string;
+  cloudUpdatedAt?: string;
+  bytesIdentical: boolean;
+}
+
+export interface VisualCompareInfo {
+  previewKind: 'edited_editor' | 'image' | 'unavailable';
+  localPreviewUrl?: string;
+  cloudPreviewUrl?: string;
+  note?: string;
+}
+
+export interface InspectedFileDetail {
+  relativePath: string;
+  fileKind: FileEntryMeta['kind'];
+  state: FileSyncState;
+  localSize?: number;
+  cloudSize?: number;
+  localMtimeMs?: number;
+  cloudMtimeMs?: number;
+  localSha256?: string;
+  cloudSha256?: string;
+  bytesIdentical?: boolean;
+  xmpDiff?: XmpConflictDiff;
+  sidecarDiff?: SidecarConflictDiff;
+}
+
+export interface SyncConflictInspection {
+  albumId: string;
+  photoId: string;
+  files: InspectedFileDetail[];
+  visual: VisualCompareInfo;
+}
+
+export interface SyncFileDecision {
+  relativePath: string;
+  action: SyncResolutionAction;
+  mergedXmp?: XmpMetadata;
+}
+
+export interface SyncResolveRequest {
+  albumId: string;
+  decisions: SyncFileDecision[];
 }
 
 

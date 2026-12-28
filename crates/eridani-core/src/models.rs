@@ -1,36 +1,67 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const PHOTO_CATEGORIES: [PhotoCategory; 3] = [
-    PhotoCategory::Work,
-    PhotoCategory::Personal,
-    PhotoCategory::Analog,
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PhotoCategory {
-    Work,
-    Personal,
-    Analog,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryRoot {
+    pub id: String,
+    pub path: String,
+    pub label: String,
+    #[serde(default = "default_root_icon")]
+    pub icon: String,
+    #[serde(default = "default_true")]
+    pub publish_by_default: bool,
 }
 
-impl PhotoCategory {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            PhotoCategory::Work => "Work",
-            PhotoCategory::Personal => "Personal",
-            PhotoCategory::Analog => "Analog",
-        }
-    }
+fn default_root_icon() -> String {
+    "folder".to_string()
+}
 
-    pub fn from_str_exact(s: &str) -> Option<Self> {
-        match s {
-            "Work" => Some(PhotoCategory::Work),
-            "Personal" => Some(PhotoCategory::Personal),
-            "Analog" => Some(PhotoCategory::Analog),
-            _ => None,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorKind {
+    RapidRaw,
+    Darktable,
+    RawTherapee,
+    Art,
+    Generic,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorConfig {
+    pub kind: EditorKind,
+    pub name: String,
+    #[serde(default)]
+    pub app_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<String>,
+    #[serde(default)]
+    pub sidecar_extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_command_template: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorCliInfo {
+    pub available: bool,
+    pub editor_kind: EditorKind,
+    pub editor_name: String,
+    pub binary_path: String,
+    pub supports_headless_render: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedEditor {
+    pub kind: EditorKind,
+    pub name: String,
+    pub app_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<String>,
+    pub cli_available: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,14 +69,30 @@ impl PhotoCategory {
 pub enum AlbumSyncStatus {
     LocalOnly,
     Synced,
-    OutOfSync,
-    NasOnly,
-    NasUnreachable,
+    LocalAhead,
+    CloudAhead,
+    Conflict,
+    CloudOnly,
+    CloudUnreachable,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumSyncBreakdown {
+    pub local_only_files: usize,
+    pub cloud_only_files: usize,
+    pub local_modified_files: usize,
+    pub cloud_modified_files: usize,
+    pub local_deleted_files: usize,
+    pub cloud_deleted_files: usize,
+    pub conflict_files: usize,
+    pub identical_files: usize,
+    pub has_baseline: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum NasMode {
+pub enum CloudMode {
     Ssh,
     Local,
 }
@@ -54,27 +101,43 @@ pub enum NasMode {
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub local_root: String,
-    pub nas_mode: NasMode,
-    pub nas_local_path: String,
-    pub nas_ssh_host: String,
-    pub nas_ssh_port: u16,
-    pub nas_ssh_user: String,
-    pub nas_ssh_key_path: String,
-    pub nas_remote_path: String,
-    pub synology_photos_remote_path: String,
+    pub cloud_mode: CloudMode,
+    #[serde(default = "default_cloud_label")]
+    pub cloud_label: String,
+    pub cloud_local_path: String,
+    pub cloud_ssh_host: String,
+    pub cloud_ssh_port: u16,
+    pub cloud_ssh_user: String,
+    pub cloud_ssh_key_path: String,
+    pub cloud_remote_path: String,
+    #[serde(default = "default_publish_label")]
+    pub publish_label: String,
     #[serde(default)]
-    pub synology_photos_local_path: String,
+    pub publish_mode: Option<CloudMode>,
+    #[serde(default)]
+    pub publish_remote_path: String,
+    #[serde(default)]
+    pub publish_local_path: String,
     #[serde(default = "default_max_edge")]
     pub publish_max_edge_px: u32,
     #[serde(default = "default_jpeg_quality")]
     pub publish_jpeg_quality: u8,
     #[serde(default)]
     pub extra_device_paths: Vec<String>,
-    pub rapid_raw_app_path: String,
-    #[serde(default = "default_categories")]
-    pub categories: Vec<PhotoCategory>,
+    pub editor: EditorConfig,
+    pub roots: Vec<LibraryRoot>,
+    #[serde(default = "default_ingest_folder_template")]
+    pub ingest_folder_template: String,
     #[serde(default)]
     pub sandbox_active: bool,
+}
+
+fn default_cloud_label() -> String {
+    "Cloud Storage".to_string()
+}
+
+fn default_publish_label() -> String {
+    "Published Gallery".to_string()
 }
 
 fn default_max_edge() -> u32 {
@@ -85,39 +148,43 @@ fn default_jpeg_quality() -> u8 {
     85
 }
 
-fn default_categories() -> Vec<PhotoCategory> {
-    PHOTO_CATEGORIES.to_vec()
+fn default_ingest_folder_template() -> String {
+    "{year}/{dateCompact} {title}".to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfigPatch {
     pub local_root: Option<String>,
-    pub nas_mode: Option<NasMode>,
-    pub nas_local_path: Option<String>,
-    pub nas_ssh_host: Option<String>,
-    pub nas_ssh_port: Option<u16>,
-    pub nas_ssh_user: Option<String>,
-    pub nas_ssh_key_path: Option<String>,
-    pub nas_remote_path: Option<String>,
-    pub synology_photos_remote_path: Option<String>,
-    pub synology_photos_local_path: Option<String>,
+    pub cloud_mode: Option<CloudMode>,
+    pub cloud_label: Option<String>,
+    pub cloud_local_path: Option<String>,
+    pub cloud_ssh_host: Option<String>,
+    pub cloud_ssh_port: Option<u16>,
+    pub cloud_ssh_user: Option<String>,
+    pub cloud_ssh_key_path: Option<String>,
+    pub cloud_remote_path: Option<String>,
+    pub publish_label: Option<String>,
+    pub publish_mode: Option<CloudMode>,
+    pub publish_remote_path: Option<String>,
+    pub publish_local_path: Option<String>,
     pub publish_max_edge_px: Option<u32>,
     pub publish_jpeg_quality: Option<u8>,
     pub extra_device_paths: Option<Vec<String>>,
-    pub rapid_raw_app_path: Option<String>,
-    pub categories: Option<Vec<PhotoCategory>>,
+    pub editor: Option<EditorConfig>,
+    pub roots: Option<Vec<LibraryRoot>>,
+    pub ingest_folder_template: Option<String>,
     pub sandbox_active: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum FileKind {
     Raw,
     Jpeg,
     Image,
     Video,
-    Rrdata,
+    EditSidecar,
     Xmp,
     Other,
 }
@@ -186,7 +253,7 @@ pub struct ExifSummary {
 #[serde(rename_all = "lowercase")]
 pub enum PhotoLocation {
     Local,
-    Nas,
+    Cloud,
     Both,
 }
 
@@ -203,10 +270,12 @@ pub struct PhotoUnit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub other_image_file: Option<FileEntryMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rrdata_file: Option<FileEntryMeta>,
+    pub edit_sidecar_file: Option<FileEntryMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_sidecar_editor: Option<EditorKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xmp_file: Option<FileEntryMeta>,
-    pub has_rapid_raw_edits: bool,
+    pub has_edits: bool,
     pub total_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub captured_at: Option<String>,
@@ -228,30 +297,35 @@ pub struct PhotoUnit {
 #[serde(rename_all = "camelCase")]
 pub struct AlbumSummary {
     pub id: String,
-    pub category: PhotoCategory,
-    pub year: String,
+    pub root_id: String,
+    pub root_label: String,
+    pub root_publish_by_default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
     pub folder_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date_prefix: Option<String>,
     pub title: String,
     pub sync_status: AlbumSyncStatus,
     pub has_local: bool,
-    pub has_nas: bool,
+    pub has_cloud: bool,
     pub local_photo_count: usize,
     pub local_file_count: usize,
     pub local_bytes: u64,
-    pub nas_file_count: usize,
-    pub nas_bytes: u64,
+    pub cloud_file_count: usize,
+    pub cloud_bytes: u64,
     pub raw_count: usize,
     pub jpeg_count: usize,
     pub edited_count: usize,
     pub latest_mtime_ms: f64,
     pub cover_thumbnails: Vec<String>,
     pub has_pending_changes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_breakdown: Option<AlbumSyncBreakdown>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub nas_path: Option<String>,
+    pub cloud_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,8 +334,7 @@ pub struct AlbumDetail {
     #[serde(flatten)]
     pub summary: AlbumSummary,
     pub photos: Vec<PhotoUnit>,
-    #[serde(default)]
-    pub rapid_raw_cli_available: bool,
+    pub editor_cli: EditorCliInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,15 +352,15 @@ pub struct RenderAlbumPreviewsResult {
 #[serde(rename_all = "camelCase")]
 pub struct MergedAlbumsResponse {
     pub albums: Vec<AlbumSummary>,
-    pub nas_reachable: bool,
+    pub cloud_reachable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub nas_error: Option<String>,
+    pub cloud_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NasConnectionStatus {
-    pub mode: NasMode,
+pub struct CloudConnectionStatus {
+    pub mode: CloudMode,
     pub reachable: bool,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -343,6 +416,7 @@ pub enum SyncJobAction {
     Push,
     Pull,
     Offload,
+    Resolve,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -453,9 +527,8 @@ pub struct IngestScanResult {
 pub struct IngestRequest {
     pub device_id: String,
     pub photo_ids: Vec<String>,
-    pub category: PhotoCategory,
-    pub year: String,
-    pub album_folder_name: String,
+    pub root_id: String,
+    pub relative_album_path: String,
     #[serde(default = "default_true")]
     pub skip_already_imported: bool,
 }
@@ -537,8 +610,11 @@ pub struct PublishRulePatch {
 #[serde(rename_all = "camelCase")]
 pub struct AlbumPublishSummary {
     pub album_id: String,
-    pub category: PhotoCategory,
-    pub year: String,
+    pub root_id: String,
+    pub root_label: String,
+    pub root_publish_by_default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
     pub title: String,
     pub folder_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -564,9 +640,9 @@ pub struct AlbumPublishSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum PublishRenderer {
-    Rapidraw,
+    EditorCli,
     Fallback,
     Mixed,
     None,
@@ -599,17 +675,223 @@ pub struct PublishJobResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RapidRawCliInfo {
-    pub available: bool,
-    pub binary_path: String,
+pub struct PublishOverview {
+    pub target_path: String,
+    pub target_configured: bool,
+    pub editor_cli: EditorCliInfo,
+    pub albums: Vec<AlbumPublishSummary>,
+    pub recent_jobs: Vec<PublishJobResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PublishOverview {
-    pub target_path: String,
-    pub target_configured: bool,
-    pub rapid_raw_cli: RapidRawCliInfo,
-    pub albums: Vec<AlbumPublishSummary>,
-    pub recent_jobs: Vec<PublishJobResult>,
+pub struct SyncBaselineFile {
+    pub size: u64,
+    pub local_mtime_ms: f64,
+    pub cloud_mtime_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumSyncBaseline {
+    pub album_id: String,
+    pub cloud_key: String,
+    pub updated_at: String,
+    pub files: HashMap<String, SyncBaselineFile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSyncState {
+    Identical,
+    LocalNew,
+    CloudNew,
+    LocalModified,
+    CloudModified,
+    LocalDeleted,
+    CloudDeleted,
+    ConflictBothModified,
+    ConflictModifyDelete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncResolutionAction {
+    Noop,
+    PushToCloud,
+    PullToLocal,
+    KeepBoth,
+    MergeXmp,
+    DeleteLocal,
+    DeleteCloud,
+    Skip,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NewerSide {
+    Local,
+    Cloud,
+    Same,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCompareFileItem {
+    pub relative_path: String,
+    pub photo_id: String,
+    pub file_kind: FileKind,
+    pub state: FileSyncState,
+    pub default_action: SyncResolutionAction,
+    pub requires_decision: bool,
+    pub no_baseline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newer_side: Option<NewerSide>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<FileEntryMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<FileEntryMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<SyncBaselineFile>,
+    pub checksum_verified: bool,
+    pub can_merge_xmp: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncComparePhotoGroup {
+    pub photo_id: String,
+    pub display_name: String,
+    pub has_conflict: bool,
+    pub requires_decision: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    pub files: Vec<SyncCompareFileItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumSyncComparison {
+    pub album_id: String,
+    pub sync_status: AlbumSyncStatus,
+    pub breakdown: AlbumSyncBreakdown,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_updated_at: Option<String>,
+    pub checksums_verified: bool,
+    pub cloud_reachable: bool,
+    pub groups: Vec<SyncComparePhotoGroup>,
+    pub files: Vec<SyncCompareFileItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XmpFieldDiff {
+    pub field: String,
+    pub label: String,
+    pub local_value: String,
+    pub cloud_value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XmpConflictDiff {
+    pub relative_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<XmpMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<XmpMetadata>,
+    pub fields: Vec<XmpFieldDiff>,
+    pub added_keywords_local: Vec<String>,
+    pub added_keywords_cloud: Vec<String>,
+    pub merged_preview: XmpMetadata,
+    pub bytes_identical: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarFieldDiff {
+    pub path: String,
+    pub label: String,
+    pub local_value: serde_json::Value,
+    pub cloud_value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarConflictDiff {
+    pub relative_path: String,
+    pub format: String,
+    pub editor_label: String,
+    pub diffs: Vec<SidecarFieldDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_updated_at: Option<String>,
+    pub bytes_identical: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualCompareInfo {
+    pub preview_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_preview_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_preview_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedFileDetail {
+    pub relative_path: String,
+    pub file_kind: FileKind,
+    pub state: FileSyncState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_mtime_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_mtime_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_identical: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xmp_diff: Option<XmpConflictDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidecar_diff: Option<SidecarConflictDiff>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictInspection {
+    pub album_id: String,
+    pub photo_id: String,
+    pub files: Vec<InspectedFileDetail>,
+    pub visual: VisualCompareInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncFileDecision {
+    pub relative_path: String,
+    pub action: SyncResolutionAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_xmp: Option<XmpMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResolveRequest {
+    pub album_id: String,
+    pub decisions: Vec<SyncFileDecision>,
 }

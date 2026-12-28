@@ -12,19 +12,54 @@ export function formatBytes(bytes: number): string {
   return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
 
+export function getFileManagerLabel(): string {
+  if (typeof navigator === 'undefined') return 'Files';
+  const ua = `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`.toLowerCase();
+  if (ua.includes('mac')) return 'Finder';
+  if (ua.includes('win')) return 'Explorer';
+  return 'Files';
+}
+
 export function statusLabel(status: AlbumSyncStatus): string {
   switch (status) {
     case 'synced':
       return 'Synced';
-    case 'out_of_sync':
-      return 'Edits pending';
+    case 'local_ahead':
+      return 'Local edits';
+    case 'cloud_ahead':
+      return 'Cloud edits';
+    case 'conflict':
+      return 'Conflict';
     case 'local_only':
       return 'Local only';
-    case 'nas_only':
-      return 'NAS only';
-    case 'nas_unreachable':
-      return 'NAS offline';
+    case 'cloud_only':
+      return 'Cloud only';
+    case 'cloud_unreachable':
+      return 'Cloud offline';
   }
+}
+
+export function formatTimestampShort(ms?: number): string {
+  if (!ms || ms <= 0) return '—';
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('en-GB', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function formatRelativeTimeDiff(localMs?: number, cloudMs?: number): string {
+  if (!localMs || !cloudMs) return '';
+  const diffSec = Math.abs(localMs - cloudMs) / 1000;
+  if (diffSec < 3) return 'Same time';
+  const side = localMs > cloudMs ? 'Local' : 'Cloud';
+  if (diffSec < 60) return `${side} ${Math.round(diffSec)}s newer`;
+  if (diffSec < 3600) return `${side} ${Math.round(diffSec / 60)}m newer`;
+  if (diffSec < 86400) return `${side} ${(diffSec / 3600).toFixed(1).replace(/\.0$/, '')}h newer`;
+  return `${side} ${Math.round(diffSec / 86400)}d newer`;
 }
 
 export function formatShortDate(iso?: string): string {

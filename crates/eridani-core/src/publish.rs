@@ -1,21 +1,21 @@
 use crate::config::{
-    get_eridani_home, get_publish_staging_dir, get_publish_state_path, parse_and_validate_album_id,
-    resolve_album_path,
+    effective_publish_mode, get_eridani_home, get_publish_staging_dir, get_publish_state_path,
+    resolve_album_path, validate_album_id,
 };
 use crate::dng_preview::{extract_embedded_jpeg_from_raw, DEFAULT_MAX_BYTES_TO_SCAN};
+use crate::editors::{check_editor_cli, render_with_editor_cli, resolve_edit_source};
 use crate::events::{global_event_hub, JobLogEntry, ServerEvent};
 use crate::exif::read_exif_orientation_from_bytes;
 use crate::models::{
-    AlbumDetail, AlbumPublishRule, AlbumPublishStatus, AlbumPublishSummary, AppConfig,
-    FileEntryMeta, NasMode, PhotoUnit, PickFlag, PublishedPhotoRecord, PublishJobResult,
+    AlbumDetail, AlbumPublishRule, AlbumPublishStatus, AlbumPublishSummary, AppConfig, CloudMode,
+    EditorKind, FileEntryMeta, PhotoUnit, PickFlag, PublishedPhotoRecord, PublishJobResult,
     PublishJobStatus, PublishOverview, PublishRenderer, PublishRulePatch, PublishSelectionMode,
     SyncDirection,
 };
-use crate::rapidraw::{check_rapidraw_cli, render_with_rapidraw_cli};
 use crate::scanner::{
-    build_album_detail_from_scans, build_ssh_rsh_arg, get_album_detail, get_cached_nas_scan,
-    invalidate_nas_scan_cache, list_merged_albums_from_scans, quote_remote_shell_path,
-    scan_local_root,
+    build_album_detail_from_scans, build_ssh_rsh_arg, get_album_detail, get_cached_cloud_scan,
+    invalidate_cloud_scan_cache, list_merged_albums_from_scans, quote_remote_shell_path,
+    scan_local_root_with_custom,
 };
 use crate::sync::{
     ensure_ssh_dir, run_rsync_dry_run_preflight, run_rsync_transfer, shell_single_quote,
@@ -93,15 +93,17 @@ fn file_sig(meta: Option<&FileEntryMeta>) -> String {
 
 pub fn compute_photo_publish_fingerprint(
     photo: &PhotoUnit,
+    editor_kind: EditorKind,
     max_edge_px: u32,
     quality: u8,
 ) -> String {
     let payload = [
         photo.id.clone(),
+        format!("editor={:?}", editor_kind),
         file_sig(photo.raw_file.as_ref()),
         file_sig(photo.jpeg_file.as_ref()),
         file_sig(photo.other_image_file.as_ref()),
-        file_sig(photo.rrdata_file.as_ref()),
+        file_sig(photo.edit_sidecar_file.as_ref()),
         file_sig(photo.xmp_file.as_ref()),
         format!("max={}", max_edge_px),
         format!("q={}", quality),
@@ -156,9 +158,9 @@ pub fn plan_album_publish(
     config: &AppConfig,
 ) -> PublishPlan {
     let can_render_locally = album.summary.has_local
-        || (config.nas_mode == NasMode::Local
-            && album.summary.has_nas
-            && !config.nas_local_path.trim().is_empty());
+        || (config.cloud_mode == CloudMode::Local
+            && album.summary.has_cloud
+            && !config.cloud_local_path.trim().is_empty());
 
     let eligible = select_eligible_photos(&album.photos, rule.selection_mode, rule.min_rating);
     let eligible_ids: HashSet<String> = eligible.iter().map(|p| p.id.clone()).collect();
@@ -168,6 +170,7 @@ pub fn plan_album_publish(
     for photo in &eligible {
         let fp = compute_photo_publish_fingerprint(
             photo,
+            config.editor.kind,
             config.publish_max_edge_px,
             config.publish_jpeg_quality,
         );
@@ -217,18 +220,18 @@ pub fn plan_album_publish(
 }
 
 fn resolve_publish_target_info(config: &AppConfig) -> (String, bool) {
-    if config.nas_mode == NasMode::Local {
-        let p = config.synology_photos_local_path.trim().to_string();
+    if effective_publish_mode(config) == CloudMode::Local {
+        let p = config.publish_local_path.trim().to_string();
         let ok = !p.is_empty();
         return (p, ok);
     }
-    let remote = config.synology_photos_remote_path.trim();
-    let host = config.nas_ssh_host.trim();
+    let remote = config.publish_remote_path.trim();
+    let host = config.cloud_ssh_host.trim();
     let target = if !host.is_empty() && !remote.is_empty() {
-        if config.nas_ssh_user.trim().is_empty() {
+        if config.cloud_ssh_user.trim().is_empty() {
             format!("{}:{}", host, remote)
         } else {
-            format!("{}@{}:{}", config.nas_ssh_user, host, remote)
+            format!("{}@{}:{}", config.cloud_ssh_user, host, remote)
         }
     } else {
         remote.to_string()
@@ -245,7 +248,9 @@ fn build_album_publish_summary(
     let published_bytes: u64 = rule.published_photos.values().map(|r| r.size_bytes).sum();
     AlbumPublishSummary {
         album_id: album.summary.id.clone(),
-        category: album.summary.category,
+        root_id: album.summary.root_id.clone(),
+        root_label: album.summary.root_label.clone(),
+        root_publish_by_default: album.summary.root_publish_by_default,
         year: album.summary.year.clone(),
         title: album.summary.title.clone(),
         folder_name: album.summary.folder_name.clone(),
@@ -269,7 +274,7 @@ fn build_album_publish_summary(
 }
 
 /// Copies APP1 (EXIF/XMP) and APP2 (ICC) segments from a source JPEG into a
-/// freshly encoded JPEG using `img-parts` so Synology Photos keeps metadata and color profiles.
+/// freshly encoded JPEG using `img-parts` so gallery apps keep metadata and color profiles.
 pub fn copy_jpeg_metadata(source_jpeg_bytes: &[u8], resized_jpeg_bytes: &[u8]) -> Vec<u8> {
     let Ok(src) = Jpeg::from_bytes(Bytes::copy_from_slice(source_jpeg_bytes)) else {
         return resized_jpeg_bytes.to_vec();
@@ -337,23 +342,26 @@ fn encode_resized_jpeg_with_metadata(
 
 pub async fn get_publish_overview(config: &AppConfig) -> PublishOverview {
     let local_root = config.local_root.clone();
-    let cats = config.categories.clone();
-    let local_future = tokio::task::spawn_blocking(move || scan_local_root(&local_root, &cats));
-    let (local_res, nas_scan) = tokio::join!(local_future, get_cached_nas_scan(config, false));
+    let roots = config.roots.clone();
+    let custom_exts = config.editor.sidecar_extensions.clone();
+    let local_future = tokio::task::spawn_blocking(move || {
+        scan_local_root_with_custom(&local_root, &roots, &custom_exts)
+    });
+    let (local_res, cloud_scan) = tokio::join!(local_future, get_cached_cloud_scan(config, false));
     let local_albums = local_res.unwrap_or_default();
 
     let state = load_publish_state();
-    let rapid_raw_cli = check_rapidraw_cli(config);
+    let editor_cli = check_editor_cli(&config.editor);
     let cfg_owned = config.clone();
 
     let summaries = tokio::task::spawn_blocking(move || {
-        let merged = list_merged_albums_from_scans(&cfg_owned, &local_albums, &nas_scan);
+        let merged = list_merged_albums_from_scans(&cfg_owned, &local_albums, &cloud_scan);
         merged
             .albums
             .par_iter()
             .filter_map(|alb| {
                 let detail =
-                    build_album_detail_from_scans(&cfg_owned, &alb.id, &local_albums, &nas_scan)
+                    build_album_detail_from_scans(&cfg_owned, &alb.id, &local_albums, &cloud_scan)
                         .ok()??;
                 let rule = state
                     .get(&detail.summary.id)
@@ -375,7 +383,7 @@ pub async fn get_publish_overview(config: &AppConfig) -> PublishOverview {
     PublishOverview {
         target_path,
         target_configured,
-        rapid_raw_cli,
+        editor_cli,
         albums: summaries,
         recent_jobs,
     }
@@ -386,7 +394,7 @@ pub async fn update_album_publish_rule(
     album_id: &str,
     patch: PublishRulePatch,
 ) -> Result<AlbumPublishSummary> {
-    let parsed = parse_and_validate_album_id(album_id)?;
+    let parsed = validate_album_id(album_id)?;
     let Some(detail) = get_album_detail(config, &parsed.normalized_id).await? else {
         bail!("Album not found: {}", parsed.normalized_id);
     };
@@ -415,7 +423,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let job_started = Instant::now();
     let job_id = Uuid::new_v4().to_string()[..8].to_string();
-    let normalized = parse_and_validate_album_id(album_id)
+    let normalized = validate_album_id(album_id)
         .map(|p| p.normalized_id)
         .unwrap_or_else(|_| album_id.to_string());
     let (target_path, target_configured) = resolve_publish_target_info(config);
@@ -455,7 +463,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
 
     if !target_configured {
         return fail(
-            "Synology Photos publish target is not configured. Set it in Settings.".to_string(),
+            "Published gallery target is not configured. Set it in Settings.".to_string(),
             Vec::new(),
         );
     }
@@ -475,18 +483,18 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
 
     let source_dir = if album.summary.has_local {
         resolve_album_path(Path::new(&config.local_root), &normalized).ok()
-    } else if config.nas_mode == NasMode::Local
-        && album.summary.has_nas
-        && !config.nas_local_path.trim().is_empty()
+    } else if config.cloud_mode == CloudMode::Local
+        && album.summary.has_cloud
+        && !config.cloud_local_path.trim().is_empty()
     {
-        resolve_album_path(Path::new(&config.nas_local_path), &normalized).ok()
+        resolve_album_path(Path::new(&config.cloud_local_path), &normalized).ok()
     } else {
         None
     };
 
     if source_dir.is_none() && !plan.to_render.is_empty() {
         return fail(
-            "Album is only on the remote NAS. Pull it to your Mac before publishing to Synology Photos."
+            "Album is only in cloud storage. Pull it to your local workspace before publishing."
                 .to_string(),
             Vec::new(),
         );
@@ -499,10 +507,10 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         return fail(format!("Failed to create staging dir: {}", err), Vec::new());
     }
 
-    let rapid_raw_cli = check_rapidraw_cli(config);
+    let editor_cli = check_editor_cli(&config.editor);
     let mut warnings = Vec::new();
     let mut warned_no_cli = false;
-    let mut used_rapidraw = false;
+    let mut used_editor_cli = false;
     let mut used_fallback = false;
     let mut rendered_count = 0usize;
     let mut skipped_count = 0usize;
@@ -561,7 +569,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
     });
 
     let mut rust_tasks: Vec<(PhotoUnit, String, String)> = Vec::new();
-    let mut rapidraw_tasks: Vec<(PhotoUnit, String, String)> = Vec::new();
+    let mut editor_tasks: Vec<(PhotoUnit, String, String)> = Vec::new();
     let progress_done = Arc::new(AtomicUsize::new(0));
 
     for photo in &plan.eligible {
@@ -569,6 +577,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         let staged_path = staging_dir.join(&output_file_name);
         let fingerprint = compute_photo_publish_fingerprint(
             photo,
+            config.editor.kind,
             config.publish_max_edge_px,
             config.publish_jpeg_quality,
         );
@@ -589,14 +598,14 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
             }
         }
 
-        let prefer_rapidraw = rapid_raw_cli.available
-            && (photo.has_rapid_raw_edits
+        let prefer_editor_cli = editor_cli.available
+            && (photo.has_edits
                 || (photo.jpeg_file.is_none()
                     && photo.other_image_file.is_none()
                     && photo.raw_file.is_some()));
 
-        if prefer_rapidraw {
-            rapidraw_tasks.push((photo.clone(), output_file_name, fingerprint));
+        if prefer_editor_cli {
+            editor_tasks.push((photo.clone(), output_file_name, fingerprint));
         } else {
             rust_tasks.push((photo.clone(), output_file_name, fingerprint));
         }
@@ -751,7 +760,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
                             fingerprint: fingerprint.clone(),
                             size_bytes: rendered_bytes.len() as u64,
                         },
-                        photo.has_rapid_raw_edits,
+                        photo.has_edits,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -761,16 +770,16 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
 
         for outcome in outcomes {
             match outcome {
-                RustRenderOutcome::Rendered(id, rec, has_rr_edits) => {
+                RustRenderOutcome::Rendered(id, rec, has_edits) => {
                     rendered_count += 1;
-                    if has_rr_edits {
+                    if has_edits {
                         used_fallback = true;
                         if !warned_no_cli {
                             warned_no_cli = true;
-                            warnings.push(
-                                "RapidRAW CLI was not found on this host — published preview JPEGs without .rrdata edit rendering."
-                                    .to_string(),
-                            );
+                            warnings.push(format!(
+                                "{} CLI is not available — published preview JPEGs without edit rendering.",
+                                config.editor.name
+                            ));
                         }
                     }
                     next_published.insert(id, rec);
@@ -786,21 +795,21 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         }
     }
 
-    // 2. Bounded concurrent RapidRAW CLI rendering (up to 2 workers)
-    if !rapidraw_tasks.is_empty() {
+    // 2. Bounded concurrent Editor CLI rendering (up to 2 workers)
+    if !editor_tasks.is_empty() {
         let Some(src_dir_owned) = source_dir.clone() else {
             return fail(
-                "Source directory unavailable for RapidRAW rendering.".to_string(),
+                format!("Source directory unavailable for {} rendering.", config.editor.name),
                 warnings,
             );
         };
         let sem = Arc::new(Semaphore::new(2));
         let mut join_set = JoinSet::new();
-        for (photo, output_file_name, fingerprint) in rapidraw_tasks {
+        for (photo, output_file_name, fingerprint) in editor_tasks {
             let sem_c = Arc::clone(&sem);
             let cancel_c = Arc::clone(&cancel_flag);
             let progress_c = Arc::clone(&progress_done);
-            let cli_path = rapid_raw_cli.binary_path.clone();
+            let editor_c = config.editor.clone();
             let src_dir_c = src_dir_owned.clone();
             let staging_c = staging_dir.clone();
             let max_edge = config.publish_max_edge_px;
@@ -813,32 +822,43 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
                 if cancel_c.load(Ordering::SeqCst) {
                     return Err("__CANCELLED__".to_string());
                 }
-                let Some(src_meta) = photo
-                    .raw_file
-                    .as_ref()
-                    .or(photo.jpeg_file.as_ref())
-                    .or(photo.other_image_file.as_ref())
-                else {
+                let Some(src_meta) = resolve_edit_source(&photo) else {
                     return Ok(None);
                 };
                 let src_name = src_meta.name.clone();
                 let src_path = src_dir_c.join(&src_name);
-                let rr_tmp = staging_c.join(format!("{}.rrtmp.jpg", photo.id));
-                if let Err(err) = render_with_rapidraw_cli(&cli_path, &src_path, &rr_tmp, 95).await {
-                    let _ = std::fs::remove_file(&rr_tmp);
-                    return Err(format!("RapidRAW CLI failed for {}: {}", src_name, err));
+                let sidecar_path = photo
+                    .edit_sidecar_file
+                    .as_ref()
+                    .map(|sc| src_dir_c.join(&sc.name));
+                let ed_tmp = staging_c.join(format!("{}.edtmp.jpg", photo.id));
+                if let Err(err) = render_with_editor_cli(
+                    &editor_c,
+                    &src_path,
+                    sidecar_path.as_deref(),
+                    &ed_tmp,
+                    95,
+                )
+                .await
+                {
+                    let _ = std::fs::remove_file(&ed_tmp);
+                    return Err(format!("{} CLI failed for {}: {}", editor_c.name, src_name, err));
                 }
-                let tmp_bytes = std::fs::read(&rr_tmp).unwrap_or_default();
-                let _ = std::fs::remove_file(&rr_tmp);
+                let tmp_bytes = std::fs::read(&ed_tmp).unwrap_or_default();
+                let _ = std::fs::remove_file(&ed_tmp);
                 let display_name = photo.display_name.clone();
                 let photo_id = photo.id.clone();
                 let out_name_for_task = output_file_name.clone();
                 let staged_path = staging_c.join(&output_file_name);
+                let editor_name_for_err = editor_c.name.clone();
                 let rendered_len = tokio::task::spawn_blocking(move || -> Result<u64, String> {
                     let rendered =
                         encode_resized_jpeg_with_metadata(&tmp_bytes, max_edge, jpeg_quality)
                             .map_err(|e| {
-                                format!("Failed to resize RapidRAW output for {}: {}", display_name, e)
+                                format!(
+                                    "Failed to resize {} output for {}: {}",
+                                    editor_name_for_err, display_name, e
+                                )
                             })?;
                     std::fs::write(&staged_path, &rendered).map_err(|e| {
                         format!("Failed to write staged file {}: {}", out_name_for_task, e)
@@ -881,11 +901,11 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
                     current_file_bytes: Some(rendered_len),
                     current_file_total: Some(rendered_len),
                     current_file_percent: Some(100),
-                    message: format!("Rendered {}/{} photo(s) via RapidRAW", done, total_eligible),
+                    message: format!("Rendered {}/{} photo(s) via {}", done, total_eligible, editor_c.name),
                     log_entry: Some(JobLogEntry::now(
                         "render",
                         Some(output_file_name.clone()),
-                        format!("Rendered via RapidRAW {}", output_file_name),
+                        format!("Rendered via {} {}", editor_c.name, output_file_name),
                         Some(rendered_len),
                         None,
                         "done",
@@ -907,7 +927,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
             match res {
                 Ok(Ok(Some((id, mut rec)))) => {
                     rec.output_file_name = format!("{}.jpg", id);
-                    used_rapidraw = true;
+                    used_editor_cli = true;
                     rendered_count += 1;
                     next_published.insert(id, rec);
                 }
@@ -928,10 +948,10 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
         }
     }
 
-    // One-way sync staging -> Synology Photos target via streaming rsync -a --delete
-    let album_target_path = if config.nas_mode == NasMode::Local {
+    // One-way sync staging -> published gallery target via streaming rsync -a --delete
+    let album_target_path = if effective_publish_mode(config) == CloudMode::Local {
         let local_target_dir = match resolve_album_path(
-            Path::new(&config.synology_photos_local_path),
+            Path::new(&config.publish_local_path),
             &normalized,
         ) {
             Ok(p) => p,
@@ -972,14 +992,14 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
             current_file_total: None,
             current_file_percent: None,
             message: format!(
-                "Syncing {} published JPEG(s) to Synology Photos...",
+                "Syncing {} published JPEG(s) to gallery...",
                 preflight_files
             ),
             log_entry: Some(JobLogEntry::now(
                 "info",
                 None,
                 format!(
-                    "Syncing {} file(s) to Synology Photos",
+                    "Syncing {} file(s) to gallery",
                     preflight_files
                 ),
                 (preflight_bytes > 0).then_some(preflight_bytes),
@@ -1013,23 +1033,23 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
     } else {
         let remote_dir = format!(
             "{}/{}",
-            config.synology_photos_remote_path.trim_end_matches('/'),
+            config.publish_remote_path.trim_end_matches('/'),
             normalized
         );
         if let Err(err) = ensure_ssh_dir(config, &remote_dir).await {
             return fail(format!("Failed to create remote publish dir: {}", err), warnings);
         }
-        let user_prefix = if config.nas_ssh_user.trim().is_empty() {
+        let user_prefix = if config.cloud_ssh_user.trim().is_empty() {
             String::new()
         } else {
-            format!("{}@", config.nas_ssh_user)
+            format!("{}@", config.cloud_ssh_user)
         };
         let remote_path_with_slash = format!("{}/", remote_dir);
-        let remote_display = format!("{}{}:{}", user_prefix, config.nas_ssh_host, remote_path_with_slash);
+        let remote_display = format!("{}{}:{}", user_prefix, config.cloud_ssh_host, remote_path_with_slash);
         let remote_spec = format!(
             "{}{}:{}",
             user_prefix,
-            config.nas_ssh_host,
+            config.cloud_ssh_host,
             quote_remote_shell_path(&remote_path_with_slash)
         );
         let src = format!("{}/", staging_dir.to_string_lossy().trim_end_matches('/'));
@@ -1066,14 +1086,14 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
             current_file_total: None,
             current_file_percent: None,
             message: format!(
-                "Uploading {} published JPEG(s) to Synology Photos...",
+                "Uploading {} published JPEG(s) to gallery...",
                 preflight_files
             ),
             log_entry: Some(JobLogEntry::now(
                 "info",
                 None,
                 format!(
-                    "Uploading {} file(s) to Synology Photos over SSH",
+                    "Uploading {} file(s) to gallery over SSH",
                     preflight_files
                 ),
                 (preflight_bytes > 0).then_some(preflight_bytes),
@@ -1108,15 +1128,15 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
 
     let bytes_published: u64 = next_published.values().map(|r| r.size_bytes).sum();
     let removed_count = plan.to_remove.len();
-    let renderer = if used_rapidraw && used_fallback {
+    let renderer = if used_editor_cli && used_fallback {
         PublishRenderer::Mixed
-    } else if used_rapidraw {
-        PublishRenderer::Rapidraw
+    } else if used_editor_cli {
+        PublishRenderer::EditorCli
     } else if used_fallback {
         PublishRenderer::Fallback
     } else if rendered_count > 0 {
-        if rapid_raw_cli.available {
-            PublishRenderer::Rapidraw
+        if editor_cli.available {
+            PublishRenderer::EditorCli
         } else {
             PublishRenderer::Fallback
         }
@@ -1151,7 +1171,7 @@ pub async fn publish_album(config: &AppConfig, album_id: &str) -> PublishJobResu
     };
 
     hub.unregister_job(&job_id);
-    invalidate_nas_scan_cache();
+    invalidate_cloud_scan_cache();
     let duration_ms = job_started.elapsed().as_millis() as u64;
     let avg_speed = if duration_ms > 0 && bytes_published > 0 {
         Some(((bytes_published as f64) / (duration_ms as f64 / 1000.0)).round() as u64)
@@ -1194,15 +1214,16 @@ pub async fn unpublish_album(
     album_id: &str,
     delete_remote: bool,
 ) -> Result<(bool, String, String)> {
-    let parsed = parse_and_validate_album_id(album_id)?;
+    let parsed = validate_album_id(album_id)?;
     let staging_dir = resolve_album_path(&get_publish_staging_dir(), &parsed.normalized_id)?;
     let _ = std::fs::remove_dir_all(&staging_dir);
 
     if delete_remote {
-        if config.nas_mode == NasMode::Local && !config.synology_photos_local_path.trim().is_empty()
+        let pub_mode = effective_publish_mode(config);
+        if pub_mode == CloudMode::Local && !config.publish_local_path.trim().is_empty()
         {
             let local_target_dir = resolve_album_path(
-                Path::new(&config.synology_photos_local_path),
+                Path::new(&config.publish_local_path),
                 &parsed.normalized_id,
             )?;
             let _ = std::fs::remove_dir_all(&local_target_dir);
@@ -1213,31 +1234,31 @@ pub async fn unpublish_album(
                     }
                 }
             }
-        } else if config.nas_mode == NasMode::Ssh
-            && !config.nas_ssh_host.trim().is_empty()
-            && !config.synology_photos_remote_path.trim().is_empty()
+        } else if pub_mode == CloudMode::Ssh
+            && !config.cloud_ssh_host.trim().is_empty()
+            && !config.publish_remote_path.trim().is_empty()
         {
             let remote_dir = format!(
                 "{}/{}",
-                config.synology_photos_remote_path.trim_end_matches('/'),
+                config.publish_remote_path.trim_end_matches('/'),
                 parsed.normalized_id
             );
             let mut args = vec![
                 "-p".to_string(),
-                config.nas_ssh_port.to_string(),
+                config.cloud_ssh_port.to_string(),
                 "-o".to_string(),
                 "BatchMode=yes".to_string(),
                 "-o".to_string(),
                 "ConnectTimeout=6".to_string(),
             ];
-            if !config.nas_ssh_key_path.trim().is_empty() {
+            if !config.cloud_ssh_key_path.trim().is_empty() {
                 args.push("-i".to_string());
-                args.push(config.nas_ssh_key_path.clone());
+                args.push(config.cloud_ssh_key_path.clone());
             }
-            let target = if config.nas_ssh_user.trim().is_empty() {
-                config.nas_ssh_host.clone()
+            let target = if config.cloud_ssh_user.trim().is_empty() {
+                config.cloud_ssh_host.clone()
             } else {
-                format!("{}@{}", config.nas_ssh_user, config.nas_ssh_host)
+                format!("{}@{}", config.cloud_ssh_user, config.cloud_ssh_host)
             };
             args.push(target);
             args.push(format!("rm -rf {}", shell_single_quote(&remote_dir)));
@@ -1311,19 +1332,20 @@ mod tests {
                 kind: crate::models::FileKind::Jpeg,
             }),
             other_image_file: None,
-            rrdata_file: Some(FileEntryMeta {
+            edit_sidecar_file: Some(FileEntryMeta {
                 name: format!("{}.DNG.rrdata", id),
                 size: 120,
                 mtime_ms: 2000.0,
-                kind: crate::models::FileKind::Rrdata,
+                kind: crate::models::FileKind::EditSidecar,
             }),
+            edit_sidecar_editor: Some(EditorKind::RapidRaw),
             xmp_file: Some(FileEntryMeta {
                 name: format!("{}.DNG.xmp", id),
                 size: 200,
                 mtime_ms: 2000.0,
                 kind: crate::models::FileKind::Xmp,
             }),
-            has_rapid_raw_edits: true,
+            has_edits: true,
             total_bytes: 1820,
             captured_at: None,
             mtime_ms: 2000.0,
@@ -1368,13 +1390,15 @@ mod tests {
             .collect();
         assert_eq!(stars5, vec!["P1"]);
 
-        let fp1 = compute_photo_publish_fingerprint(&photos[0], 2560, 85);
+        let fp1 = compute_photo_publish_fingerprint(&photos[0], EditorKind::RapidRaw, 2560, 85);
         let mut edited = photos[0].clone();
-        edited.rrdata_file.as_mut().unwrap().mtime_ms = 9999.0;
-        let fp_edited = compute_photo_publish_fingerprint(&edited, 2560, 85);
-        let fp_quality = compute_photo_publish_fingerprint(&photos[0], 2560, 92);
-        let fp_size = compute_photo_publish_fingerprint(&photos[0], 1920, 85);
+        edited.edit_sidecar_file.as_mut().unwrap().mtime_ms = 9999.0;
+        let fp_edited = compute_photo_publish_fingerprint(&edited, EditorKind::RapidRaw, 2560, 85);
+        let fp_editor = compute_photo_publish_fingerprint(&photos[0], EditorKind::Darktable, 2560, 85);
+        let fp_quality = compute_photo_publish_fingerprint(&photos[0], EditorKind::RapidRaw, 2560, 92);
+        let fp_size = compute_photo_publish_fingerprint(&photos[0], EditorKind::RapidRaw, 1920, 85);
         assert_ne!(fp_edited, fp1);
+        assert_ne!(fp_editor, fp1);
         assert_ne!(fp_quality, fp1);
         assert_ne!(fp_size, fp1);
     }

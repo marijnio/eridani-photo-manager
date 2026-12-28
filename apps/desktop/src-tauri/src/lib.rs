@@ -1,5 +1,5 @@
 use eridani_core::{
-    events::emit_library_changed, scanner::invalidate_nas_scan_cache,
+    events::emit_library_changed, scanner::invalidate_cloud_scan_cache,
     watcher::start_background_watchers,
 };
 use std::sync::Arc;
@@ -109,7 +109,7 @@ pub fn run() {
                         }
                     }
                     "rescan" => {
-                        invalidate_nas_scan_cache();
+                        invalidate_cloud_scan_cache();
                         emit_library_changed("tray_rescan", None);
                     }
                     "quit" => {

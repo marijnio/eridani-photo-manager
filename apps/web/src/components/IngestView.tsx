@@ -8,16 +8,16 @@ import {
   Sparkles,
 } from 'lucide-react';
 import {
+  AppConfig,
   IngestDevice,
   IngestResult,
   IngestScanResult,
-  PHOTO_CATEGORIES,
-  PhotoCategory,
 } from '@eridani/shared';
 import { api, resolveMediaUrl } from '../api/client';
 import { formatBytes } from '../utils/format';
 
 interface IngestViewProps {
+  config: AppConfig | null;
   devices: IngestDevice[];
   onRefreshDevices: () => Promise<void>;
   onIngestComplete: (result: IngestResult) => void;
@@ -26,23 +26,32 @@ interface IngestViewProps {
 }
 
 export function IngestView({
+  config,
   devices,
   onRefreshDevices,
   onIngestComplete,
   onOpenAlbum,
   onNotify,
 }: IngestViewProps) {
+  const roots = config?.roots ?? [];
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [scan, setScan] = useState<IngestScanResult | null>(null);
   const [scanning, setScanning] = useState(false);
   const [selectedPhotoIds, setSelectedPhotoIds] = useState<Set<string>>(new Set());
 
-  const [category, setCategory] = useState<PhotoCategory>('Personal');
+  const [rootId, setRootId] = useState<string>(() => roots[0]?.id ?? '');
   const [albumName, setAlbumName] = useState('');
   const [datePrefix, setDatePrefix] = useState('');
+  const [customRelativePath, setCustomRelativePath] = useState('');
   const [skipAlreadyImported, setSkipAlreadyImported] = useState(true);
   const [ingesting, setIngesting] = useState(false);
   const [lastResult, setLastResult] = useState<IngestResult | null>(null);
+
+  useEffect(() => {
+    if (roots.length > 0 && !roots.some((r) => r.id === rootId)) {
+      setRootId(roots[0].id);
+    }
+  }, [roots, rootId]);
 
   useEffect(() => {
     if (!selectedDeviceId && devices.length > 0) {
@@ -108,10 +117,37 @@ export function IngestView({
     return String(new Date().getFullYear());
   }, [datePrefix]);
 
-  const effectiveFolderName = useMemo(() => {
+  const effectiveDateHyphen = useMemo(() => {
+    const clean = datePrefix.trim().replace(/-/g, '');
+    if (/^\d{8}$/.test(clean)) {
+      return `${clean.slice(0, 4)}-${clean.slice(4, 6)}-${clean.slice(6, 8)}`;
+    }
+    return datePrefix.trim();
+  }, [datePrefix]);
+
+  const relativeAlbumPath = useMemo(() => {
+    if (customRelativePath.trim()) {
+      return customRelativePath.trim().replace(/^\/+|\/+$/g, '');
+    }
+    const tpl = config?.ingestFolderTemplate?.trim() || '{year}/{dateCompact} {title}';
     const cleanTitle = albumName.trim() || 'New Shoot';
-    return datePrefix.trim() ? `${datePrefix.trim()} ${cleanTitle}` : cleanTitle;
-  }, [datePrefix, albumName]);
+    const cleanCompact = datePrefix.trim().replace(/-/g, '');
+    return tpl
+      .replace(/\{year\}/g, effectiveYear)
+      .replace(/\{dateCompact\}/g, cleanCompact)
+      .replace(/\{date\}/g, effectiveDateHyphen)
+      .replace(/\{title\}/g, cleanTitle)
+      .replace(/\/+/g, '/')
+      .replace(/\s+\//g, '/')
+      .replace(/\/\s+/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+      .trim();
+  }, [customRelativePath, config?.ingestFolderTemplate, albumName, datePrefix, effectiveYear, effectiveDateHyphen]);
+
+  const selectedRoot = roots.find((r) => r.id === rootId) ?? roots[0];
+  const fullDestPreview = selectedRoot?.path
+    ? `${selectedRoot.path}/${relativeAlbumPath}`
+    : relativeAlbumPath;
 
   const togglePhoto = (id: string) => {
     setSelectedPhotoIds((prev) => {
@@ -128,15 +164,14 @@ export function IngestView({
   };
 
   const handleImport = async () => {
-    if (!selectedDeviceId || selectedPhotoIds.size === 0) return;
+    if (!selectedDeviceId || selectedPhotoIds.size === 0 || !selectedRoot) return;
     setIngesting(true);
     try {
       const result = await api.runIngest({
         deviceId: selectedDeviceId,
         photoIds: Array.from(selectedPhotoIds),
-        category,
-        year: effectiveYear,
-        albumFolderName: effectiveFolderName,
+        rootId: selectedRoot.id,
+        relativeAlbumPath,
         skipAlreadyImported,
       });
       setLastResult(result);
@@ -180,9 +215,8 @@ export function IngestView({
         <div className="empty-state">
           <h2>No camera or SD card detected</h2>
           <p>
-            Insert an SD card (automatically detected in <span className="mono">/Volumes</span> on
-            macOS) or add a custom ingest folder in Settings. You can also launch the Safe Local
-            Sandbox to test ingest with a simulated Leica SD card.
+            Insert an SD card or removable drive, or add a custom ingest folder in Settings. You can
+            also launch the Safe Local Sandbox to test ingest with a simulated SD card.
           </p>
         </div>
       ) : (
@@ -241,7 +275,7 @@ export function IngestView({
           {scanning ? (
             <div className="empty-state">
               <h2>Scanning device...</h2>
-              <p>Grouping RAW + JPEG pairs and checking against your local &amp; NAS archive.</p>
+              <p>Grouping RAW + JPEG pairs and checking against your local &amp; cloud archive.</p>
             </div>
           ) : scan ? (
             <div className="ingest-layout">
@@ -346,16 +380,16 @@ export function IngestView({
                 </div>
 
                 <div className="field">
-                  <label htmlFor="ingest-category">Archive Root</label>
+                  <label htmlFor="ingest-root">Archive Root</label>
                   <select
-                    id="ingest-category"
+                    id="ingest-root"
                     className="select"
-                    value={category}
-                    onChange={(e) => setCategory(e.target.value as PhotoCategory)}
+                    value={rootId}
+                    onChange={(e) => setRootId(e.target.value)}
                   >
-                    {PHOTO_CATEGORIES.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
+                    {roots.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.label}{r.path ? ` (${r.path}/)` : ' (Single root)'}
                       </option>
                     ))}
                   </select>
@@ -383,9 +417,20 @@ export function IngestView({
                   <input
                     id="ingest-album-name"
                     className="input"
-                    placeholder="e.g. Tschengla"
+                    placeholder="e.g. Mountain Ridge"
                     value={albumName}
                     onChange={(e) => setAlbumName(e.target.value)}
+                  />
+                </div>
+
+                <div className="field">
+                  <label htmlFor="ingest-custom-path">Override Relative Path (optional)</label>
+                  <input
+                    id="ingest-custom-path"
+                    className="input mono"
+                    placeholder={config?.ingestFolderTemplate || '{year}/{dateCompact} {title}'}
+                    value={customRelativePath}
+                    onChange={(e) => setCustomRelativePath(e.target.value)}
                   />
                 </div>
 
@@ -398,10 +443,10 @@ export function IngestView({
                   }}
                 >
                   <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 3 }}>
-                    Destination on Mac
+                    Local Destination
                   </div>
                   <div className="mono" style={{ fontSize: 12, color: 'var(--accent)', wordBreak: 'break-word' }}>
-                    {category}/{effectiveYear}/{effectiveFolderName}
+                    {fullDestPreview}
                   </div>
                 </div>
 
@@ -431,7 +476,7 @@ export function IngestView({
                 >
                   <Sparkles size={14} />
                   {ingesting
-                    ? 'Copying to Mac...'
+                    ? 'Copying to local...'
                     : `Import ${selectedPhotoIds.size} Shot${selectedPhotoIds.size === 1 ? '' : 's'} (${formatBytes(selectedBytes)})`}
                 </button>
               </aside>

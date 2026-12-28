@@ -1,16 +1,20 @@
 import {
   Aperture,
+  Briefcase,
+  Camera,
+  Film,
+  Folder,
   FolderOpen,
+  Globe,
   HardDriveDownload,
+  Layers,
   RefreshCw,
   Send,
   Settings,
-  Briefcase,
+  Star,
   User,
-  Film,
-  Layers,
 } from 'lucide-react';
-import { AlbumSummary, AppConfig, IngestDevice, PhotoCategory } from '@eridani/shared';
+import { AlbumSummary, AppConfig, IngestDevice } from '@eridani/shared';
 
 export type ActiveTab = 'albums' | 'ingest' | 'sync' | 'publish' | 'settings';
 
@@ -20,19 +24,33 @@ interface SidebarProps {
   albums: AlbumSummary[];
   devices: IngestDevice[];
   publishPendingCount: number;
-  selectedCategory: PhotoCategory | 'all';
-  onSelectCategory: (cat: PhotoCategory | 'all') => void;
+  selectedRootId: string | 'all';
+  onSelectRoot: (rootId: string | 'all') => void;
   selectedYear: string | 'all';
   onSelectYear: (year: string | 'all') => void;
-  nasReachable: boolean;
+  cloudReachable: boolean;
+  cloudLabel: string;
   config: AppConfig | null;
 }
 
-const CATEGORY_META: { id: PhotoCategory; label: string; icon: typeof Briefcase }[] = [
-  { id: 'Work', label: 'Work', icon: Briefcase },
-  { id: 'Personal', label: 'Personal', icon: User },
-  { id: 'Analog', label: 'Analog', icon: Film },
-];
+function getRootIcon(iconName: string) {
+  switch (iconName) {
+    case 'camera':
+      return Camera;
+    case 'briefcase':
+      return Briefcase;
+    case 'user':
+      return User;
+    case 'film':
+      return Film;
+    case 'star':
+      return Star;
+    case 'globe':
+      return Globe;
+    default:
+      return Folder;
+  }
+}
 
 export function Sidebar({
   activeTab,
@@ -40,18 +58,27 @@ export function Sidebar({
   albums,
   devices,
   publishPendingCount,
-  selectedCategory,
-  onSelectCategory,
+  selectedRootId,
+  onSelectRoot,
   selectedYear,
   onSelectYear,
-  nasReachable,
+  cloudReachable,
+  cloudLabel,
   config,
 }: SidebarProps) {
+  const conflictCount = albums.filter((a) => a.syncStatus === 'conflict').length;
   const pendingCount = albums.filter(
-    (a) => a.syncStatus === 'local_only' || a.syncStatus === 'out_of_sync',
+    (a) =>
+      a.syncStatus === 'local_only' ||
+      a.syncStatus === 'local_ahead' ||
+      a.syncStatus === 'cloud_ahead' ||
+      a.syncStatus === 'conflict',
   ).length;
 
-  const years = Array.from(new Set(albums.map((a) => a.year))).sort((a, b) => b.localeCompare(a));
+  const years = Array.from(
+    new Set(albums.map((a) => a.year).filter((y): y is string => Boolean(y && y.trim()))),
+  ).sort((a, b) => b.localeCompare(a));
+  const roots = config?.roots ?? [];
 
   return (
     <aside className="sidebar" aria-label="Primary navigation">
@@ -98,9 +125,13 @@ export function Sidebar({
         >
           <span className="nav-item-left">
             <RefreshCw size={16} />
-            <span>Sync NAS</span>
+            <span>Cloud Sync</span>
           </span>
-          {pendingCount > 0 && <span className="nav-count accent">{pendingCount}</span>}
+          {pendingCount > 0 && (
+            <span className={`nav-count ${conflictCount > 0 ? 'danger' : 'accent'}`}>
+              {pendingCount}
+            </span>
+          )}
         </button>
 
         <button
@@ -133,9 +164,9 @@ export function Sidebar({
         <div className="nav-label">Archive Roots</div>
         <button
           id="cat-all"
-          className={`nav-item ${activeTab === 'albums' && selectedCategory === 'all' ? 'active' : ''}`}
+          className={`nav-item ${activeTab === 'albums' && selectedRootId === 'all' ? 'active' : ''}`}
           onClick={() => {
-            onSelectCategory('all');
+            onSelectRoot('all');
             onSelectTab('albums');
           }}
         >
@@ -146,21 +177,22 @@ export function Sidebar({
           <span className="nav-count">{albums.length}</span>
         </button>
 
-        {CATEGORY_META.map(({ id, label, icon: Icon }) => {
-          const count = albums.filter((a) => a.category === id).length;
+        {roots.map((root) => {
+          const Icon = getRootIcon(root.icon);
+          const count = albums.filter((a) => a.rootId === root.id).length;
           return (
             <button
-              key={id}
-              id={`cat-${id.toLowerCase()}`}
-              className={`nav-item ${activeTab === 'albums' && selectedCategory === id ? 'active' : ''}`}
+              key={root.id}
+              id={`root-${root.id.toLowerCase()}`}
+              className={`nav-item ${activeTab === 'albums' && selectedRootId === root.id ? 'active' : ''}`}
               onClick={() => {
-                onSelectCategory(id);
+                onSelectRoot(root.id);
                 onSelectTab('albums');
               }}
             >
               <span className="nav-item-left">
                 <Icon size={15} />
-                <span>{label}</span>
+                <span>{root.label}</span>
               </span>
               <span className="nav-count">{count}</span>
             </button>
@@ -198,18 +230,21 @@ export function Sidebar({
       )}
 
       <div className="sidebar-footer">
-        <div className="nas-pill" title={config?.nasMode === 'ssh' ? config.nasSshHost : config?.nasLocalPath}>
+        <div
+          className="cloud-pill"
+          title={config?.cloudMode === 'ssh' ? config.cloudSshHost : config?.cloudLocalPath}
+        >
           <span
             className={`dot ${
-              config?.sandboxActive ? 'sandbox' : nasReachable ? 'online' : 'offline'
+              config?.sandboxActive ? 'sandbox' : cloudReachable ? 'online' : 'offline'
             }`}
           />
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {config?.sandboxActive
-              ? 'Sandbox NAS Ready'
-              : nasReachable
-                ? `Synology (${config?.nasMode.toUpperCase()})`
-                : 'NAS Offline'}
+              ? 'Sandbox Cloud Ready'
+              : cloudReachable
+                ? `${cloudLabel} (${config?.cloudMode === 'ssh' ? 'SSH' : 'Folder'})`
+                : `${cloudLabel} Offline`}
           </span>
         </div>
       </div>

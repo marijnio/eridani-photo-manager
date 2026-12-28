@@ -59,12 +59,12 @@ pub fn list_ingest_devices(config: &AppConfig) -> Vec<IngestDevice> {
 
     let local_root_abs =
         std::path::absolute(Path::new(&config.local_root)).unwrap_or_else(|_| PathBuf::from(&config.local_root));
-    let nas_local_abs = if config.nas_local_path.trim().is_empty() {
+    let cloud_local_abs = if config.cloud_local_path.trim().is_empty() {
         None
     } else {
         Some(
-            std::path::absolute(Path::new(&config.nas_local_path))
-                .unwrap_or_else(|_| PathBuf::from(&config.nas_local_path)),
+            std::path::absolute(Path::new(&config.cloud_local_path))
+                .unwrap_or_else(|_| PathBuf::from(&config.cloud_local_path)),
         )
     };
 
@@ -78,8 +78,8 @@ pub fn list_ingest_devices(config: &AppConfig) -> Vec<IngestDevice> {
             if resolved == local_root_abs {
                 return;
             }
-            if let Some(ref nas_abs) = nas_local_abs {
-                if &resolved == nas_abs {
+            if let Some(ref cloud_abs) = cloud_local_abs {
+                if &resolved == cloud_abs {
                     return;
                 }
             }

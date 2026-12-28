@@ -1,4 +1,4 @@
-use crate::config::{parse_and_validate_album_id, resolve_album_path};
+use crate::config::{build_album_id_in_root, resolve_album_path};
 use crate::events::{global_event_hub, JobLogEntry, ServerEvent};
 use crate::exif::read_exif_summary;
 use crate::models::{
@@ -6,8 +6,7 @@ use crate::models::{
     IngestRequest, IngestResult, IngestScanResult,
 };
 use crate::scanner::{
-    classify_file_kind, extract_logical_stem, get_cached_nas_scan, invalidate_nas_scan_cache,
-    scan_local_root,
+    classify_file_kind, extract_logical_stem, get_cached_cloud_scan, invalidate_cloud_scan_cache,
 };
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
@@ -78,14 +77,17 @@ fn walk_media_files(root_dir: &Path) -> Vec<DiscoveredFile> {
 async fn build_imported_signature_index(config: &AppConfig) -> HashMap<String, String> {
     let mut index = HashMap::new();
     let local_root = config.local_root.clone();
-    let cats = config.categories.clone();
-    let (local_res, nas_scan) = tokio::join!(
-        tokio::task::spawn_blocking(move || scan_local_root(&local_root, &cats)),
-        get_cached_nas_scan(config, false)
+    let roots = config.roots.clone();
+    let custom_exts = config.editor.sidecar_extensions.clone();
+    let (local_res, cloud_scan) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            crate::scanner::scan_local_root_with_custom(&local_root, &roots, &custom_exts)
+        }),
+        get_cached_cloud_scan(config, false)
     );
     let local_albums = local_res.unwrap_or_default();
 
-    for (album_id, album) in nas_scan.albums {
+    for (album_id, album) in cloud_scan.albums {
         for f in album.files {
             index.insert(format!("{}|{}", f.name.to_ascii_lowercase(), f.size), album_id.clone());
         }
@@ -172,7 +174,7 @@ pub async fn scan_ingest_device(
         let mut existing_album_id: Option<String> = None;
         let mut all_imported = true;
         for f in &grp.files {
-            if matches!(f.kind, FileKind::Rrdata | FileKind::Xmp) {
+            if matches!(f.kind, FileKind::EditSidecar | FileKind::Xmp) {
                 continue;
             }
             if let Some(found) =
@@ -391,13 +393,12 @@ pub async fn run_ingest(
     device: &IngestDevice,
     request: &IngestRequest,
 ) -> Result<IngestResult> {
-    let album_id = format!(
-        "{}/{}/{}",
-        request.category.as_str(),
-        request.year,
-        request.album_folder_name.trim()
-    );
-    let parsed = parse_and_validate_album_id(&album_id)?;
+    let root = config
+        .roots
+        .iter()
+        .find(|r| r.id == request.root_id)
+        .ok_or_else(|| anyhow::anyhow!("Unknown library root \"{}\"", request.root_id))?;
+    let parsed = build_album_id_in_root(root, request.relative_album_path.trim())?;
     let dest_path = resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)?;
 
     let scan = scan_ingest_device(config, device).await;
@@ -644,7 +645,7 @@ pub async fn run_ingest(
 
     skipped_photos += skipped_extra;
     hub.unregister_job(&job_id);
-    invalidate_nas_scan_cache();
+    invalidate_cloud_scan_cache();
     let duration_ms = job_started.elapsed().as_millis() as u64;
     let avg_speed = if duration_ms > 0 && bytes_copied > 0 {
         Some(((bytes_copied as f64) / (duration_ms as f64 / 1000.0)).round() as u64)

@@ -16,6 +16,15 @@ fn decode_xml_entities(value: &str) -> String {
         .replace("&apos;", "'")
 }
 
+fn encode_xml_entities(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 fn extract_attr_or_tag(xml: &str, name: &str) -> Option<String> {
     let escaped = regex::escape(name);
     let attr_re = Regex::new(&format!(r#"(?i){}\s*=\s*"([^"]*)""#, escaped)).ok()?;
@@ -381,6 +390,176 @@ pub fn write_xmp_cull_metadata(
     Ok(parse_xmp_content(&next_xml))
 }
 
+fn replace_or_insert_child_block(xml: &str, tag_name: &str, block_opt: Option<&str>) -> String {
+    let escaped = regex::escape(tag_name);
+    let block_re = Regex::new(&format!(r"(?is)\s*<{}[^>]*>.*?</{}>", escaped, escaped)).unwrap();
+    let self_close_re = Regex::new(&format!(r"(?is)\s*<{}[^>]*/>", escaped)).unwrap();
+    let cleaned = block_re.replace_all(xml, "").into_owned();
+    let cleaned = self_close_re.replace_all(&cleaned, "").into_owned();
+
+    let Some(block) = block_opt else {
+        return cleaned;
+    };
+
+    if let Some(pos) = cleaned.rfind("</rdf:Description>") {
+        format!("{}\n   {}\n  {}", cleaned[..pos].trim_end(), block, &cleaned[pos..])
+    } else {
+        cleaned
+    }
+}
+
+fn expand_self_closing_description(xml: &str) -> String {
+    static SELF_DESC_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SELF_DESC_RE.get_or_init(|| Regex::new(r"(?is)<rdf:Description\b([^>]*)/>").unwrap());
+    if let Some(cap) = re.captures(xml) {
+        let m = cap.get(0).unwrap();
+        let attrs = &cap[1];
+        format!(
+            "{}<rdf:Description{}>\n  </rdf:Description>{}",
+            &xml[..m.start()],
+            attrs,
+            &xml[m.end()..]
+        )
+    } else {
+        xml.to_string()
+    }
+}
+
+fn atomic_write_xmp(path: &Path, content: &str) -> Result<XmpMetadata> {
+    let parent = path.parent().context("XMP path has no parent directory")?;
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sidecar.xmp");
+    let tmp_path = parent.join(format!("{}.tmp.{}", file_name, Uuid::new_v4()));
+    {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(parse_xmp_content(content))
+}
+
+/// Atomically writes merged XMP metadata (rating, pick flag, label, keywords, title, caption)
+/// into an `.xmp` sidecar while preserving existing camera/vendor namespaces and unrelated elements.
+pub fn write_xmp_merged_metadata(path: &Path, merged: &XmpMetadata) -> Result<XmpMetadata> {
+    let rating = merged.rating.map(|r| r.clamp(0, 5));
+    let pick_flag = merged.pick_flag.unwrap_or(PickFlag::None);
+    let label = merged
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(encode_xml_entities);
+    let title = merged
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(encode_xml_entities);
+    let caption = merged
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(encode_xml_entities);
+
+    let mut seen = HashSet::new();
+    let keywords: Vec<String> = merged
+        .keywords
+        .iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty() && seen.insert((*k).to_string()))
+        .map(encode_xml_entities)
+        .collect();
+
+    let needs_children = !keywords.is_empty() || title.is_some() || caption.is_some();
+
+    let base_xml = if path.is_file() {
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        if existing.contains("<rdf:Description") {
+            existing
+        } else {
+            build_minimal_xmp(rating, pick_flag)
+        }
+    } else {
+        build_minimal_xmp(rating, pick_flag)
+    };
+
+    let mut updated = if needs_children {
+        expand_self_closing_description(&base_xml)
+    } else {
+        base_xml
+    };
+
+    static DESC_RE: OnceLock<Regex> = OnceLock::new();
+    let desc_re = DESC_RE.get_or_init(|| Regex::new(r"(?is)<rdf:Description\b[^>]*>").unwrap());
+    if let Some(m) = desc_re.find(&updated) {
+        let mut tag = m.as_str().to_string();
+        tag = ensure_xmlns(&tag, "xmp", "http://ns.adobe.com/xap/1.0/");
+        tag = ensure_xmlns(&tag, "digiKam", "http://www.digikam.org/ns/1.0/");
+        tag = ensure_xmlns(&tag, "xmpDM", "http://ns.adobe.com/xmp/1.0/DynamicMedia/");
+        if needs_children {
+            tag = ensure_xmlns(&tag, "dc", "http://purl.org/dc/elements/1.1/");
+        }
+        let rating_str = rating.map(|r| r.to_string());
+        tag = upsert_xmp_attr(&tag, "xmp:Rating", rating_str.as_deref());
+        let (pick_label, good_opt) = match pick_flag {
+            PickFlag::Pick => ("3", Some("true")),
+            PickFlag::Reject => ("1", Some("false")),
+            PickFlag::None => ("0", None),
+        };
+        tag = upsert_xmp_attr(&tag, "digiKam:PickLabel", Some(pick_label));
+        tag = upsert_xmp_attr(&tag, "xmpDM:good", good_opt);
+        tag = upsert_xmp_attr(&tag, "crs:Pick", None);
+        tag = upsert_xmp_attr(&tag, "xmp:Label", label.as_deref());
+        updated = format!("{}{}{}", &updated[..m.start()], tag, &updated[m.end()..]);
+    }
+
+    static RATING_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let r_re = RATING_TAG_RE
+        .get_or_init(|| Regex::new(r"(?is)<xmp:Rating[^>]*>.*?</xmp:Rating>").unwrap());
+    updated = r_re.replace_all(&updated, "").into_owned();
+
+    let subject_block = if keywords.is_empty() {
+        None
+    } else {
+        let items = keywords
+            .iter()
+            .map(|k| format!("     <rdf:li>{}</rdf:li>", k))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(format!(
+            "<dc:subject>\n    <rdf:Bag>\n{}\n    </rdf:Bag>\n   </dc:subject>",
+            items
+        ))
+    };
+    updated = replace_or_insert_child_block(&updated, "dc:subject", subject_block.as_deref());
+
+    let title_block = title.map(|t| {
+        format!(
+            "<dc:title>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{}</rdf:li>\n    </rdf:Alt>\n   </dc:title>",
+            t
+        )
+    });
+    updated = replace_or_insert_child_block(&updated, "dc:title", title_block.as_deref());
+
+    let desc_block = caption.map(|c| {
+        format!(
+            "<dc:description>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{}</rdf:li>\n    </rdf:Alt>\n   </dc:description>",
+            c
+        )
+    });
+    updated = replace_or_insert_child_block(&updated, "dc:description", desc_block.as_deref());
+
+    atomic_write_xmp(path, &updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +657,57 @@ mod tests {
         assert_eq!(cleared.rating, Some(0));
         assert_eq!(cleared.pick_flag, Some(PickFlag::None));
         assert_eq!(cleared.keywords, vec!["Alps", "Autumn"]);
+    }
+
+    #[test]
+    fn writes_merged_xmp_metadata_roundtrip_and_escapes_entities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xmp_path = tmp.path().join("MERGE_001.xmp");
+
+        let merged = XmpMetadata {
+            rating: Some(5),
+            label: Some("Yellow".to_string()),
+            pick_flag: Some(PickFlag::Pick),
+            keywords: vec![
+                "Dolomites".to_string(),
+                "Sunrise & Fog".to_string(),
+                "Dolomites".to_string(),
+            ],
+            title: Some("Tre Cime <Dawn>".to_string()),
+            caption: Some("Shot \"wide\" at 06:10".to_string()),
+        };
+
+        let written = write_xmp_merged_metadata(&xmp_path, &merged).unwrap();
+        assert_eq!(written.rating, Some(5));
+        assert_eq!(written.label.as_deref(), Some("Yellow"));
+        assert_eq!(written.pick_flag, Some(PickFlag::Pick));
+        assert_eq!(written.keywords, vec!["Dolomites", "Sunrise & Fog"]);
+        assert_eq!(written.title.as_deref(), Some("Tre Cime <Dawn>"));
+        assert_eq!(written.caption.as_deref(), Some("Shot \"wide\" at 06:10"));
+
+        // Preserves custom namespace when updating again
+        let raw = std::fs::read_to_string(&xmp_path).unwrap();
+        let with_custom = raw.replace(
+            "xmlns:xmp=",
+            "xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\" crs:Version=\"15.0\" xmlns:xmp=",
+        );
+        std::fs::write(&xmp_path, with_custom).unwrap();
+
+        let merged2 = XmpMetadata {
+            rating: Some(4),
+            label: None,
+            pick_flag: Some(PickFlag::None),
+            keywords: vec!["Alps".to_string()],
+            title: None,
+            caption: None,
+        };
+        let reread = write_xmp_merged_metadata(&xmp_path, &merged2).unwrap();
+        assert_eq!(reread.rating, Some(4));
+        assert_eq!(reread.label, None);
+        assert_eq!(reread.pick_flag, Some(PickFlag::None));
+        assert_eq!(reread.keywords, vec!["Alps"]);
+        assert_eq!(reread.title, None);
+        let raw2 = std::fs::read_to_string(&xmp_path).unwrap();
+        assert!(raw2.contains("crs:Version=\"15.0\""));
     }
 }

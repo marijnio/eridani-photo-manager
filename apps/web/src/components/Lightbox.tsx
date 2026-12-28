@@ -9,18 +9,37 @@ import {
   RotateCcw,
   X,
 } from 'lucide-react';
-import { PhotoRatingPatch, PhotoUnit } from '@eridani/shared';
+import { EditorCliInfo, EditorKind, PhotoRatingPatch, PhotoUnit } from '@eridani/shared';
 import { resolveMediaUrl } from '../api/client';
-import { formatBytes, formatShortDate } from '../utils/format';
+import { formatBytes, formatShortDate, getFileManagerLabel } from '../utils/format';
+
+function sidecarEditorLabel(kind?: EditorKind): string {
+  switch (kind) {
+    case 'rapid_raw':
+      return 'RapidRAW';
+    case 'darktable':
+      return 'Darktable';
+    case 'raw_therapee':
+      return 'RawTherapee';
+    case 'art':
+      return 'ART';
+    case 'custom':
+      return 'Custom';
+    case 'generic':
+      return 'External';
+    default:
+      return 'Edit';
+  }
+}
 
 interface LightboxProps {
   photos: PhotoUnit[];
   index: number;
-  rapidRawCliAvailable?: boolean;
+  editorCli?: EditorCliInfo;
   onChangeIndex: (next: number) => void;
   onClose: () => void;
-  onOpenRapidRaw: (photo: PhotoUnit) => void;
-  onRevealFinder: (photo: PhotoUnit) => void;
+  onOpenEditor: (photo: PhotoUnit) => void;
+  onRevealFileManager: (photo: PhotoUnit) => void;
   onRatePhoto?: (photo: PhotoUnit, patch: PhotoRatingPatch) => void;
   onEditedPreviewCached?: (photoId: string) => void;
 }
@@ -28,17 +47,19 @@ interface LightboxProps {
 export function Lightbox({
   photos,
   index,
-  rapidRawCliAvailable = false,
+  editorCli,
   onChangeIndex,
   onClose,
-  onOpenRapidRaw,
-  onRevealFinder,
+  onOpenEditor,
+  onRevealFileManager,
   onRatePhoto,
   onEditedPreviewCached,
 }: LightboxProps) {
   const photo = photos[index];
+  const editorName = editorCli?.editorName || 'Editor';
+  const canRenderEdits = Boolean(editorCli?.available && editorCli?.supportsHeadlessRender);
   const canShowEdited = Boolean(
-    photo?.hasRapidRawEdits && rapidRawCliAvailable && photo?.editedThumbnailUrl,
+    photo?.hasEdits && canRenderEdits && photo?.editedThumbnailUrl,
   );
   const [viewMode, setViewMode] = useState<'edited' | 'original'>(
     canShowEdited ? 'edited' : 'original',
@@ -59,17 +80,17 @@ export function Lightbox({
 
   useEffect(() => {
     setViewMode(
-      photo?.hasRapidRawEdits && rapidRawCliAvailable && photo?.editedThumbnailUrl
+      photo?.hasEdits && canRenderEdits && photo?.editedThumbnailUrl
         ? 'edited'
         : 'original',
     );
     setRenderError(null);
     setRenderState('idle');
     setRetryNonce(0);
-  }, [photo?.id, rapidRawCliAvailable]);
+  }, [photo?.id, canRenderEdits]);
 
   useEffect(() => {
-    if (!photo || viewMode !== 'edited' || !editedPreviewUrl || !rapidRawCliAvailable) {
+    if (!photo || viewMode !== 'edited' || !editedPreviewUrl || !canRenderEdits) {
       if (renderState === 'rendering') {
         setRenderState('idle');
       }
@@ -97,7 +118,7 @@ export function Lightbox({
     img.onerror = () => {
       if (cancelled) return;
       setRenderState('error');
-      setRenderError('Could not render RapidRAW edit — showing original preview.');
+      setRenderError(`Could not render ${editorName} edit — showing original preview.`);
     };
     img.src = editedPreviewUrl;
 
@@ -109,7 +130,8 @@ export function Lightbox({
     photo?.editedPreviewCached,
     viewMode,
     editedPreviewUrl,
-    rapidRawCliAvailable,
+    canRenderEdits,
+    editorName,
     retryNonce,
     loadedEditedUrl,
   ]);
@@ -131,12 +153,12 @@ export function Lightbox({
         onChangeIndex(index - 1);
       } else if (e.key === 'ArrowRight' && index < photos.length - 1) {
         onChangeIndex(index + 1);
-      } else if ((e.key === 'o' || e.key === 'O') && photo?.hasRapidRawEdits) {
+      } else if ((e.key === 'o' || e.key === 'O') && photo?.hasEdits) {
         e.preventDefault();
         setViewMode((curr) =>
           curr === 'edited' ? 'original' : canShowEdited ? 'edited' : 'original',
         );
-      } else if (photo && onRatePhoto && photo.location !== 'nas') {
+      } else if (photo && onRatePhoto && photo.location !== 'cloud') {
         if (e.key >= '1' && e.key <= '5') {
           e.preventDefault();
           onRatePhoto(photo, { rating: Number(e.key) });
@@ -163,29 +185,36 @@ export function Lightbox({
   const isDisplayingEdited =
     viewMode === 'edited' && Boolean(editedPreviewUrl) && loadedEditedUrl === editedPreviewUrl;
   const previewUrl = isDisplayingEdited ? editedPreviewUrl : originalPreviewUrl;
-  const previewStatusText = !photo.hasRapidRawEdits
+  const previewStatusText = !photo.hasEdits
     ? 'Original (unedited)'
-    : !rapidRawCliAvailable
-      ? 'RapidRAW CLI not found (check Settings)'
+    : !canRenderEdits
+      ? `${editorName} CLI unavailable (check Settings)`
       : renderState === 'rendering'
         ? 'Rendering…'
         : renderState === 'error'
           ? 'Render failed (showing original)'
           : isDisplayingEdited
-            ? 'RapidRAW Edit'
+            ? `${editorName} Edit`
             : viewMode === 'original'
               ? 'Original (unedited)'
               : 'Ready';
+  const sidecarLabel = photo.hasEdits
+    ? `${sidecarEditorLabel(photo.editSidecarEditor)}${
+        photo.editSidecarFile ? ` (${photo.editSidecarFile.name.split('.').pop()})` : ''
+      }`
+    : 'Unedited';
   const attachedFiles = [
     photo.rawFile,
     photo.jpegFile,
     photo.otherImageFile,
-    photo.rrdataFile,
+    photo.editSidecarFile && photo.editSidecarFile.name !== photo.xmpFile?.name
+      ? photo.editSidecarFile
+      : undefined,
     photo.xmpFile,
   ].filter((f): f is NonNullable<typeof f> => Boolean(f));
   const currentRating = photo.xmp?.rating ?? 0;
   const currentFlag = photo.xmp?.pickFlag ?? 'none';
-  const canCull = Boolean(onRatePhoto) && photo.location !== 'nas';
+  const canCull = Boolean(onRatePhoto) && photo.location !== 'cloud';
 
   return (
     <div className="lightbox-backdrop" role="dialog" aria-modal="true" aria-label={photo.displayName}>
@@ -210,10 +239,10 @@ export function Lightbox({
             onClick={(e) => e.stopPropagation()}
           />
         ) : (
-          <div style={{ color: 'var(--text-secondary)' }}>Preview unavailable (NAS-only file)</div>
+          <div style={{ color: 'var(--text-secondary)' }}>Preview unavailable (cloud-only file)</div>
         )}
 
-        {photo.hasRapidRawEdits && (
+        {photo.hasEdits && (
           <div className="lightbox-mode-bar" onClick={(e) => e.stopPropagation()}>
             <div className="segmented" role="group" aria-label="Preview mode">
               <button
@@ -222,8 +251,8 @@ export function Lightbox({
                 disabled={!canShowEdited}
                 title={
                   canShowEdited
-                    ? 'Show RapidRAW edited preview (key O)'
-                    : 'RapidRAW CLI not found — configure path in Settings'
+                    ? `Show ${editorName} edited preview (key O)`
+                    : `${editorName} CLI unavailable — configure in Settings`
                 }
                 onClick={() => setViewMode('edited')}
               >
@@ -243,7 +272,7 @@ export function Lightbox({
             {renderState === 'rendering' && (
               <span className="lightbox-render-pill">
                 <Loader2 size={12} className="spin" />
-                Rendering RapidRAW edit…
+                Rendering {editorName} edit…
               </span>
             )}
 
@@ -296,19 +325,19 @@ export function Lightbox({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <button
             className="btn btn-primary"
-            onClick={() => onOpenRapidRaw(photo)}
-            disabled={photo.location === 'nas'}
+            onClick={() => onOpenEditor(photo)}
+            disabled={photo.location === 'cloud'}
           >
             <ExternalLink size={14} />
-            Open in RapidRAW
+            Open in {editorName}
           </button>
           <button
             className="btn"
-            onClick={() => onRevealFinder(photo)}
-            disabled={photo.location === 'nas'}
+            onClick={() => onRevealFileManager(photo)}
+            disabled={photo.location === 'cloud'}
           >
             <FolderOpen size={14} />
-            Reveal in Finder
+            Reveal in {getFileManagerLabel()}
           </button>
         </div>
 
@@ -413,20 +442,20 @@ export function Lightbox({
             <span className="kv-key">Location</span>
             <span className="kv-val mono">
               {photo.location === 'both'
-                ? 'Mac + NAS'
+                ? 'Local + Cloud'
                 : photo.location === 'local'
-                  ? 'Mac only'
-                  : 'NAS only'}
+                  ? 'Local only'
+                  : 'Cloud only'}
             </span>
           </div>
         </div>
 
         <div className="inspector-section">
-          <div className="inspector-label">RapidRAW &amp; XMP Sidecar</div>
+          <div className="inspector-label">Edit &amp; XMP Sidecars</div>
           <div className="kv-row">
-            <span className="kv-key">RapidRAW Edit</span>
-            <span className="kv-val" style={{ color: photo.hasRapidRawEdits ? 'var(--accent)' : undefined }}>
-              {photo.hasRapidRawEdits ? 'Edited (.rrdata)' : 'Unedited'}
+            <span className="kv-key">Edit Status</span>
+            <span className="kv-val" style={{ color: photo.hasEdits ? 'var(--accent)' : undefined }}>
+              {sidecarLabel}
             </span>
           </div>
           <div className="kv-row">

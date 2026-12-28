@@ -24,9 +24,9 @@ interface LiveJobBarProps {
 const STORAGE_KEY = 'eridani.jobLogExpanded';
 
 const KIND_LABELS: Record<string, string> = {
-  sync_push: 'Sync to NAS',
-  sync_pull: 'Pull to Mac',
-  sync_offload: 'Offload from Mac',
+  sync_push: 'Sync to Cloud',
+  sync_pull: 'Pull to Local',
+  sync_offload: 'Offload Local',
   ingest: 'Camera Ingest',
   publish: 'Publish',
   render_previews: 'Render Edits',

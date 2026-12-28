@@ -1,14 +1,22 @@
-use crate::config::{parse_and_validate_album_id, resolve_album_path};
+use crate::config::{
+    match_album_root, resolve_album_path, resolve_safe_album_file, validate_album_id,
+};
 use crate::events::{global_event_hub, JobLogEntry, ServerEvent};
 use crate::models::{
-    AppConfig, NasConnectionStatus, NasMode, SyncAction, SyncDiffItem, SyncDiffResult,
-    SyncDirection, SyncJobAction, SyncJobResult, SyncJobStatus,
+    AlbumSyncComparison, AlbumSyncStatus, AppConfig, CloudConnectionStatus, CloudMode, SyncAction,
+    SyncDiffItem, SyncDiffResult, SyncDirection, SyncJobAction, SyncJobResult, SyncJobStatus,
+    SyncResolutionAction, SyncResolveRequest,
 };
 use crate::scanner::{
-    build_nas_remote_spec, build_ssh_rsh_arg, group_files_into_photo_units,
-    invalidate_nas_scan_cache, is_ignored_filename, is_raw_subfolder, scan_directory_files,
+    build_cloud_remote_spec, build_ssh_rsh_arg, get_cached_cloud_scan,
+    invalidate_cloud_scan_cache, is_ignored_filename, is_raw_subfolder,
 };
+use crate::sync_compare::{
+    compare_album, diff_xmp_contents, fetch_cloud_file_to_staging, read_cloud_file_bytes,
+};
+use crate::sync_state::{delete_album_baseline, record_synced_album_baseline};
 use crate::thumbnails::warm_album_offline_covers;
+use crate::xmp::write_xmp_merged_metadata;
 use anyhow::Result;
 use chrono::Utc;
 use regex::Regex;
@@ -52,7 +60,7 @@ pub fn shell_single_quote(input: &str) -> String {
     format!("'{}'", input.replace('\'', "'\\''"))
 }
 
-pub async fn test_nas_connection(config: &AppConfig) -> NasConnectionStatus {
+pub async fn test_cloud_connection(config: &AppConfig) -> CloudConnectionStatus {
     let started = Instant::now();
     let checked_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
@@ -67,8 +75,8 @@ pub async fn test_nas_connection(config: &AppConfig) -> NasConnectionStatus {
             .next()
             .map(|s| s.trim().to_string()),
         _ => {
-            return NasConnectionStatus {
-                mode: config.nas_mode,
+            return CloudConnectionStatus {
+                mode: config.cloud_mode,
                 reachable: false,
                 message: "rsync binary was not found on PATH.".to_string(),
                 latency_ms: None,
@@ -78,53 +86,53 @@ pub async fn test_nas_connection(config: &AppConfig) -> NasConnectionStatus {
         }
     };
 
-    if config.nas_mode == NasMode::Local {
-        if config.nas_local_path.trim().is_empty() {
-            return NasConnectionStatus {
-                mode: NasMode::Local,
+    if config.cloud_mode == CloudMode::Local {
+        if config.cloud_local_path.trim().is_empty() {
+            return CloudConnectionStatus {
+                mode: CloudMode::Local,
                 reachable: false,
-                message: "NAS local / mounted path is not set.".to_string(),
+                message: "Cloud folder path is not set.".to_string(),
                 latency_ms: None,
                 rsync_version: rsync_ver,
                 checked_at,
             };
         }
-        let p = Path::new(&config.nas_local_path);
+        let p = Path::new(&config.cloud_local_path);
         if !p.exists() {
-            return NasConnectionStatus {
-                mode: NasMode::Local,
+            return CloudConnectionStatus {
+                mode: CloudMode::Local,
                 reachable: false,
-                message: format!("Path does not exist or is unmounted: {}", config.nas_local_path),
+                message: format!("Path does not exist or is unmounted: {}", config.cloud_local_path),
                 latency_ms: None,
                 rsync_version: rsync_ver,
                 checked_at,
             };
         }
         if !p.is_dir() {
-            return NasConnectionStatus {
-                mode: NasMode::Local,
+            return CloudConnectionStatus {
+                mode: CloudMode::Local,
                 reachable: false,
-                message: format!("Path is not a directory: {}", config.nas_local_path),
+                message: format!("Path is not a directory: {}", config.cloud_local_path),
                 latency_ms: None,
                 rsync_version: rsync_ver,
                 checked_at,
             };
         }
-        return NasConnectionStatus {
-            mode: NasMode::Local,
+        return CloudConnectionStatus {
+            mode: CloudMode::Local,
             reachable: true,
-            message: format!("Connected to local NAS path ({})", config.nas_local_path),
+            message: format!("Connected to cloud folder ({})", config.cloud_local_path),
             latency_ms: Some(started.elapsed().as_millis() as u64),
             rsync_version: rsync_ver,
             checked_at,
         };
     }
 
-    if config.nas_ssh_host.trim().is_empty() || config.nas_remote_path.trim().is_empty() {
-        return NasConnectionStatus {
-            mode: NasMode::Ssh,
+    if config.cloud_ssh_host.trim().is_empty() || config.cloud_remote_path.trim().is_empty() {
+        return CloudConnectionStatus {
+            mode: CloudMode::Ssh,
             reachable: false,
-            message: "Enter your Synology NAS hostname/IP and remote archive path.".to_string(),
+            message: "Enter your remote server hostname/IP and cloud archive path.".to_string(),
             latency_ms: None,
             rsync_version: rsync_ver,
             checked_at,
@@ -133,24 +141,24 @@ pub async fn test_nas_connection(config: &AppConfig) -> NasConnectionStatus {
 
     let mut args = vec![
         "-p".to_string(),
-        config.nas_ssh_port.to_string(),
+        config.cloud_ssh_port.to_string(),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
         "ConnectTimeout=6".to_string(),
     ];
-    if !config.nas_ssh_key_path.trim().is_empty() {
+    if !config.cloud_ssh_key_path.trim().is_empty() {
         args.push("-i".to_string());
-        args.push(config.nas_ssh_key_path.clone());
+        args.push(config.cloud_ssh_key_path.clone());
     }
-    let target = if config.nas_ssh_user.trim().is_empty() {
-        config.nas_ssh_host.clone()
+    let target = if config.cloud_ssh_user.trim().is_empty() {
+        config.cloud_ssh_host.clone()
     } else {
-        format!("{}@{}", config.nas_ssh_user, config.nas_ssh_host)
+        format!("{}@{}", config.cloud_ssh_user, config.cloud_ssh_host)
     };
     let remote_cmd = format!(
         "test -d {} && which rsync",
-        shell_single_quote(&config.nas_remote_path)
+        shell_single_quote(&config.cloud_remote_path)
     );
     args.push(target.clone());
     args.push(remote_cmd);
@@ -161,12 +169,12 @@ pub async fn test_nas_connection(config: &AppConfig) -> NasConnectionStatus {
     )
     .await
     {
-        Ok(Ok(out)) if out.status.success() => NasConnectionStatus {
-            mode: NasMode::Ssh,
+        Ok(Ok(out)) if out.status.success() => CloudConnectionStatus {
+            mode: CloudMode::Ssh,
             reachable: true,
             message: format!(
                 "Connected to {}:{} over SSH + rsync",
-                target, config.nas_remote_path
+                target, config.cloud_remote_path
             ),
             latency_ms: Some(started.elapsed().as_millis() as u64),
             rsync_version: rsync_ver,
@@ -174,8 +182,8 @@ pub async fn test_nas_connection(config: &AppConfig) -> NasConnectionStatus {
         },
         Ok(Ok(out)) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            NasConnectionStatus {
-                mode: NasMode::Ssh,
+            CloudConnectionStatus {
+                mode: CloudMode::Ssh,
                 reachable: false,
                 message: format!("SSH connection failed: {}", err),
                 latency_ms: Some(started.elapsed().as_millis() as u64),
@@ -183,16 +191,16 @@ pub async fn test_nas_connection(config: &AppConfig) -> NasConnectionStatus {
                 checked_at,
             }
         }
-        Ok(Err(err)) => NasConnectionStatus {
-            mode: NasMode::Ssh,
+        Ok(Err(err)) => CloudConnectionStatus {
+            mode: CloudMode::Ssh,
             reachable: false,
             message: format!("SSH connection failed: {}", err),
             latency_ms: Some(started.elapsed().as_millis() as u64),
             rsync_version: rsync_ver,
             checked_at,
         },
-        Err(_) => NasConnectionStatus {
-            mode: NasMode::Ssh,
+        Err(_) => CloudConnectionStatus {
+            mode: CloudMode::Ssh,
             reachable: false,
             message: "SSH connection timed out.".to_string(),
             latency_ms: Some(started.elapsed().as_millis() as u64),
@@ -270,21 +278,21 @@ fn build_rsync_endpoints(
     album_id: &str,
     direction: SyncDirection,
 ) -> Result<(String, String, Vec<String>)> {
-    let parsed = parse_and_validate_album_id(album_id)?;
+    let parsed = validate_album_id(album_id)?;
     let local_album_dir = resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)?;
     let local_str = format!("{}/", local_album_dir.to_string_lossy().trim_end_matches('/'));
 
-    if config.nas_mode == NasMode::Local {
-        let nas_album_dir =
-            resolve_album_path(Path::new(&config.nas_local_path), &parsed.normalized_id)?;
-        let nas_str = format!("{}/", nas_album_dir.to_string_lossy().trim_end_matches('/'));
+    if config.cloud_mode == CloudMode::Local {
+        let cloud_album_dir =
+            resolve_album_path(Path::new(&config.cloud_local_path), &parsed.normalized_id)?;
+        let cloud_str = format!("{}/", cloud_album_dir.to_string_lossy().trim_end_matches('/'));
         return Ok(match direction {
-            SyncDirection::Push => (local_str, nas_str, Vec::new()),
-            SyncDirection::Pull => (nas_str, local_str, Vec::new()),
+            SyncDirection::Push => (local_str, cloud_str, Vec::new()),
+            SyncDirection::Pull => (cloud_str, local_str, Vec::new()),
         });
     }
 
-    let remote_spec = build_nas_remote_spec(config, &parsed.normalized_id, true);
+    let remote_spec = build_cloud_remote_spec(config, &parsed.normalized_id, true);
     let extra = vec!["-z".to_string(), "-e".to_string(), build_ssh_rsh_arg(config)];
     Ok(match direction {
         SyncDirection::Push => (local_str, remote_spec, extra),
@@ -295,20 +303,20 @@ fn build_rsync_endpoints(
 pub async fn ensure_ssh_dir(config: &AppConfig, remote_dir: &str) -> Result<()> {
     let mut args = vec![
         "-p".to_string(),
-        config.nas_ssh_port.to_string(),
+        config.cloud_ssh_port.to_string(),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
         "ConnectTimeout=6".to_string(),
     ];
-    if !config.nas_ssh_key_path.trim().is_empty() {
+    if !config.cloud_ssh_key_path.trim().is_empty() {
         args.push("-i".to_string());
-        args.push(config.nas_ssh_key_path.clone());
+        args.push(config.cloud_ssh_key_path.clone());
     }
-    let target = if config.nas_ssh_user.trim().is_empty() {
-        config.nas_ssh_host.clone()
+    let target = if config.cloud_ssh_user.trim().is_empty() {
+        config.cloud_ssh_host.clone()
     } else {
-        format!("{}@{}", config.nas_ssh_user, config.nas_ssh_host)
+        format!("{}@{}", config.cloud_ssh_user, config.cloud_ssh_host)
     };
     args.push(target);
     args.push(format!("mkdir -p {}", shell_single_quote(remote_dir)));
@@ -332,21 +340,21 @@ async fn ensure_destination_directory(
     album_id: &str,
     direction: SyncDirection,
 ) -> Result<()> {
-    let parsed = parse_and_validate_album_id(album_id)?;
+    let parsed = validate_album_id(album_id)?;
     if direction == SyncDirection::Pull {
         let local_dir = resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)?;
         std::fs::create_dir_all(local_dir)?;
         return Ok(());
     }
-    if config.nas_mode == NasMode::Local {
-        let nas_dir =
-            resolve_album_path(Path::new(&config.nas_local_path), &parsed.normalized_id)?;
-        std::fs::create_dir_all(nas_dir)?;
+    if config.cloud_mode == CloudMode::Local {
+        let cloud_dir =
+            resolve_album_path(Path::new(&config.cloud_local_path), &parsed.normalized_id)?;
+        std::fs::create_dir_all(cloud_dir)?;
         return Ok(());
     }
     let remote_dir = format!(
         "{}/{}",
-        config.nas_remote_path.trim_end_matches('/'),
+        config.cloud_remote_path.trim_end_matches('/'),
         parsed.normalized_id
     );
     ensure_ssh_dir(config, &remote_dir).await
@@ -409,7 +417,7 @@ pub async fn preview_album_sync_cancellable(
     cancel_flag: Option<&AtomicBool>,
     timeout: Duration,
 ) -> Result<SyncDiffResult> {
-    let parsed = parse_and_validate_album_id(album_id)?;
+    let parsed = validate_album_id(album_id)?;
     let (src, dst, extra_args) = build_rsync_endpoints(config, &parsed.normalized_id, direction)?;
 
     let mut args = vec![
@@ -480,13 +488,13 @@ pub async fn preview_album_sync_cancellable(
     };
 
     if !out.status.success() {
-        if config.nas_mode == NasMode::Local {
+        if config.cloud_mode == CloudMode::Local {
             let local_src_dir = match direction {
                 SyncDirection::Push => {
                     resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)?
                 }
                 SyncDirection::Pull => {
-                    resolve_album_path(Path::new(&config.nas_local_path), &parsed.normalized_id)?
+                    resolve_album_path(Path::new(&config.cloud_local_path), &parsed.normalized_id)?
                 }
             };
             let mut items = Vec::new();
@@ -1088,7 +1096,7 @@ pub async fn run_album_sync(
     album_id: &str,
     direction: SyncDirection,
 ) -> SyncJobResult {
-    let normalized = parse_and_validate_album_id(album_id)
+    let normalized = validate_album_id(album_id)
         .map(|p| p.normalized_id)
         .unwrap_or_else(|_| album_id.to_string());
     let job_id = Uuid::new_v4().to_string()[..8].to_string();
@@ -1145,8 +1153,8 @@ pub async fn run_album_sync(
             format!(
                 "Preparing {} for {}...",
                 match direction {
-                    SyncDirection::Push => "upload to NAS",
-                    SyncDirection::Pull => "download to Mac",
+                    SyncDirection::Push => "upload to cloud",
+                    SyncDirection::Pull => "download to local",
                 },
                 normalized
             ),
@@ -1228,8 +1236,8 @@ pub async fn run_album_sync(
                 )
             } else {
                 match direction {
-                    SyncDirection::Push => "Syncing album to NAS...".to_string(),
-                    SyncDirection::Pull => "Pulling album to Mac...".to_string(),
+                    SyncDirection::Push => "Syncing album to cloud...".to_string(),
+                    SyncDirection::Pull => "Pulling album to local...".to_string(),
                 }
             },
             log_entry: Some(JobLogEntry::now(
@@ -1273,13 +1281,14 @@ pub async fn run_album_sync(
     .await;
 
     hub.unregister_job(&job_id);
-    invalidate_nas_scan_cache();
+    invalidate_cloud_scan_cache();
 
     let duration_ms = job_started.elapsed().as_millis() as u64;
     job.duration_ms = Some(duration_ms);
     job.finished_at = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     match result {
         Ok(res) => {
+            refresh_and_record_baseline(config, &normalized).await;
             job.status = SyncJobStatus::Completed;
             job.transferred_count = res.transferred_count;
             job.bytes_transferred = res.bytes_transferred;
@@ -1295,13 +1304,13 @@ pub async fn run_album_sync(
                 let s = if res.transferred_count == 1 { "" } else { "s" };
                 match direction {
                     SyncDirection::Push => format!(
-                        "Synced {} file{} ({}) to NAS.",
+                        "Synced {} file{} ({}) to cloud.",
                         res.transferred_count,
                         s,
                         format_bytes_human(res.bytes_transferred)
                     ),
                     SyncDirection::Pull => format!(
-                        "Pulled {} file{} ({}) to Mac.",
+                        "Pulled {} file{} ({}) to local.",
                         res.transferred_count,
                         s,
                         format_bytes_human(res.bytes_transferred)
@@ -1335,8 +1344,8 @@ pub async fn run_album_sync(
     job
 }
 
-pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJobResult {
-    let parsed_opt = parse_and_validate_album_id(album_id).ok();
+pub async fn offload_album_from_local(config: &AppConfig, album_id: &str) -> SyncJobResult {
+    let parsed_opt = validate_album_id(album_id).ok();
     let normalized = parsed_opt
         .as_ref()
         .map(|p| p.normalized_id.clone())
@@ -1357,7 +1366,7 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
         bytes_transferred: 0,
         duration_ms: None,
         average_speed_bps: None,
-        message: "Verifying checksums against NAS before offloading...".to_string(),
+        message: "Verifying checksums against cloud before offloading...".to_string(),
         output: String::new(),
     };
 
@@ -1403,7 +1412,7 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
             current_file_total: None,
             current_file_percent: None,
             message: format!(
-                "Verifying checksums against NAS ({} files, {})...",
+                "Verifying checksums against cloud ({} files, {})...",
                 total_files,
                 format_bytes_human(total_bytes)
             ),
@@ -1411,7 +1420,7 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
                 "verify",
                 None,
                 format!(
-                    "Checking {} file(s) ({}) against NAS with rsync --checksum",
+                    "Checking {} file(s) ({}) against cloud with rsync --checksum",
                     total_files,
                     format_bytes_human(total_bytes)
                 ),
@@ -1436,7 +1445,7 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
                 0,
                 verify.raw_output,
                 Some(format!(
-                    "Cannot offload: {} file(s) are not yet synced identically to the NAS. Push to NAS first.",
+                    "Cannot offload: {} file(s) are not yet synced identically to cloud. Sync to cloud first.",
                     verify.total_changes
                 )),
             ));
@@ -1476,12 +1485,34 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
         if let Some(ref parsed) = parsed_opt {
             let local_dir_for_covers = local_dir.clone();
             let norm_id = parsed.normalized_id.clone();
-            let cat = parsed.category;
+            let root = match_album_root(&config.roots, &norm_id)
+                .cloned()
+                .unwrap_or_else(|| crate::models::LibraryRoot {
+                    id: "default".to_string(),
+                    path: String::new(),
+                    label: "Archive".to_string(),
+                    icon: "folder".to_string(),
+                    publish_by_default: true,
+                });
             let year = parsed.year.clone();
             let folder = parsed.folder_name.clone();
+            let custom_exts = config.editor.sidecar_extensions.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let scanned = scan_directory_files(&local_dir_for_covers, &norm_id, cat, &year, &folder);
-                let units = group_files_into_photo_units(&norm_id, &scanned.files, &[], false);
+                let scanned = crate::scanner::scan_directory_files_with_custom(
+                    &local_dir_for_covers,
+                    &norm_id,
+                    &root,
+                    year,
+                    &folder,
+                    &custom_exts,
+                );
+                let units = crate::scanner::group_files_into_photo_units_with_custom(
+                    &norm_id,
+                    &scanned.files,
+                    &[],
+                    false,
+                    &custom_exts,
+                );
                 let preview_names: Vec<String> = units
                     .iter()
                     .filter_map(|u| {
@@ -1566,7 +1597,7 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
     .await;
 
     hub.unregister_job(&job_id);
-    invalidate_nas_scan_cache();
+    invalidate_cloud_scan_cache();
     let duration_ms = job_started.elapsed().as_millis() as u64;
     job.duration_ms = Some(duration_ms);
     job.finished_at = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
@@ -1577,11 +1608,12 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
             job.output = raw;
         }
         Ok((removed, reclaimed, output, None)) => {
+            delete_album_baseline(config, &normalized);
             job.status = SyncJobStatus::Completed;
             job.transferred_count = removed;
             job.bytes_transferred = reclaimed;
             job.message = format!(
-                "Verified on NAS and offloaded {} local file(s) ({}) from Mac.",
+                "Verified in cloud and offloaded {} local file(s) ({}).",
                 removed,
                 format_bytes_human(reclaimed)
             );
@@ -1596,6 +1628,618 @@ pub async fn offload_album_from_mac(config: &AppConfig, album_id: &str) -> SyncJ
     hub.publish(ServerEvent::JobFinished {
         job_id: job.job_id.clone(),
         kind: "sync_offload".to_string(),
+        album_id: Some(normalized),
+        status: match job.status {
+            SyncJobStatus::Completed => "completed",
+            SyncJobStatus::Failed => "failed",
+            SyncJobStatus::Running => "running",
+        }
+        .to_string(),
+        message: job.message.clone(),
+        transferred_count: Some(job.transferred_count),
+        bytes_transferred: Some(job.bytes_transferred),
+        duration_ms: job.duration_ms,
+        average_speed_bps: job.average_speed_bps,
+    });
+    record_job(&job);
+    job
+}
+
+async fn refresh_and_record_baseline(config: &AppConfig, album_id: &str) {
+    let Ok(parsed) = validate_album_id(album_id) else {
+        return;
+    };
+    let Ok(local_dir) = resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)
+    else {
+        return;
+    };
+    let norm = parsed.normalized_id.clone();
+    let root = match_album_root(&config.roots, &norm)
+        .cloned()
+        .unwrap_or_else(|| crate::models::LibraryRoot {
+            id: "default".to_string(),
+            path: String::new(),
+            label: "Archive".to_string(),
+            icon: "folder".to_string(),
+            publish_by_default: true,
+        });
+    let year = parsed.year.clone();
+    let folder = parsed.folder_name.clone();
+    let custom_exts = config.editor.sidecar_extensions.clone();
+    let local_future = tokio::task::spawn_blocking(move || {
+        if local_dir.is_dir() {
+            crate::scanner::scan_directory_files_with_custom(
+                &local_dir,
+                &norm,
+                &root,
+                year,
+                &folder,
+                &custom_exts,
+            )
+            .files
+        } else {
+            Vec::new()
+        }
+    });
+    let (local_res, cloud_scan) = tokio::join!(local_future, get_cached_cloud_scan(config, true));
+    if !cloud_scan.reachable {
+        return;
+    }
+    let local_files = local_res.unwrap_or_default();
+    let cloud_files = cloud_scan
+        .albums
+        .get(&parsed.normalized_id)
+        .map(|s| s.files.as_slice())
+        .unwrap_or(&[]);
+    record_synced_album_baseline(config, &parsed.normalized_id, &local_files, cloud_files);
+}
+
+/// Checks whether a blind one-way Push or Pull would risk overwriting changes on the opposite side
+/// or clobbering unresolved conflicts/deletions. Returns `Some(comparison)` when blocked.
+pub async fn check_safe_one_way_sync(
+    config: &AppConfig,
+    album_id: &str,
+    direction: SyncDirection,
+) -> Result<Option<AlbumSyncComparison>> {
+    let comparison = compare_album(config, album_id, false).await?;
+    let blocked = match (direction, comparison.sync_status) {
+        (_, AlbumSyncStatus::Conflict) => true,
+        (SyncDirection::Push, AlbumSyncStatus::CloudAhead) => true,
+        (SyncDirection::Pull, AlbumSyncStatus::LocalAhead) => true,
+        _ => false,
+    };
+    if blocked {
+        Ok(Some(comparison))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn make_conflict_copy_rel_path(rel_path: &str, stamp: &str) -> String {
+    let normalized = rel_path.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    for sidecar_ext in [".rrdata", ".pp3", ".arp", ".dop", ".cos", ".xmp"] {
+        if lower.ends_with(sidecar_ext) {
+            let split = normalized.len() - sidecar_ext.len();
+            return format!(
+                "{}.cloud-conflict-{}{}",
+                &normalized[..split],
+                stamp,
+                &normalized[split..]
+            );
+        }
+    }
+    if let Some((parent, file_name)) = normalized.rsplit_once('/') {
+        if let Some((stem, ext)) = file_name.rsplit_once('.') {
+            return format!("{}/{}.cloud-conflict-{}.{}", parent, stem, stamp, ext);
+        }
+        return format!("{}/{}.cloud-conflict-{}", parent, file_name, stamp);
+    }
+    if let Some((stem, ext)) = normalized.rsplit_once('.') {
+        return format!("{}.cloud-conflict-{}.{}", stem, stamp, ext);
+    }
+    format!("{}.cloud-conflict-{}", normalized, stamp)
+}
+
+fn write_files_from_tmp(paths: &[String]) -> Result<PathBuf> {
+    let tmp_path = std::env::temp_dir().join(format!("eridani-files-{}.lst", Uuid::new_v4()));
+    let mut buf = Vec::new();
+    for p in paths {
+        buf.extend_from_slice(p.as_bytes());
+        buf.push(0);
+    }
+    std::fs::write(&tmp_path, buf)?;
+    Ok(tmp_path)
+}
+
+struct TmpPathGuard(PathBuf);
+impl Drop for TmpPathGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn delete_remote_ssh_files(
+    config: &AppConfig,
+    album_id: &str,
+    rel_paths: &[String],
+) -> Result<()> {
+    if rel_paths.is_empty() {
+        return Ok(());
+    }
+    let clean_root = config.cloud_remote_path.trim_end_matches('/');
+    let mut quoted_targets = Vec::with_capacity(rel_paths.len());
+    for rel in rel_paths {
+        let full = format!("{}/{}/{}", clean_root, album_id, rel.trim_start_matches('/'));
+        quoted_targets.push(shell_single_quote(&full));
+    }
+
+    let mut args = vec![
+        "-p".to_string(),
+        config.cloud_ssh_port.to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=6".to_string(),
+    ];
+    if !config.cloud_ssh_key_path.trim().is_empty() {
+        args.push("-i".to_string());
+        args.push(config.cloud_ssh_key_path.clone());
+    }
+    let target = if config.cloud_ssh_user.trim().is_empty() {
+        config.cloud_ssh_host.clone()
+    } else {
+        format!("{}@{}", config.cloud_ssh_user, config.cloud_ssh_host)
+    };
+    args.push(target);
+    args.push(format!("rm -f -- {}", quoted_targets.join(" ")));
+
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new("ssh").args(&args).output(),
+    )
+    .await??;
+    if !out.status.success() {
+        anyhow::bail!(
+            "Failed to delete remote cloud files: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+pub async fn execute_sync_resolution(
+    config: &AppConfig,
+    req: SyncResolveRequest,
+) -> SyncJobResult {
+    let normalized = validate_album_id(&req.album_id)
+        .map(|p| p.normalized_id)
+        .unwrap_or_else(|_| req.album_id.clone());
+    let job_id = Uuid::new_v4().to_string()[..8].to_string();
+    let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let job_started = Instant::now();
+    let hub = global_event_hub();
+    let cancel_flag = hub.register_job(&job_id);
+
+    let mut job = SyncJobResult {
+        job_id: job_id.clone(),
+        album_id: normalized.clone(),
+        action: SyncJobAction::Resolve,
+        status: SyncJobStatus::Running,
+        started_at,
+        finished_at: None,
+        transferred_count: 0,
+        bytes_transferred: 0,
+        duration_ms: None,
+        average_speed_bps: None,
+        message: "Applying conflict resolution plan...".to_string(),
+        output: String::new(),
+    };
+
+    hub.publish(ServerEvent::JobProgress {
+        job_id: job_id.clone(),
+        kind: "sync_resolve".to_string(),
+        album_id: Some(normalized.clone()),
+        status: "running".to_string(),
+        phase: Some("transferring".to_string()),
+        indeterminate: true,
+        percent: 0,
+        current_file: None,
+        completed: 0,
+        total: req.decisions.len(),
+        bytes_transferred: Some(0),
+        bytes_total: None,
+        speed_bps: None,
+        eta_seconds: None,
+        elapsed_seconds: Some(0),
+        current_file_bytes: None,
+        current_file_total: None,
+        current_file_percent: None,
+        message: "Validating resolution plan...".to_string(),
+        log_entry: Some(JobLogEntry::now(
+            "info",
+            None,
+            format!("Preparing resolution plan for {}...", normalized),
+            None,
+            None,
+            "info",
+        )),
+    });
+
+    let result: Result<(usize, u64, String)> = async {
+        let parsed = validate_album_id(&normalized)?;
+        let local_dir = resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)?;
+        std::fs::create_dir_all(&local_dir)?;
+
+        let mut keep_both = Vec::new();
+        let mut merge_xmp = Vec::new();
+        let mut push_paths = Vec::new();
+        let mut pull_paths = Vec::new();
+        let mut delete_local = Vec::new();
+        let mut delete_cloud = Vec::new();
+
+        for d in &req.decisions {
+            // Validate every path strictly inside album dir.
+            let _ = resolve_safe_album_file(&local_dir, &d.relative_path)?;
+            let clean = d.relative_path.replace('\\', "/");
+            match d.action {
+                SyncResolutionAction::Unresolved => {
+                    anyhow::bail!(
+                        "Unresolved decision for \"{}\". Choose an action before applying.",
+                        clean
+                    );
+                }
+                SyncResolutionAction::Noop | SyncResolutionAction::Skip => {}
+                SyncResolutionAction::PushToCloud => push_paths.push(clean),
+                SyncResolutionAction::PullToLocal => pull_paths.push(clean),
+                SyncResolutionAction::KeepBoth => keep_both.push(clean),
+                SyncResolutionAction::MergeXmp => merge_xmp.push((clean, d.merged_xmp.clone())),
+                SyncResolutionAction::DeleteLocal => delete_local.push(clean),
+                SyncResolutionAction::DeleteCloud => delete_cloud.push(clean),
+            }
+        }
+
+        let mut total_actions = 0usize;
+        let mut total_bytes = 0u64;
+        let mut log_lines = Vec::new();
+
+        let cloud_scan = get_cached_cloud_scan(config, false).await;
+        let cloud_meta_map: std::collections::HashMap<String, crate::models::FileEntryMeta> =
+            cloud_scan
+                .albums
+                .get(&parsed.normalized_id)
+                .map(|a| a.files.iter().map(|f| (f.name.clone(), f.clone())).collect())
+                .unwrap_or_default();
+
+        // 1. KeepBoth: preserve cloud version as timestamped conflict copy locally, then push both.
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+        for rel in &keep_both {
+            if cancel_flag.load(Ordering::SeqCst) {
+                anyhow::bail!("Cancelled by user");
+            }
+            let cloud_meta = cloud_meta_map.get(rel);
+            let cloud_staged =
+                fetch_cloud_file_to_staging(config, &parsed.normalized_id, rel, cloud_meta).await?;
+            let mut copy_rel = make_conflict_copy_rel_path(rel, &stamp);
+            let mut copy_abs = resolve_safe_album_file(&local_dir, &copy_rel)?;
+            let mut suffix = 1usize;
+            while copy_abs.exists() {
+                copy_rel =
+                    make_conflict_copy_rel_path(rel, &format!("{}-{}", stamp, suffix));
+                copy_abs = resolve_safe_album_file(&local_dir, &copy_rel)?;
+                suffix += 1;
+            }
+            if let Some(parent) = copy_abs.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&cloud_staged, &copy_abs)?;
+            let msg = format!("Saved cloud copy as {}", copy_rel);
+            log_lines.push(msg.clone());
+            hub.publish(ServerEvent::JobProgress {
+                job_id: job_id.clone(),
+                kind: "sync_resolve".to_string(),
+                album_id: Some(parsed.normalized_id.clone()),
+                status: "running".to_string(),
+                phase: Some("transferring".to_string()),
+                indeterminate: true,
+                percent: 15,
+                current_file: Some(copy_rel.clone()),
+                completed: total_actions,
+                total: req.decisions.len(),
+                bytes_transferred: Some(total_bytes),
+                bytes_total: None,
+                speed_bps: None,
+                eta_seconds: None,
+                elapsed_seconds: Some(job_started.elapsed().as_secs()),
+                current_file_bytes: None,
+                current_file_total: None,
+                current_file_percent: None,
+                message: msg.clone(),
+                log_entry: Some(JobLogEntry::now(
+                    "info",
+                    Some(copy_rel.clone()),
+                    msg,
+                    None,
+                    None,
+                    "done",
+                )),
+            });
+            // Push both the original local file and the preserved cloud conflict copy.
+            push_paths.push(rel.clone());
+            push_paths.push(copy_rel);
+        }
+
+        // 2. MergeXmp: write merged metadata locally, then push to cloud.
+        for (rel, merged_opt) in &merge_xmp {
+            if cancel_flag.load(Ordering::SeqCst) {
+                anyhow::bail!("Cancelled by user");
+            }
+            let local_xmp = resolve_safe_album_file(&local_dir, rel)?;
+            let merged = if let Some(m) = merged_opt.clone() {
+                m
+            } else {
+                let local_bytes = std::fs::read(&local_xmp).ok();
+                let cloud_bytes = read_cloud_file_bytes(
+                    config,
+                    &parsed.normalized_id,
+                    rel,
+                    cloud_meta_map.get(rel),
+                    2 * 1024 * 1024,
+                )
+                .await
+                .ok();
+                diff_xmp_contents(rel, local_bytes.as_deref(), cloud_bytes.as_deref(), false)
+                    .merged_preview
+            };
+            write_xmp_merged_metadata(&local_xmp, &merged)?;
+            let msg = format!("Merged XMP metadata for {}", rel);
+            log_lines.push(msg.clone());
+            hub.publish(ServerEvent::JobProgress {
+                job_id: job_id.clone(),
+                kind: "sync_resolve".to_string(),
+                album_id: Some(parsed.normalized_id.clone()),
+                status: "running".to_string(),
+                phase: Some("transferring".to_string()),
+                indeterminate: true,
+                percent: 25,
+                current_file: Some(rel.clone()),
+                completed: total_actions,
+                total: req.decisions.len(),
+                bytes_transferred: Some(total_bytes),
+                bytes_total: None,
+                speed_bps: None,
+                eta_seconds: None,
+                elapsed_seconds: Some(job_started.elapsed().as_secs()),
+                current_file_bytes: None,
+                current_file_total: None,
+                current_file_percent: None,
+                message: msg.clone(),
+                log_entry: Some(JobLogEntry::now(
+                    "update",
+                    Some(rel.clone()),
+                    msg,
+                    None,
+                    None,
+                    "done",
+                )),
+            });
+            push_paths.push(rel.clone());
+        }
+
+        // Deduplicate push/pull lists while preserving order.
+        let dedup = |list: &mut Vec<String>| {
+            let mut seen = std::collections::HashSet::new();
+            list.retain(|p| seen.insert(p.clone()));
+        };
+        dedup(&mut push_paths);
+        dedup(&mut pull_paths);
+
+        // 3. Push selected files Local -> Cloud using portable openrsync/GNU rsync flags (-0 -I --files-from).
+        if !push_paths.is_empty() {
+            ensure_destination_directory(config, &parsed.normalized_id, SyncDirection::Push)
+                .await?;
+            let list_file = write_files_from_tmp(&push_paths)?;
+            let _guard = TmpPathGuard(list_file.clone());
+            let (src, dst, extra_args) =
+                build_rsync_endpoints(config, &parsed.normalized_id, SyncDirection::Push)?;
+            let mut args = vec![
+                "-a".to_string(),
+                "-0".to_string(),
+                "-I".to_string(),
+                format!("--files-from={}", list_file.to_string_lossy()),
+                RSYNC_OUT_FORMAT_ARG.to_string(),
+                "--progress".to_string(),
+            ];
+            for ex in COMMON_EXCLUDES {
+                args.push((*ex).to_string());
+            }
+            args.extend(extra_args);
+            args.push(src);
+            args.push(dst);
+
+            let res = run_rsync_transfer(RsyncTransferOptions {
+                args,
+                direction: SyncDirection::Push,
+                job_id: &job_id,
+                kind: "sync_resolve",
+                album_id: Some(&parsed.normalized_id),
+                cancel_flag: Arc::clone(&cancel_flag),
+                preflight_files: push_paths.len(),
+                preflight_bytes: 0,
+                percent_range: (25, 65),
+                job_started,
+                timeout: Duration::from_secs(600),
+            })
+            .await?;
+            total_actions += res.transferred_count.max(push_paths.len());
+            total_bytes += res.bytes_transferred;
+            if !res.output.is_empty() {
+                log_lines.push(res.output);
+            }
+        }
+
+        // 4. Pull selected files Cloud -> Local using portable openrsync/GNU rsync flags (-0 -I --files-from).
+        if !pull_paths.is_empty() {
+            ensure_destination_directory(config, &parsed.normalized_id, SyncDirection::Pull)
+                .await?;
+            let list_file = write_files_from_tmp(&pull_paths)?;
+            let _guard = TmpPathGuard(list_file.clone());
+            let (src, dst, extra_args) =
+                build_rsync_endpoints(config, &parsed.normalized_id, SyncDirection::Pull)?;
+            let mut args = vec![
+                "-a".to_string(),
+                "-0".to_string(),
+                "-I".to_string(),
+                format!("--files-from={}", list_file.to_string_lossy()),
+                RSYNC_OUT_FORMAT_ARG.to_string(),
+                "--progress".to_string(),
+            ];
+            for ex in COMMON_EXCLUDES {
+                args.push((*ex).to_string());
+            }
+            args.extend(extra_args);
+            args.push(src);
+            args.push(dst);
+
+            let res = run_rsync_transfer(RsyncTransferOptions {
+                args,
+                direction: SyncDirection::Pull,
+                job_id: &job_id,
+                kind: "sync_resolve",
+                album_id: Some(&parsed.normalized_id),
+                cancel_flag: Arc::clone(&cancel_flag),
+                preflight_files: pull_paths.len(),
+                preflight_bytes: 0,
+                percent_range: (65, 92),
+                job_started,
+                timeout: Duration::from_secs(600),
+            })
+            .await?;
+            total_actions += res.transferred_count.max(pull_paths.len());
+            total_bytes += res.bytes_transferred;
+            if !res.output.is_empty() {
+                log_lines.push(res.output);
+            }
+        }
+
+        // 5. Explicitly selected local deletions.
+        for rel in &delete_local {
+            let p = resolve_safe_album_file(&local_dir, rel)?;
+            if p.is_file() {
+                std::fs::remove_file(&p)?;
+                total_actions += 1;
+                let msg = format!("Deleted local file {}", rel);
+                log_lines.push(msg.clone());
+                hub.publish(ServerEvent::JobProgress {
+                    job_id: job_id.clone(),
+                    kind: "sync_resolve".to_string(),
+                    album_id: Some(parsed.normalized_id.clone()),
+                    status: "running".to_string(),
+                    phase: Some("removing".to_string()),
+                    indeterminate: false,
+                    percent: 94,
+                    current_file: Some(rel.clone()),
+                    completed: total_actions,
+                    total: req.decisions.len(),
+                    bytes_transferred: Some(total_bytes),
+                    bytes_total: None,
+                    speed_bps: None,
+                    eta_seconds: None,
+                    elapsed_seconds: Some(job_started.elapsed().as_secs()),
+                    current_file_bytes: None,
+                    current_file_total: None,
+                    current_file_percent: None,
+                    message: msg.clone(),
+                    log_entry: Some(JobLogEntry::now(
+                        "delete",
+                        Some(rel.clone()),
+                        msg,
+                        None,
+                        None,
+                        "done",
+                    )),
+                });
+                if let Some(parent) = p.parent() {
+                    if parent != local_dir {
+                        if let Ok(mut rd) = std::fs::read_dir(parent) {
+                            if rd.next().is_none() {
+                                let _ = std::fs::remove_dir(parent);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Explicitly selected cloud deletions.
+        if !delete_cloud.is_empty() {
+            if config.cloud_mode == CloudMode::Local {
+                let cloud_dir =
+                    resolve_album_path(Path::new(&config.cloud_local_path), &parsed.normalized_id)?;
+                for rel in &delete_cloud {
+                    let p = resolve_safe_album_file(&cloud_dir, rel)?;
+                    if p.is_file() {
+                        std::fs::remove_file(&p)?;
+                        total_actions += 1;
+                        let msg = format!("Deleted cloud file {}", rel);
+                        log_lines.push(msg.clone());
+                        if let Some(parent) = p.parent() {
+                            if parent != cloud_dir {
+                                if let Ok(mut rd) = std::fs::read_dir(parent) {
+                                    if rd.next().is_none() {
+                                        let _ = std::fs::remove_dir(parent);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                delete_remote_ssh_files(config, &parsed.normalized_id, &delete_cloud).await?;
+                total_actions += delete_cloud.len();
+                for rel in &delete_cloud {
+                    log_lines.push(format!("Deleted cloud file {}", rel));
+                }
+            }
+        }
+
+        Ok((total_actions, total_bytes, log_lines.join("\n")))
+    }
+    .await;
+
+    hub.unregister_job(&job_id);
+    invalidate_cloud_scan_cache();
+    let duration_ms = job_started.elapsed().as_millis() as u64;
+    job.duration_ms = Some(duration_ms);
+    job.finished_at = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    match result {
+        Ok((count, bytes, output)) => {
+            refresh_and_record_baseline(config, &normalized).await;
+            job.status = SyncJobStatus::Completed;
+            job.transferred_count = count;
+            job.bytes_transferred = bytes;
+            job.average_speed_bps = if duration_ms > 0 && bytes > 0 {
+                Some(((bytes as f64) / (duration_ms as f64 / 1000.0)).round() as u64)
+            } else {
+                None
+            };
+            job.output = output;
+            job.message = format!(
+                "Resolved sync plan ({} action{}, {}).",
+                count,
+                if count == 1 { "" } else { "s" },
+                format_bytes_human(bytes)
+            );
+        }
+        Err(err) => {
+            job.status = SyncJobStatus::Failed;
+            job.message = err.to_string();
+            job.output = job.message.clone();
+        }
+    }
+    hub.publish(ServerEvent::JobFinished {
+        job_id: job.job_id.clone(),
+        kind: "sync_resolve".to_string(),
         album_id: Some(normalized),
         status: match job.status {
             SyncJobStatus::Completed => "completed",

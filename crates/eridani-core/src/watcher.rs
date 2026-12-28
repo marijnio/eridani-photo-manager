@@ -1,7 +1,7 @@
-use crate::config::load_config;
+use crate::config::{load_config, validate_album_id};
 use crate::devices::list_ingest_devices;
 use crate::events::{emit_library_changed, global_event_hub, ServerEvent};
-use crate::scanner::invalidate_nas_scan_cache;
+use crate::scanner::{invalidate_cloud_scan_cache, is_raw_subfolder};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -35,16 +35,30 @@ fn should_ignore_path(path: &Path) -> bool {
 
 fn infer_album_id_from_path(root: &Path, changed: &Path) -> Option<String> {
     let rel = changed.strip_prefix(root).ok()?;
-    let parts: Vec<String> = rel
+    let mut parts: Vec<String> = rel
         .components()
-        .take(3)
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
-    if parts.len() == 3 && parts[1].len() == 4 && parts[1].chars().all(|c| c.is_ascii_digit()) {
-        Some(format!("{}/{}/{}", parts[0], parts[1], parts[2]))
-    } else {
-        None
+    if parts.is_empty() {
+        return None;
     }
+    let looks_like_file = changed.is_file()
+        || (!changed.is_dir()
+            && parts
+                .last()
+                .map(|p| Path::new(p).extension().is_some())
+                .unwrap_or(false));
+    if looks_like_file {
+        parts.pop();
+    }
+    if parts.last().map(|p| is_raw_subfolder(p)).unwrap_or(false) {
+        parts.pop();
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let candidate = parts.join("/");
+    validate_album_id(&candidate).ok().map(|p| p.normalized_id)
 }
 
 fn create_fs_watcher(
@@ -157,7 +171,7 @@ pub fn start_background_watchers() -> tokio::task::JoinHandle<()> {
                 }
                 () = &mut debounce, if pending_album.is_some() => {
                     let album_id = pending_album.take().flatten();
-                    invalidate_nas_scan_cache();
+                    invalidate_cloud_scan_cache();
                     emit_library_changed("fs_change", album_id);
                 }
                 Some(()) = dev_rx.recv() => {

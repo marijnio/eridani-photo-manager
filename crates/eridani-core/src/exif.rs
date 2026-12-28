@@ -210,8 +210,8 @@ mod tests {
     #[test]
     fn persists_exif_cache_in_redb_across_memory_reset() {
         let tmp = tempfile::tempdir().unwrap();
-        let prev = std::env::var("ERIDANI_CONFIG_DIR").ok();
-        std::env::set_var("ERIDANI_CONFIG_DIR", tmp.path());
+        let prev = std::env::var("ERIDANI_HOME").ok();
+        std::env::set_var("ERIDANI_HOME", tmp.path());
         cache_db::reset_cache_handles();
         reset_exif_memory_cache();
 
@@ -236,9 +236,9 @@ mod tests {
         assert_eq!(loaded.iso, Some(400));
 
         if let Some(p) = prev {
-            std::env::set_var("ERIDANI_CONFIG_DIR", p);
+            std::env::set_var("ERIDANI_HOME", p);
         } else {
-            std::env::remove_var("ERIDANI_CONFIG_DIR");
+            std::env::remove_var("ERIDANI_HOME");
         }
     }
 }
