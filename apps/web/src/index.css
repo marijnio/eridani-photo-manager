@@ -234,6 +234,51 @@ button {
   gap: 8px;
 }
 
+.sidebar-manual-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  text-decoration: none;
+  font-size: 12.5px;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.sidebar-manual-link:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+.card-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.card-header-row h2 {
+  margin: 0;
+}
+
+.doc-help-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  text-decoration: none;
+  transition: color var(--transition-fast);
+}
+
+.doc-help-link:hover {
+  color: var(--accent);
+}
+
 .cloud-pill {
   display: flex;
   align-items: center;
@@ -2994,3 +3039,172 @@ button {
   display: flex;
   flex-direction: column;
 }
+
+/* Folder Hierarchy Browser & Multi-Export UI */
+.album-breadcrumb {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.export-count-chip {
+  color: #7ab8f5;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(122, 184, 245, 0.12);
+  font-size: 10.5px;
+}
+
+.folder-breadcrumb-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 14px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.folder-crumb {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.folder-crumb:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+.folder-crumb.active {
+  color: var(--accent);
+  font-weight: 600;
+  background: var(--accent-soft);
+}
+
+.folder-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.folder-nav-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.folder-nav-card:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-surface-elevated);
+}
+
+.folder-nav-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.folder-nav-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-nav-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.export-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 99px;
+  background: rgba(122, 184, 245, 0.22);
+  border: 1px solid rgba(122, 184, 245, 0.45);
+  color: #b7dafc;
+  backdrop-filter: blur(4px);
+}
+
+.lightbox-export-select {
+  width: auto;
+  padding: 4px 8px;
+  font-size: 12px;
+  height: 28px;
+}
+
+.export-inspector-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.export-inspector-row.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.export-inspector-preview-btn {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  color: var(--text-primary);
+}
+
+.export-inspector-preview-btn:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.export-inspector-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.export-inspector-path {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+

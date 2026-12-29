@@ -43,9 +43,21 @@ export function IngestView({
   const [albumName, setAlbumName] = useState('');
   const [datePrefix, setDatePrefix] = useState('');
   const [customRelativePath, setCustomRelativePath] = useState('');
+  const [rawSubfolderEnabled, setRawSubfolderEnabled] = useState<boolean>(() =>
+    Boolean(config?.ingestRawSubfolder?.trim()),
+  );
+  const [rawSubfolderName, setRawSubfolderName] = useState<string>(
+    () => config?.ingestRawSubfolder?.trim() || 'Raw',
+  );
   const [skipAlreadyImported, setSkipAlreadyImported] = useState(true);
   const [ingesting, setIngesting] = useState(false);
   const [lastResult, setLastResult] = useState<IngestResult | null>(null);
+
+  useEffect(() => {
+    const cfgRaw = config?.ingestRawSubfolder?.trim() ?? '';
+    setRawSubfolderEnabled(Boolean(cfgRaw));
+    if (cfgRaw) setRawSubfolderName(cfgRaw);
+  }, [config?.ingestRawSubfolder]);
 
   useEffect(() => {
     if (roots.length > 0 && !roots.some((r) => r.id === rootId)) {
@@ -125,6 +137,18 @@ export function IngestView({
     return datePrefix.trim();
   }, [datePrefix]);
 
+  const effectiveMonth = useMemo(() => {
+    const m = effectiveDateHyphen.match(/^\d{4}-(\d{2})-/);
+    if (m) return m[1];
+    return String(new Date().getMonth() + 1).padStart(2, '0');
+  }, [effectiveDateHyphen]);
+
+  const effectiveDay = useMemo(() => {
+    const m = effectiveDateHyphen.match(/^\d{4}-\d{2}-(\d{2})$/);
+    if (m) return m[1];
+    return String(new Date().getDate()).padStart(2, '0');
+  }, [effectiveDateHyphen]);
+
   const relativeAlbumPath = useMemo(() => {
     if (customRelativePath.trim()) {
       return customRelativePath.trim().replace(/^\/+|\/+$/g, '');
@@ -134,6 +158,8 @@ export function IngestView({
     const cleanCompact = datePrefix.trim().replace(/-/g, '');
     return tpl
       .replace(/\{year\}/g, effectiveYear)
+      .replace(/\{month\}/g, effectiveMonth)
+      .replace(/\{day\}/g, effectiveDay)
       .replace(/\{dateCompact\}/g, cleanCompact)
       .replace(/\{date\}/g, effectiveDateHyphen)
       .replace(/\{title\}/g, cleanTitle)
@@ -142,12 +168,22 @@ export function IngestView({
       .replace(/\/\s+/g, '/')
       .replace(/^\/+|\/+$/g, '')
       .trim();
-  }, [customRelativePath, config?.ingestFolderTemplate, albumName, datePrefix, effectiveYear, effectiveDateHyphen]);
+  }, [
+    customRelativePath,
+    config?.ingestFolderTemplate,
+    albumName,
+    datePrefix,
+    effectiveYear,
+    effectiveMonth,
+    effectiveDay,
+    effectiveDateHyphen,
+  ]);
 
   const selectedRoot = roots.find((r) => r.id === rootId) ?? roots[0];
   const fullDestPreview = selectedRoot?.path
     ? `${selectedRoot.path}/${relativeAlbumPath}`
     : relativeAlbumPath;
+  const effectiveRawSubfolder = rawSubfolderEnabled ? rawSubfolderName.trim() : '';
 
   const togglePhoto = (id: string) => {
     setSelectedPhotoIds((prev) => {
@@ -173,6 +209,7 @@ export function IngestView({
         rootId: selectedRoot.id,
         relativeAlbumPath,
         skipAlreadyImported,
+        rawSubfolder: effectiveRawSubfolder,
       });
       setLastResult(result);
       onIngestComplete(result);
@@ -436,6 +473,46 @@ export function IngestView({
 
                 <div
                   style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                    padding: '10px 12px',
+                    borderRadius: 6,
+                    background: 'var(--bg-canvas)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      fontSize: 12.5,
+                      color: 'var(--text-secondary)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      id="ingest-raw-subfolder-toggle"
+                      type="checkbox"
+                      checked={rawSubfolderEnabled}
+                      onChange={(e) => setRawSubfolderEnabled(e.target.checked)}
+                    />
+                    Place RAW files in a subfolder
+                  </label>
+                  {rawSubfolderEnabled && (
+                    <input
+                      id="ingest-raw-subfolder-name"
+                      className="input mono"
+                      placeholder="Raw"
+                      value={rawSubfolderName}
+                      onChange={(e) => setRawSubfolderName(e.target.value)}
+                    />
+                  )}
+                </div>
+
+                <div
+                  style={{
                     padding: '10px 12px',
                     borderRadius: 6,
                     background: 'var(--bg-canvas)',
@@ -448,6 +525,11 @@ export function IngestView({
                   <div className="mono" style={{ fontSize: 12, color: 'var(--accent)', wordBreak: 'break-word' }}>
                     {fullDestPreview}
                   </div>
+                  {effectiveRawSubfolder && (
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                      RAWs → {fullDestPreview}/{effectiveRawSubfolder}/
+                    </div>
+                  )}
                 </div>
 
                 <label

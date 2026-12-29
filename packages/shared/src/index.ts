@@ -65,6 +65,15 @@ export type CloudMode = 'ssh' | 'local' | 'rclone';
 
 export type PublishTargetKind = 'folder_local' | 'folder_ssh' | 'immich';
 
+export type PublishSourceMode = 'auto' | 'prefer_export' | 'export_only';
+
+export interface FolderRulesConfig {
+  sourceSubfolders: string[];
+  exportSubfolders: string[];
+  ignoredSubfolders: string[];
+  excludeExportsFromCloudSync: boolean;
+}
+
 export interface PublishProfile {
   id: string;
   name: string;
@@ -83,6 +92,8 @@ export interface PublishProfile {
   defaultSelectionMode: PublishSelectionMode;
   defaultMinRating: number;
   includedRootIds: string[];
+  sourceMode: PublishSourceMode;
+  preferredExportSubfolder: string;
 }
 
 export interface PublishProfileSummary {
@@ -137,6 +148,10 @@ export interface AppConfig {
   roots: LibraryRoot[];
   /** Default relative folder template for camera ingest */
   ingestFolderTemplate: string;
+  /** Optional subfolder inside ingested albums for RAW files (empty = flat alongside JPEGs) */
+  ingestRawSubfolder: string;
+  /** Role-based rules for subfolders inside album directories */
+  folderRules: FolderRulesConfig;
   /** Whether sandbox mode is active */
   sandboxActive: boolean;
 }
@@ -172,6 +187,14 @@ export interface ExifSummary {
   height?: number;
 }
 
+export interface ExportFileEntry {
+  file: FileEntryMeta;
+  subfolder: string;
+  variantLabel: string;
+  location: 'local' | 'cloud' | 'both';
+  thumbnailUrl?: string;
+}
+
 export interface PhotoUnit {
   /** Logical filename stem (e.g. "IMG_1234") */
   id: string;
@@ -184,6 +207,9 @@ export interface PhotoUnit {
   editSidecarFile?: FileEntryMeta;
   editSidecarEditor?: EditorKind;
   xmpFile?: FileEntryMeta;
+  exports: ExportFileEntry[];
+  isStandaloneExport: boolean;
+  exportSubfolder?: string;
   hasEdits: boolean;
   totalBytes: number;
   capturedAt?: string;
@@ -208,6 +234,7 @@ export interface AlbumSummary {
   rootId: string;
   rootLabel: string;
   rootPublishByDefault: boolean;
+  parentSegments: string[];
   year?: string;
   folderName: string;
   datePrefix?: string;
@@ -224,6 +251,8 @@ export interface AlbumSummary {
   jpegCount: number;
   videoCount?: number;
   editedCount: number;
+  exportCount: number;
+  exportSubfolders: string[];
   latestMtimeMs: number;
   coverThumbnails: string[];
   /** True if local and cloud differ in file count, size, or modified timestamps */
@@ -344,6 +373,7 @@ export interface IngestRequest {
   rootId: string;
   relativeAlbumPath: string;
   skipAlreadyImported: boolean;
+  rawSubfolder?: string;
 }
 
 export interface IngestResult {

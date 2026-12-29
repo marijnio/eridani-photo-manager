@@ -108,6 +108,90 @@ pub enum PublishTargetKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FolderRulesConfig {
+    #[serde(default = "default_source_subfolders")]
+    pub source_subfolders: Vec<String>,
+    #[serde(default = "default_export_subfolders")]
+    pub export_subfolders: Vec<String>,
+    #[serde(default = "default_ignored_subfolders")]
+    pub ignored_subfolders: Vec<String>,
+    #[serde(default)]
+    pub exclude_exports_from_cloud_sync: bool,
+}
+
+impl Default for FolderRulesConfig {
+    fn default() -> Self {
+        Self {
+            source_subfolders: default_source_subfolders(),
+            export_subfolders: default_export_subfolders(),
+            ignored_subfolders: default_ignored_subfolders(),
+            exclude_exports_from_cloud_sync: false,
+        }
+    }
+}
+
+fn default_source_subfolders() -> Vec<String> {
+    vec![
+        "Raw",
+        "RAWs",
+        "Originals",
+        "Masters",
+        "DNG",
+        "JPG",
+        "JPEG",
+        "SOOC",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_export_subfolders() -> Vec<String> {
+    vec![
+        "Exports",
+        "Export",
+        "Edits",
+        "Edited",
+        "Final",
+        "Finals",
+        "Output",
+        "Web",
+        "Print",
+        "Social",
+        "Selects",
+        "darktable_exported",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_ignored_subfolders() -> Vec<String> {
+    vec![
+        "CaptureOne",
+        ".dtrash",
+        "Lightroom",
+        "Proxies",
+        "Cache",
+        "Trash",
+        "Rejects",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishSourceMode {
+    #[default]
+    Auto,
+    PreferExport,
+    ExportOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PublishProfile {
     pub id: String,
     pub name: String,
@@ -140,6 +224,10 @@ pub struct PublishProfile {
     pub default_min_rating: i32,
     #[serde(default)]
     pub included_root_ids: Vec<String>,
+    #[serde(default)]
+    pub source_mode: PublishSourceMode,
+    #[serde(default)]
+    pub preferred_export_subfolder: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +278,10 @@ pub struct AppConfig {
     pub roots: Vec<LibraryRoot>,
     #[serde(default = "default_ingest_folder_template")]
     pub ingest_folder_template: String,
+    #[serde(default)]
+    pub ingest_raw_subfolder: String,
+    #[serde(default)]
+    pub folder_rules: FolderRulesConfig,
     #[serde(default)]
     pub sandbox_active: bool,
 }
@@ -249,6 +341,8 @@ pub struct AppConfigPatch {
     pub editor: Option<EditorConfig>,
     pub roots: Option<Vec<LibraryRoot>>,
     pub ingest_folder_template: Option<String>,
+    pub ingest_raw_subfolder: Option<String>,
+    pub folder_rules: Option<FolderRulesConfig>,
     pub sandbox_active: Option<bool>,
 }
 
@@ -334,6 +428,17 @@ pub enum PhotoLocation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportFileEntry {
+    pub file: FileEntryMeta,
+    pub subfolder: String,
+    pub variant_label: String,
+    pub location: PhotoLocation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PhotoUnit {
     pub id: String,
     pub album_id: String,
@@ -352,6 +457,12 @@ pub struct PhotoUnit {
     pub edit_sidecar_editor: Option<EditorKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xmp_file: Option<FileEntryMeta>,
+    #[serde(default)]
+    pub exports: Vec<ExportFileEntry>,
+    #[serde(default)]
+    pub is_standalone_export: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_subfolder: Option<String>,
     pub has_edits: bool,
     pub total_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,6 +490,8 @@ pub struct AlbumSummary {
     pub root_id: String,
     pub root_label: String,
     pub root_publish_by_default: bool,
+    #[serde(default)]
+    pub parent_segments: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub year: Option<String>,
     pub folder_name: String,
@@ -398,6 +511,10 @@ pub struct AlbumSummary {
     #[serde(default)]
     pub video_count: usize,
     pub edited_count: usize,
+    #[serde(default)]
+    pub export_count: usize,
+    #[serde(default)]
+    pub export_subfolders: Vec<String>,
     pub latest_mtime_ms: f64,
     pub cover_thumbnails: Vec<String>,
     pub has_pending_changes: bool,
@@ -614,6 +731,8 @@ pub struct IngestRequest {
     pub relative_album_path: String,
     #[serde(default = "default_true")]
     pub skip_already_imported: bool,
+    #[serde(default)]
+    pub raw_subfolder: Option<String>,
 }
 
 fn default_true() -> bool {

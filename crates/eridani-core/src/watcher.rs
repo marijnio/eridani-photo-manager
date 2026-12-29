@@ -1,7 +1,8 @@
-use crate::config::{load_config, validate_album_id};
+use crate::config::{is_single_root_mode, load_config, validate_album_id};
 use crate::devices::list_ingest_devices;
 use crate::events::{emit_library_changed, global_event_hub, ServerEvent};
-use crate::scanner::{invalidate_cloud_scan_cache, is_raw_subfolder};
+use crate::models::{FolderRulesConfig, LibraryRoot};
+use crate::scanner::{classify_subfolder, invalidate_cloud_scan_cache, SubfolderRole};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -33,7 +34,12 @@ fn should_ignore_path(path: &Path) -> bool {
     false
 }
 
-fn infer_album_id_from_path(root: &Path, changed: &Path) -> Option<String> {
+fn infer_album_id_from_path(
+    root: &Path,
+    changed: &Path,
+    roots: &[LibraryRoot],
+    rules: &FolderRulesConfig,
+) -> Option<String> {
     let rel = changed.strip_prefix(root).ok()?;
     let mut parts: Vec<String> = rel
         .components()
@@ -51,8 +57,29 @@ fn infer_album_id_from_path(root: &Path, changed: &Path) -> Option<String> {
     if looks_like_file {
         parts.pop();
     }
-    if parts.last().map(|p| is_raw_subfolder(p)).unwrap_or(false) {
-        parts.pop();
+    if parts.is_empty() {
+        return None;
+    }
+
+    for seg in &parts {
+        if classify_subfolder(seg, rules) == SubfolderRole::Ignored {
+            return None;
+        }
+    }
+
+    let min_album_segments = if is_single_root_mode(roots) { 1 } else { 2 };
+    if parts.len() > min_album_segments {
+        if let Some(export_idx) = (min_album_segments..parts.len())
+            .find(|&i| classify_subfolder(&parts[i], rules) == SubfolderRole::Export)
+        {
+            parts.truncate(export_idx);
+        } else if parts
+            .last()
+            .map(|p| classify_subfolder(p, rules) == SubfolderRole::Source)
+            .unwrap_or(false)
+        {
+            parts.pop();
+        }
     }
     if parts.is_empty() {
         return None;
@@ -161,7 +188,7 @@ pub fn start_background_watchers() -> tokio::task::JoinHandle<()> {
                     );
                 }
                 Some(path) = fs_rx.recv() => {
-                    let album_id = infer_album_id_from_path(&local_root, &path);
+                    let album_id = infer_album_id_from_path(&local_root, &path, &cfg.roots, &cfg.folder_rules);
                     pending_album = match pending_album.take() {
                         None => Some(album_id),
                         Some(existing) if existing == album_id => Some(existing),

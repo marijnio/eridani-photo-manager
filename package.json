@@ -5,7 +5,8 @@
   "description": "Folder-first local photo manager with Rust backend (Axum + SIMD + libwebp) and React UI",
   "workspaces": [
     "packages/*",
-    "apps/*"
+    "apps/*",
+    "docs"
   ],
   "scripts": {
     "dev": "npm run build -w @eridani/shared && concurrently -k -n server,web -c cyan,yellow \"cargo run -p eridani-server\" \"npm run dev -w @eridani/web\"",
@@ -13,7 +14,10 @@
     "test": "cargo test --workspace",
     "typecheck": "npm run typecheck -w @eridani/shared && npm run typecheck -w @eridani/web && cargo check --workspace",
     "desktop:check": "cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml",
-    "start": "./target/release/eridani-server"
+    "start": "./target/release/eridani-server",
+    "docs:dev": "npm run dev -w @eridani/docs",
+    "docs:build": "npm run build -w @eridani/docs",
+    "docs:preview": "npm run preview -w @eridani/docs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

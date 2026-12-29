@@ -16,7 +16,8 @@ use crate::models::{
 use crate::scanner::{
     build_cloud_remote_spec, build_ssh_rsh_arg, extract_logical_stem,
     extract_logical_stem_with_custom, get_cached_cloud_scan, group_files_into_photo_units,
-    group_files_into_photo_units_with_custom, scan_directory_files_with_custom,
+    group_files_into_photo_units_with_rules, is_file_in_export_subfolder,
+    scan_directory_files_with_rules,
 };
 use std::sync::OnceLock;
 use crate::sync::preview_album_sync;
@@ -322,16 +323,18 @@ pub async fn compare_album(
     let year = parsed.year.clone();
     let folder = parsed.folder_name.clone();
     let custom_exts = config.editor.sidecar_extensions.clone();
+    let rules = config.folder_rules.clone();
 
     let local_future = tokio::task::spawn_blocking(move || {
         if local_dir.is_dir() {
-            Some(scan_directory_files_with_custom(
+            Some(scan_directory_files_with_rules(
                 &local_dir,
                 &norm_id_local,
                 &root,
                 year,
                 &folder,
                 &custom_exts,
+                &rules,
             ))
         } else {
             None
@@ -342,11 +345,29 @@ pub async fn compare_album(
     let local_scanned = local_res.unwrap_or(None);
     let cloud_scanned = cloud_scan.albums.get(&parsed.normalized_id);
 
-    let local_files = local_scanned
+    let local_files_owned: Vec<FileEntryMeta> = local_scanned
         .as_ref()
         .map(|s| s.files.as_slice())
-        .unwrap_or(&[]);
-    let cloud_files = cloud_scanned.map(|s| s.files.as_slice()).unwrap_or(&[]);
+        .unwrap_or(&[])
+        .iter()
+        .filter(|f| {
+            !config.folder_rules.exclude_exports_from_cloud_sync
+                || !is_file_in_export_subfolder(&f.name, &config.folder_rules)
+        })
+        .cloned()
+        .collect();
+    let cloud_files_owned: Vec<FileEntryMeta> = cloud_scanned
+        .map(|s| s.files.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|f| {
+            !config.folder_rules.exclude_exports_from_cloud_sync
+                || !is_file_in_export_subfolder(&f.name, &config.folder_rules)
+        })
+        .cloned()
+        .collect();
+    let local_files = local_files_owned.as_slice();
+    let cloud_files = cloud_files_owned.as_slice();
 
     if !cloud_scan.reachable {
         let status = if local_scanned.is_some() {
@@ -1340,20 +1361,22 @@ pub async fn render_compare_preview(
             if !sc_path.is_file() {
                 bail!("Local sidecar file not found");
             }
-            let scanned = scan_directory_files_with_custom(
+            let scanned = scan_directory_files_with_rules(
                 &local_album_dir,
                 &parsed.normalized_id,
                 &root,
                 parsed.year.clone(),
                 &parsed.folder_name,
                 custom_exts,
+                &config.folder_rules,
             );
-            let units = group_files_into_photo_units_with_custom(
+            let units = group_files_into_photo_units_with_rules(
                 &parsed.normalized_id,
                 &scanned.files,
                 &[],
                 false,
                 custom_exts,
+                &config.folder_rules,
             );
             let stem = extract_logical_stem_with_custom(&rel_clean, custom_exts);
             let unit = units
@@ -1402,13 +1425,14 @@ pub async fn render_compare_preview(
         let sc_hash = sha256_prefix(&sha256_hex(&cloud_sc_bytes), 16);
 
         let local_files = if local_album_dir.is_dir() {
-            scan_directory_files_with_custom(
+            scan_directory_files_with_rules(
                 &local_album_dir,
                 &parsed.normalized_id,
                 &root,
                 parsed.year.clone(),
                 &parsed.folder_name,
                 custom_exts,
+                &config.folder_rules,
             )
             .files
         } else {
@@ -1419,12 +1443,13 @@ pub async fn render_compare_preview(
             .get(&parsed.normalized_id)
             .map(|a| a.files.as_slice())
             .unwrap_or(&[]);
-        let units = group_files_into_photo_units_with_custom(
+        let units = group_files_into_photo_units_with_rules(
             &parsed.normalized_id,
             &local_files,
             cloud_files,
             config.cloud_mode == CloudMode::Local,
             custom_exts,
+            &config.folder_rules,
         );
         let stem = extract_logical_stem_with_custom(&rel_clean, custom_exts);
         let unit = units

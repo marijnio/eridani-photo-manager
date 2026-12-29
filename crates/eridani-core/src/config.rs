@@ -1,7 +1,7 @@
 use crate::editors::default_editor_config;
 use crate::models::{
-    AppConfig, AppConfigPatch, CloudMode, LibraryRoot, PublishProfile, PublishSelectionMode,
-    PublishTargetKind,
+    AppConfig, AppConfigPatch, CloudMode, FolderRulesConfig, LibraryRoot, PublishProfile,
+    PublishSelectionMode, PublishSourceMode, PublishTargetKind,
 };
 use anyhow::{bail, Result};
 use regex::Regex;
@@ -30,6 +30,8 @@ pub fn default_publish_profiles() -> Vec<PublishProfile> {
         default_selection_mode: PublishSelectionMode::AllNonRejected,
         default_min_rating: 3,
         included_root_ids: Vec::new(),
+        source_mode: PublishSourceMode::Auto,
+        preferred_export_subfolder: String::new(),
     }]
 }
 
@@ -136,6 +138,8 @@ pub fn default_config() -> AppConfig {
         editor: default_editor_config(),
         roots: default_roots(),
         ingest_folder_template: "{year}/{dateCompact} {title}".to_string(),
+        ingest_raw_subfolder: String::new(),
+        folder_rules: FolderRulesConfig::default(),
         sandbox_active: false,
     }
 }
@@ -280,6 +284,72 @@ pub fn validate_publish_profiles(profiles: &[PublishProfile]) -> Result<()> {
     Ok(())
 }
 
+fn is_valid_ignored_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('\0')
+        && !seg.contains('/')
+        && !seg.contains('\\')
+}
+
+fn dedupe_segments_ci(list: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in list {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub fn normalize_folder_rules(rules: &mut FolderRulesConfig) {
+    rules.source_subfolders = dedupe_segments_ci(&rules.source_subfolders);
+    rules.export_subfolders = dedupe_segments_ci(&rules.export_subfolders);
+    rules.ignored_subfolders = dedupe_segments_ci(&rules.ignored_subfolders);
+}
+
+pub fn validate_folder_rules(rules: &FolderRulesConfig) -> Result<()> {
+    let mut source_set = HashSet::new();
+    for seg in &rules.source_subfolders {
+        if !is_valid_segment(seg) {
+            bail!(
+                "Invalid source subfolder name \"{}\": must be a single safe folder name",
+                seg
+            );
+        }
+        source_set.insert(seg.to_ascii_lowercase());
+    }
+    for seg in &rules.export_subfolders {
+        if !is_valid_segment(seg) {
+            bail!(
+                "Invalid export subfolder name \"{}\": must be a single safe folder name",
+                seg
+            );
+        }
+        if source_set.contains(&seg.to_ascii_lowercase()) {
+            bail!(
+                "Subfolder \"{}\" cannot appear in both source and export subfolder lists",
+                seg
+            );
+        }
+    }
+    for seg in &rules.ignored_subfolders {
+        if !is_valid_ignored_segment(seg) {
+            bail!(
+                "Invalid ignored subfolder name \"{}\": must be a single folder name without path separators",
+                seg
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_config(cfg: &AppConfig) -> Result<()> {
     if cfg.local_root.trim().is_empty() {
         bail!("localRoot cannot be empty");
@@ -290,6 +360,14 @@ pub fn validate_config(cfg: &AppConfig) -> Result<()> {
     if cfg.editor.name.trim().is_empty() {
         bail!("editor.name cannot be empty");
     }
+    let raw_sub = cfg.ingest_raw_subfolder.trim();
+    if !raw_sub.is_empty() && !is_valid_segment(raw_sub) {
+        bail!(
+            "Invalid ingestRawSubfolder \"{}\": must be empty or a single safe folder name",
+            raw_sub
+        );
+    }
+    validate_folder_rules(&cfg.folder_rules)?;
     validate_publish_profiles(&cfg.publish_profiles)?;
     validate_roots(&cfg.roots)?;
     Ok(())
@@ -387,6 +465,13 @@ pub fn save_config(patch: AppConfigPatch) -> Result<AppConfig> {
             trimmed.to_string()
         };
     }
+    if let Some(v) = patch.ingest_raw_subfolder {
+        current.ingest_raw_subfolder = v.trim().to_string();
+    }
+    if let Some(mut v) = patch.folder_rules {
+        normalize_folder_rules(&mut v);
+        current.folder_rules = v;
+    }
     if let Some(v) = patch.sandbox_active {
         current.sandbox_active = v;
     }
@@ -469,6 +554,24 @@ pub fn validate_album_id(album_id: &str) -> Result<NormalizedAlbumId> {
 
 pub fn is_single_root_mode(roots: &[LibraryRoot]) -> bool {
     roots.len() == 1 && roots[0].path.trim().is_empty()
+}
+
+pub fn extract_parent_segments(roots: &[LibraryRoot], normalized_album_id: &str) -> Vec<String> {
+    let cleaned = normalized_album_id.replace('\\', "/");
+    let parts: Vec<&str> = cleaned
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let start = if is_single_root_mode(roots) { 0 } else { 1 };
+    let end = parts.len().saturating_sub(1);
+    if start >= end {
+        return Vec::new();
+    }
+    parts[start..end].iter().map(|s| (*s).to_string()).collect()
 }
 
 pub fn match_album_root<'a>(roots: &'a [LibraryRoot], album_id: &str) -> Option<&'a LibraryRoot> {
@@ -656,5 +759,59 @@ mod tests {
         assert!(resolve_safe_album_file(base, "../secret").is_err());
         assert!(resolve_safe_album_file(base, "Raw/../secret").is_err());
         assert!(resolve_safe_album_file(base, "").is_err());
+    }
+
+    #[test]
+    fn validates_and_normalizes_folder_rules() {
+        let mut defaults = FolderRulesConfig::default();
+        assert!(validate_folder_rules(&defaults).is_ok());
+        defaults.source_subfolders.push("  raw ".into());
+        defaults.ignored_subfolders.push(".dtrash".into());
+        defaults.ignored_subfolders.push("  ".into());
+        let src_before = defaults.source_subfolders.len();
+        normalize_folder_rules(&mut defaults);
+        assert_eq!(defaults.source_subfolders.len(), src_before - 1);
+        assert!(validate_folder_rules(&defaults).is_ok());
+
+        let mut bad_overlap = FolderRulesConfig::default();
+        bad_overlap.export_subfolders.push("RAW".into());
+        assert!(validate_folder_rules(&bad_overlap).is_err());
+
+        let mut bad_traversal = FolderRulesConfig::default();
+        bad_traversal.source_subfolders.push("../escape".into());
+        assert!(validate_folder_rules(&bad_traversal).is_err());
+
+        let mut bad_sep = FolderRulesConfig::default();
+        bad_sep.ignored_subfolders.push("a/b".into());
+        assert!(validate_folder_rules(&bad_sep).is_err());
+    }
+
+    #[test]
+    fn extracts_parent_segments_for_single_and_multi_root() {
+        let single = vec![LibraryRoot {
+            id: "default".into(),
+            path: "".into(),
+            label: "Archive".into(),
+            icon: "camera".into(),
+            publish_by_default: true,
+        }];
+        assert_eq!(
+            extract_parent_segments(&single, "2026/08/21"),
+            vec!["2026".to_string(), "08".to_string()]
+        );
+        assert!(extract_parent_segments(&single, "Flat").is_empty());
+
+        let multi = vec![LibraryRoot {
+            id: "clients".into(),
+            path: "Clients".into(),
+            label: "Clients".into(),
+            icon: "briefcase".into(),
+            publish_by_default: false,
+        }];
+        assert_eq!(
+            extract_parent_segments(&multi, "Clients/Acme/2026/Shoot"),
+            vec!["Acme".to_string(), "2026".to_string()]
+        );
+        assert!(extract_parent_segments(&multi, "Clients/Shoot").is_empty());
     }
 }

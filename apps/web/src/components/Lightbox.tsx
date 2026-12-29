@@ -52,11 +52,13 @@ interface LightboxProps {
   onChangeIndex: (next: number) => void;
   onClose: () => void;
   onOpenEditor: (photo: PhotoUnit) => void;
-  onRevealFileManager: (photo: PhotoUnit) => void;
+  onRevealFileManager: (photo: PhotoUnit, filename?: string) => void;
   onRatePhoto?: (photo: PhotoUnit, patch: PhotoRatingPatch) => void;
   onBatchUpdateMetadata?: (patch: BatchMetadataPatch) => Promise<void>;
   onEditedPreviewCached?: (photoId: string) => void;
 }
+
+type LightboxViewMode = 'edited' | 'original' | `export:${number}`;
 
 export function Lightbox({
   photos,
@@ -93,7 +95,7 @@ export function Lightbox({
   const canShowEdited = Boolean(
     photo?.hasEdits && canRenderEdits && photo?.editedThumbnailUrl,
   );
-  const [viewMode, setViewMode] = useState<'edited' | 'original'>(
+  const [viewMode, setViewMode] = useState<LightboxViewMode>(
     canShowEdited ? 'edited' : 'original',
   );
   const [loadedEditedUrl, setLoadedEditedUrl] = useState<string | null>(null);
@@ -259,11 +261,20 @@ export function Lightbox({
         } else if (index < photos.length - 1) {
           onChangeIndex(index + 1);
         }
-      } else if ((e.key === 'o' || e.key === 'O') && photo?.hasEdits) {
+      } else if ((e.key === 'o' || e.key === 'O') && photo && (photo.hasEdits || (photo.exports?.length ?? 0) > 0)) {
         e.preventDefault();
-        setViewMode((curr) =>
-          curr === 'edited' ? 'original' : canShowEdited ? 'edited' : 'original',
-        );
+        const modes: LightboxViewMode[] = [];
+        if (photo.hasEdits && canShowEdited) modes.push('edited');
+        modes.push('original');
+        (photo.exports ?? []).forEach((exp, i) => {
+          if (exp.thumbnailUrl) modes.push(`export:${i}`);
+        });
+        if (modes.length > 1) {
+          setViewMode((curr) => {
+            const idxNow = modes.indexOf(curr);
+            return modes[(idxNow + 1) % modes.length];
+          });
+        }
       } else if (photo && onRatePhoto && photo.location !== 'cloud') {
         if (e.key >= '1' && e.key <= '5') {
           e.preventDefault();
@@ -300,22 +311,42 @@ export function Lightbox({
 
   if (!photo) return null;
 
+  const exportsList = photo.exports ?? [];
+  const activeExportIndex = viewMode.startsWith('export:')
+    ? Number(viewMode.slice('export:'.length))
+    : -1;
+  const activeExport =
+    activeExportIndex >= 0 && activeExportIndex < exportsList.length
+      ? exportsList[activeExportIndex]
+      : null;
+  const activeExportPreviewUrl = activeExport?.thumbnailUrl
+    ? resolveMediaUrl(`${activeExport.thumbnailUrl}?variant=preview`)
+    : undefined;
+
   const isDisplayingEdited =
     viewMode === 'edited' && Boolean(editedPreviewUrl) && loadedEditedUrl === editedPreviewUrl;
-  const previewUrl = isDisplayingEdited ? editedPreviewUrl : originalPreviewUrl;
-  const previewStatusText = !photo.hasEdits
-    ? 'Original (unedited)'
-    : !canRenderEdits
-      ? `${editorName} CLI unavailable (check Settings)`
-      : renderState === 'rendering'
-        ? 'Rendering…'
-        : renderState === 'error'
-          ? 'Render failed (showing original)'
-          : isDisplayingEdited
-            ? `${editorName} Edit`
-            : viewMode === 'original'
-              ? 'Original (unedited)'
-              : 'Ready';
+  const previewUrl = activeExportPreviewUrl
+    ? activeExportPreviewUrl
+    : isDisplayingEdited
+      ? editedPreviewUrl
+      : originalPreviewUrl;
+  const previewStatusText = activeExport
+    ? `Export: ${activeExport.variantLabel}`
+    : !photo.hasEdits
+      ? photo.isStandaloneExport
+        ? `Export (${photo.exportSubfolder || 'export'})`
+        : 'Original (unedited)'
+      : !canRenderEdits
+        ? `${editorName} CLI unavailable (check Settings)`
+        : renderState === 'rendering'
+          ? 'Rendering…'
+          : renderState === 'error'
+            ? 'Render failed (showing original)'
+            : isDisplayingEdited
+              ? `${editorName} Edit`
+              : viewMode === 'original'
+                ? 'Original (unedited)'
+                : 'Ready';
   const sidecarLabel = photo.hasEdits
     ? `${sidecarEditorLabel(photo.editSidecarEditor)}${
         photo.editSidecarFile ? ` (${photo.editSidecarFile.name.split('.').pop()})` : ''
@@ -566,31 +597,72 @@ export function Lightbox({
             </span>
           )}
 
-          {photo.hasEdits && !isStandaloneVideo && (
+          {(photo.hasEdits || exportsList.length > 0) && !isStandaloneVideo && (
             <>
               <div className="segmented" role="group" aria-label="Preview mode">
+                {photo.hasEdits && (
+                  <button
+                    type="button"
+                    className={viewMode === 'edited' && canShowEdited ? 'active' : ''}
+                    disabled={!canShowEdited}
+                    title={
+                      canShowEdited
+                        ? `Show ${editorName} edited preview (key O)`
+                        : `${editorName} CLI unavailable — configure in Settings`
+                    }
+                    onClick={() => setViewMode('edited')}
+                  >
+                    Edited
+                  </button>
+                )}
                 <button
                   type="button"
-                  className={viewMode === 'edited' && canShowEdited ? 'active' : ''}
-                  disabled={!canShowEdited}
-                  title={
-                    canShowEdited
-                      ? `Show ${editorName} edited preview (key O)`
-                      : `${editorName} CLI unavailable — configure in Settings`
+                  className={
+                    viewMode === 'original' || (viewMode === 'edited' && !canShowEdited)
+                      ? 'active'
+                      : ''
                   }
-                  onClick={() => setViewMode('edited')}
-                >
-                  Edited
-                </button>
-                <button
-                  type="button"
-                  className={viewMode === 'original' || !canShowEdited ? 'active' : ''}
                   title="Show original unedited preview (key O)"
                   onClick={() => setViewMode('original')}
                 >
                   Original
                 </button>
+                {exportsList.length > 0 && exportsList.length <= 3 &&
+                  exportsList.map((exp, idx) => (
+                    <button
+                      key={exp.file.name}
+                      type="button"
+                      disabled={!exp.thumbnailUrl}
+                      className={viewMode === `export:${idx}` ? 'active' : ''}
+                      title={`${exp.file.name} (key O)`}
+                      onClick={() => setViewMode(`export:${idx}`)}
+                    >
+                      {exp.variantLabel}
+                    </button>
+                  ))}
               </div>
+              {exportsList.length > 3 && (
+                <select
+                  className="select lightbox-export-select"
+                  aria-label="Select export version"
+                  value={viewMode.startsWith('export:') ? viewMode : ''}
+                  onChange={(e) => {
+                    if (e.target.value) setViewMode(e.target.value as LightboxViewMode);
+                    else setViewMode('original');
+                  }}
+                >
+                  <option value="">Exports ({exportsList.length})</option>
+                  {exportsList.map((exp, idx) => (
+                    <option
+                      key={exp.file.name}
+                      value={`export:${idx}`}
+                      disabled={!exp.thumbnailUrl}
+                    >
+                      {exp.variantLabel}
+                    </option>
+                  ))}
+                </select>
+              )}
               <kbd className="keycap">O</kbd>
             </>
           )}
@@ -905,6 +977,50 @@ export function Lightbox({
             </form>
           )}
         </div>
+
+        {exportsList.length > 0 && (
+          <div className="inspector-section">
+            <div className="inspector-label">Exports ({exportsList.length})</div>
+            <div className="file-list">
+              {exportsList.map((exp, idx) => {
+                const isActive = viewMode === `export:${idx}`;
+                return (
+                  <div
+                    key={exp.file.name}
+                    className={`export-inspector-row ${isActive ? 'active' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="export-inspector-preview-btn"
+                      disabled={!exp.thumbnailUrl}
+                      title={`Preview ${exp.variantLabel}`}
+                      onClick={() => setViewMode(`export:${idx}`)}
+                    >
+                      <span className="export-inspector-label">{exp.variantLabel}</span>
+                      <span className="export-inspector-path mono" title={exp.file.name}>
+                        {exp.file.name}
+                      </span>
+                    </button>
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>
+                      {formatBytes(exp.file.size)}
+                    </span>
+                    {exp.location !== 'cloud' && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: '2px 5px', height: 'auto' }}
+                        title={`Reveal ${exp.file.name} in ${getFileManagerLabel()}`}
+                        onClick={() => onRevealFileManager(photo, exp.file.name)}
+                      >
+                        <FolderOpen size={12} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="inspector-section">
           <div className="inspector-label">Grouped Files on Disk ({attachedFiles.length})</div>

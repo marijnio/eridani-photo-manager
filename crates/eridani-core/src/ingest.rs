@@ -1,4 +1,4 @@
-use crate::config::{build_album_id_in_root, resolve_album_path};
+use crate::config::{build_album_id_in_root, is_valid_segment, resolve_album_path};
 use crate::events::{global_event_hub, JobLogEntry, ServerEvent};
 use crate::exif::read_exif_summary;
 use crate::models::{
@@ -7,6 +7,7 @@ use crate::models::{
 };
 use crate::scanner::{
     classify_file_kind, extract_logical_stem, get_cached_cloud_scan, invalidate_cloud_scan_cache,
+    is_file_in_export_subfolder,
 };
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
@@ -79,22 +80,36 @@ async fn build_imported_signature_index(config: &AppConfig) -> HashMap<String, S
     let local_root = config.local_root.clone();
     let roots = config.roots.clone();
     let custom_exts = config.editor.sidecar_extensions.clone();
+    let rules = config.folder_rules.clone();
     let (local_res, cloud_scan) = tokio::join!(
         tokio::task::spawn_blocking(move || {
-            crate::scanner::scan_local_root_with_custom(&local_root, &roots, &custom_exts)
+            crate::scanner::scan_local_root_with_rules(&local_root, &roots, &custom_exts, &rules)
         }),
         get_cached_cloud_scan(config, false)
     );
     let local_albums = local_res.unwrap_or_default();
 
+    let mut insert_file = |rel_name: &str, size: u64, album_id: &str| {
+        if is_file_in_export_subfolder(rel_name, &config.folder_rules) {
+            return;
+        }
+        let base = rel_name
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel_name)
+            .to_ascii_lowercase();
+        index.insert(format!("{}|{}", base, size), album_id.to_string());
+    };
+
     for (album_id, album) in cloud_scan.albums {
         for f in album.files {
-            index.insert(format!("{}|{}", f.name.to_ascii_lowercase(), f.size), album_id.clone());
+            insert_file(&f.name, f.size, &album_id);
         }
     }
     for (album_id, album) in local_albums {
         for f in album.files {
-            index.insert(format!("{}|{}", f.name.to_ascii_lowercase(), f.size), album_id.clone());
+            insert_file(&f.name, f.size, &album_id);
         }
     }
     index
@@ -400,6 +415,18 @@ pub async fn run_ingest(
         .ok_or_else(|| anyhow::anyhow!("Unknown library root \"{}\"", request.root_id))?;
     let parsed = build_album_id_in_root(root, request.relative_album_path.trim())?;
     let dest_path = resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)?;
+    let raw_subfolder = request
+        .raw_subfolder
+        .as_deref()
+        .unwrap_or(config.ingest_raw_subfolder.as_str())
+        .trim()
+        .to_string();
+    if !raw_subfolder.is_empty() && !is_valid_segment(&raw_subfolder) {
+        anyhow::bail!(
+            "Invalid RAW subfolder \"{}\": must be a single safe folder name",
+            raw_subfolder
+        );
+    }
 
     let scan = scan_ingest_device(config, device).await;
     let mut by_id: HashMap<String, IngestCandidatePhoto> = HashMap::new();
@@ -474,6 +501,7 @@ pub async fn run_ingest(
 
     let cancel_clone = Arc::clone(&cancel_flag);
     let dest_owned = dest_path.clone();
+    let raw_subfolder_owned = raw_subfolder;
     let job_id_owned = job_id.clone();
     let norm_owned = norm_id.clone();
 
@@ -486,6 +514,7 @@ pub async fn run_ingest(
             let mut completed_files = 0usize;
             let mut errors = Vec::new();
             let mut cancelled = false;
+            let mut raw_dir_created = false;
             let mut last_emit = Instant::now() - Duration::from_secs(1);
 
             for candidate in &selected_candidates {
@@ -502,7 +531,23 @@ pub async fn run_ingest(
                         errors.push("Ingest cancelled by user.".to_string());
                         break;
                     }
-                    let target_file = dest_owned.join(&f.name);
+                    let target_file = if f.kind == FileKind::Raw && !raw_subfolder_owned.is_empty()
+                    {
+                        let raw_dir = dest_owned.join(&raw_subfolder_owned);
+                        if !raw_dir_created {
+                            if let Err(err) = std::fs::create_dir_all(&raw_dir) {
+                                errors.push(format!(
+                                    "Failed to create RAW subfolder {}: {}",
+                                    raw_subfolder_owned, err
+                                ));
+                                continue;
+                            }
+                            raw_dir_created = true;
+                        }
+                        raw_dir.join(&f.name)
+                    } else {
+                        dest_owned.join(&f.name)
+                    };
                     if let Ok(existing) = std::fs::metadata(&target_file) {
                         if existing.len() == f.size {
                             completed_files += 1;

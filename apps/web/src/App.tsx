@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { BookOpen, RefreshCw } from 'lucide-react';
 import {
   AlbumDetail,
   AlbumSummary,
@@ -14,6 +14,7 @@ import {
   ServerEvent,
 } from '@eridani/shared';
 import { api, resolveMediaUrl } from './api/client';
+import { docsUrl } from './utils/docs';
 import { ActiveTab, Sidebar } from './components/Sidebar';
 import { AlbumGrid } from './components/AlbumGrid';
 import { PhotoGrid } from './components/PhotoGrid';
@@ -670,6 +671,17 @@ export function App() {
           </div>
 
           <div className="topbar-actions">
+            {activeTab === 'settings' && (
+              <a
+                className="btn btn-sm"
+                href={docsUrl('/guide/getting-started')}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <BookOpen size={14} />
+                User Manual
+              </a>
+            )}
             <button
               id="btn-global-refresh"
               className="btn btn-sm"

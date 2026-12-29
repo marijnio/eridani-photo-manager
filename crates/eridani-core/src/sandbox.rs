@@ -528,6 +528,8 @@ pub async fn initialize_sandbox() -> Result<(AppConfig, SandboxStatus)> {
         default_selection_mode: PublishSelectionMode::AllNonRejected,
         default_min_rating: 3,
         included_root_ids: Vec::new(),
+        source_mode: crate::models::PublishSourceMode::Auto,
+        preferred_export_subfolder: String::new(),
     }];
 
     let updated = save_config(AppConfigPatch {

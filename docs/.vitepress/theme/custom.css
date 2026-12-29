@@ -1,0 +1,179 @@
+:root {
+  --vp-font-family-base: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+  --vp-font-family-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+
+  /* Light mode — warm brass accent matching Eridani's tungsten palette */
+  --vp-c-brand-1: #a86e24;
+  --vp-c-brand-2: #8f5b1a;
+  --vp-c-brand-3: #c4873c;
+  --vp-c-brand-soft: rgba(168, 110, 36, 0.12);
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #2b2f36 20%, #a86e24 100%);
+  --vp-home-hero-image-background-image: radial-gradient(
+    circle,
+    rgba(168, 110, 36, 0.16) 0%,
+    rgba(255, 255, 255, 0) 70%
+  );
+  --vp-home-hero-image-filter: blur(44px);
+}
+
+.dark {
+  /* Calibrated darkroom neutral palette mirroring apps/web/src/index.css */
+  --vp-c-bg: #0e0f11;
+  --vp-c-bg-alt: #121316;
+  --vp-c-bg-elv: #17191d;
+  --vp-c-bg-soft: #17191d;
+
+  --vp-c-border: rgba(255, 255, 255, 0.08);
+  --vp-c-divider: rgba(255, 255, 255, 0.08);
+  --vp-c-gutter: #0a0b0d;
+
+  --vp-c-text-1: #eceef1;
+  --vp-c-text-2: #9aa0aa;
+  --vp-c-text-3: #69707a;
+
+  /* Warm tungsten / brass accent */
+  --vp-c-brand-1: #d99b4e;
+  --vp-c-brand-2: #e5aa60;
+  --vp-c-brand-3: #c4873c;
+  --vp-c-brand-soft: rgba(217, 155, 78, 0.14);
+
+  --vp-c-default-1: #eceef1;
+  --vp-c-default-2: #9aa0aa;
+  --vp-c-default-3: #69707a;
+  --vp-c-default-soft: rgba(255, 255, 255, 0.06);
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #eceef1 25%, #d99b4e 100%);
+  --vp-home-hero-image-background-image: radial-gradient(
+    circle,
+    rgba(217, 155, 78, 0.22) 0%,
+    rgba(14, 15, 17, 0) 70%
+  );
+  --vp-home-hero-image-filter: blur(44px);
+
+  --vp-code-block-bg: #121316;
+  --vp-code-tab-bg: #17191d;
+  --vp-code-tab-active-bar-color: #d99b4e;
+  --vp-custom-block-tip-border: rgba(217, 155, 78, 0.45);
+  --vp-custom-block-tip-bg: rgba(217, 155, 78, 0.08);
+  --vp-custom-block-tip-title: #e5aa60;
+}
+
+/* Darkroom framed screenshots */
+.vp-doc img {
+  border-radius: 10px;
+  border: 1px solid var(--vp-c-border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  margin: 1rem 0;
+}
+
+/* Subtle keycap styling matching Eridani's Lightbox UI */
+.vp-doc kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.78em;
+  line-height: 1.45;
+  color: var(--vp-c-text-1);
+  background: var(--vp-c-bg-soft);
+  border: 1px solid var(--vp-c-border);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+
+/* Home page 4-stage pipeline cards */
+.pipeline-section {
+  max-width: 1152px;
+  margin: 2.5rem auto 0;
+  padding: 0 24px;
+}
+
+.pipeline-heading {
+  font-size: 1.35rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  margin: 0 0 0.5rem;
+  color: var(--vp-c-text-1);
+}
+
+.pipeline-sub {
+  color: var(--vp-c-text-2);
+  margin: 0 0 1.25rem;
+  font-size: 0.96rem;
+}
+
+.pipeline-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 960px) {
+  .pipeline-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .pipeline-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.pipeline-step {
+  background: var(--vp-c-bg-soft);
+  border: 1px solid var(--vp-c-border);
+  border-radius: 12px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 150ms ease;
+}
+
+.pipeline-step:hover {
+  border-color: var(--vp-c-brand-1);
+}
+
+.pipeline-num {
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--vp-c-brand-1);
+}
+
+.pipeline-title {
+  font-size: 0.98rem;
+  font-weight: 600;
+  color: var(--vp-c-text-1);
+}
+
+.pipeline-desc {
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--vp-c-text-2);
+}
+
+.home-showcase {
+  margin-top: 2rem;
+}
+
+.home-showcase img {
+  width: 100%;
+  border-radius: 12px;
+  border: 1px solid var(--vp-c-border);
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.45);
+}
+
+.VPFeature {
+  border-color: var(--vp-c-border) !important;
+}
+
+.VPButton.brand {
+  color: #14120f !important;
+}

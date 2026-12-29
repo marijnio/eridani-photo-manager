@@ -1732,6 +1732,277 @@ elif cmd == "copy":
         assert_eq!(meta.xmp.unwrap().rating, Some(5));
     }
 
+    // 12. Flexible folder roles, multi-export PhotoUnits, child-album-safe offload,
+    //     excludeExportsFromCloudSync refusal, export-aware publish, and Raw subfolder ingest
+    {
+        let fr_tmp = tempfile::TempDir::new().unwrap();
+        let fr_local = fr_tmp.path().join("local");
+        let fr_cloud = fr_tmp.path().join("cloud");
+        let fr_pub = fr_tmp.path().join("published");
+        let fr_sd = fr_tmp.path().join("sd_card");
+        std::fs::create_dir_all(&fr_local).unwrap();
+        std::fs::create_dir_all(&fr_cloud).unwrap();
+        std::fs::create_dir_all(&fr_pub).unwrap();
+        std::fs::create_dir_all(fr_sd.join("DCIM/100TEST")).unwrap();
+
+        let jpg_orig = std::fs::read(orig_jpg_fixture).unwrap();
+        let jpg_alt_path = if film_jpgs.len() > 1 {
+            &film_jpgs[1]
+        } else {
+            orig_jpg_fixture
+        };
+        let jpg_export = std::fs::read(jpg_alt_path).unwrap();
+
+        let parent_id = "Personal/2026/20260821 Parent";
+        let parent_dir = fr_local.join(parent_id);
+        let exp_web_dir = parent_dir.join("Exports/Web");
+        let child_dir = parent_dir.join("Drone");
+        std::fs::create_dir_all(&exp_web_dir).unwrap();
+        std::fs::create_dir_all(&child_dir).unwrap();
+        std::fs::write(parent_dir.join("IMG_001.JPG"), &jpg_orig).unwrap();
+        std::fs::write(exp_web_dir.join("IMG_001.jpg"), &jpg_export).unwrap();
+        std::fs::write(child_dir.join("DJI_001.JPG"), &jpg_orig).unwrap();
+
+        let (cfg_st, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/config",
+            Some(json!({
+                "localRoot": fr_local.to_string_lossy(),
+                "cloudMode": "local",
+                "cloudLocalPath": fr_cloud.to_string_lossy(),
+                "extraDevicePaths": [fr_sd.to_string_lossy()],
+                "roots": [{
+                    "id": "personal",
+                    "path": "Personal",
+                    "label": "Personal",
+                    "icon": "user",
+                    "publishByDefault": true
+                }],
+                "folderRules": {
+                    "sourceSubfolders": ["Raw", "RAWs", "Originals"],
+                    "exportSubfolders": ["Exports", "Web", "Print"],
+                    "ignoredSubfolders": ["CaptureOne", ".dtrash"],
+                    "excludeExportsFromCloudSync": false
+                },
+                "publishProfiles": [{
+                    "id": "web-exp",
+                    "name": "Web Exports",
+                    "kind": "folder_local",
+                    "localPath": fr_pub.to_string_lossy(),
+                    "maxEdgePx": 1200,
+                    "jpegQuality": 85,
+                    "defaultSelectionMode": "all_non_rejected",
+                    "defaultMinRating": 3,
+                    "includedRootIds": [],
+                    "sourceMode": "prefer_export",
+                    "preferredExportSubfolder": "Exports/Web"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(cfg_st, StatusCode::OK);
+
+        // 12a. Verify Exports/Web does NOT spawn an album, while Drone DOES
+        let (_, alb_res) = send_json(&app, Method::GET, "/api/albums?refresh=1", None).await;
+        let ids: Vec<&str> = alb_res["albums"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&parent_id));
+        assert!(ids.contains(&"Personal/2026/20260821 Parent/Drone"));
+        assert!(!ids.iter().any(|id| id.contains("Exports")));
+
+        let parent_enc = urlencoding::encode(parent_id);
+        let (_, p_detail) = send_json(&app, Method::GET, &format!("/api/albums/{}", parent_enc), None).await;
+        let img1 = p_detail["photos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "IMG_001")
+            .unwrap();
+        assert_eq!(img1["exports"].as_array().unwrap().len(), 1);
+        assert_eq!(img1["exports"][0]["variantLabel"], "Web");
+
+        // 12b. Export-aware publish uses Exports/Web/IMG_001.jpg and detects staleness
+        let (rule_st, _) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/api/publish/albums/{}/rule?profileId=web-exp", parent_enc),
+            Some(json!({ "enabled": true, "selectionMode": "all_non_rejected" })),
+        )
+        .await;
+        assert_eq!(rule_st, StatusCode::OK);
+        let (pub_st, pub_res) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/publish/albums/{}/run?profileId=web-exp", parent_enc),
+            None,
+        )
+        .await;
+        assert_eq!(pub_st, StatusCode::OK, "publish run failed: {:?}", pub_res);
+        assert_eq!(pub_res["renderedCount"], 1);
+        let pub_jpg_path = fr_pub.join(parent_id).join("IMG_001.jpg");
+        assert!(pub_jpg_path.is_file());
+        let pub_bytes = std::fs::read(&pub_jpg_path).unwrap();
+        assert!(pub_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        // Mutate export file -> publish status flips to stale
+        let exp_file = exp_web_dir.join("IMG_001.jpg");
+        std::fs::write(&exp_file, &jpg_orig).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&exp_file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        let (_, ov_after) = send_json(&app, Method::GET, "/api/publish/status?profileId=web-exp", None).await;
+        let alb_pub = ov_after["albums"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["albumId"] == parent_id)
+            .unwrap();
+        assert_eq!(alb_pub["status"], "stale");
+
+        // 12c. Push + Offload parent removes parent files and preserves child Drone/ untouched
+        let (push_st, push_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/push",
+            Some(json!({ "albumId": parent_id })),
+        )
+        .await;
+        assert_eq!(push_st, StatusCode::OK, "push failed: {:?}", push_res);
+        assert!(!fr_cloud.join(parent_id).join("Drone").exists());
+        assert!(fr_cloud.join(parent_id).join("Exports/Web/IMG_001.jpg").is_file());
+
+        let (off_st, off_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/offload",
+            Some(json!({ "albumId": parent_id })),
+        )
+        .await;
+        assert_eq!(off_st, StatusCode::OK, "offload failed: {:?}", off_res);
+        assert_eq!(off_res["status"], "completed", "offload result: {:?}", off_res);
+        assert!(!parent_dir.join("IMG_001.JPG").exists());
+        assert!(!parent_dir.join("Exports").exists());
+        assert!(child_dir.join("DJI_001.JPG").is_file(), "child album Drone/ must be preserved!");
+
+        // 12d. excludeExportsFromCloudSync = true skips Exports/ in push, marks synced, and refuses offload
+        let ex_id = "Personal/2026/20260822 ExcludedExp";
+        let ex_dir = fr_local.join(ex_id);
+        std::fs::create_dir_all(ex_dir.join("Exports/Web")).unwrap();
+        std::fs::write(ex_dir.join("IMG_002.JPG"), &jpg_orig).unwrap();
+        std::fs::write(ex_dir.join("Exports/Web/IMG_002.jpg"), &jpg_export).unwrap();
+
+        let _ = send_json(
+            &app,
+            Method::PUT,
+            "/api/config",
+            Some(json!({
+                "folderRules": {
+                    "sourceSubfolders": ["Raw", "RAWs", "Originals"],
+                    "exportSubfolders": ["Exports", "Web", "Print"],
+                    "ignoredSubfolders": ["CaptureOne", ".dtrash"],
+                    "excludeExportsFromCloudSync": true
+                }
+            })),
+        )
+        .await;
+        let (ex_push_st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/push",
+            Some(json!({ "albumId": ex_id })),
+        )
+        .await;
+        assert_eq!(ex_push_st, StatusCode::OK);
+        assert!(!fr_cloud.join(ex_id).join("Exports").exists());
+
+        let (_, ex_list) = send_json(&app, Method::GET, "/api/albums?refresh=1", None).await;
+        let ex_summary = ex_list["albums"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == ex_id)
+            .unwrap();
+        assert_eq!(ex_summary["syncStatus"], "synced");
+
+        let (ex_off_st, ex_off_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/offload",
+            Some(json!({ "albumId": ex_id })),
+        )
+        .await;
+        assert_eq!(ex_off_st, StatusCode::OK);
+        assert_eq!(ex_off_res["status"], "failed", "expected offload refusal: {:?}", ex_off_res);
+        assert!(
+            ex_off_res["message"].as_str().unwrap_or("").contains("excluded from cloud sync"),
+            "unexpected refusal message: {:?}",
+            ex_off_res["message"]
+        );
+        assert!(ex_dir.join("Exports/Web/IMG_002.jpg").is_file());
+
+        // 12e. Camera Ingest with rawSubfolder="Raw" splits RAW into Raw/ and detects duplicates
+        let shot_dng = fr_sd.join("DCIM/100TEST/SHOT01.DNG");
+        let shot_jpg = fr_sd.join("DCIM/100TEST/SHOT01.JPG");
+        let dummy_dng = vec![0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00];
+        std::fs::write(&shot_dng, &dummy_dng).unwrap();
+        std::fs::write(&shot_jpg, &jpg_orig).unwrap();
+
+        let (_, devs) = send_json(&app, Method::GET, "/api/ingest/devices", None).await;
+        let dev_id = devs["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["mountPath"].as_str() == Some(&fr_sd.to_string_lossy()))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (_, scan1) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/ingest/devices/{}/scan", urlencoding::encode(&dev_id)),
+            None,
+        )
+        .await;
+        let photo_id = scan1["groups"][0]["photos"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(scan1["groups"][0]["photos"][0]["alreadyImported"], false);
+
+        let (ing_st, ing_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/ingest/run",
+            Some(json!({
+                "deviceId": dev_id,
+                "photoIds": [photo_id],
+                "rootId": "personal",
+                "relativeAlbumPath": "2026/20260825 RawSplit",
+                "skipAlreadyImported": true,
+                "rawSubfolder": "Raw"
+            })),
+        )
+        .await;
+        assert_eq!(ing_st, StatusCode::OK, "ingest failed: {:?}", ing_res);
+        assert!(fr_local.join("Personal/2026/20260825 RawSplit/Raw/SHOT01.DNG").is_file());
+        assert!(fr_local.join("Personal/2026/20260825 RawSplit/SHOT01.JPG").is_file());
+
+        let (_, scan2) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/ingest/devices/{}/scan", urlencoding::encode(&dev_id)),
+            None,
+        )
+        .await;
+        assert_eq!(scan2["groups"][0]["photos"][0]["alreadyImported"], true);
+    }
+
     if let Some(p) = prev {
         std::env::set_var("ERIDANI_HOME", p);
     } else {

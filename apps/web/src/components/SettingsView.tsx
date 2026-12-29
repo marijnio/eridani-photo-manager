@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  ExternalLink,
   FolderOpen,
   Plug,
   Plus,
@@ -17,15 +18,32 @@ import {
   DetectedEditor,
   EditorConfig,
   EditorKind,
+  FolderRulesConfig,
   LibraryRoot,
   PublishProfile,
   PublishSelectionMode,
+  PublishSourceMode,
   PublishTargetKind,
   PublishTargetTestResult,
   SandboxStatus,
 } from '@eridani/shared';
 import { api } from '../api/client';
 import { isDesktopApp, pickNativeDirectory, pickNativeFile } from '../api/desktop';
+import { docsUrl } from '../utils/docs';
+
+function DocGuideLink({ path, label = 'Guide' }: { path: string; label?: string }) {
+  return (
+    <a
+      className="doc-help-link"
+      href={docsUrl(path)}
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      <span>{label}</span>
+      <ExternalLink size={11} />
+    </a>
+  );
+}
 
 const EDITOR_PRESETS: Record<EditorKind, { name: string; exts: string[] }> = {
   rapid_raw: { name: 'RapidRAW', exts: ['rrdata'] },
@@ -41,9 +59,38 @@ const ROOT_ICONS = ['camera', 'folder', 'briefcase', 'user', 'film', 'star', 'gl
 const INGEST_TEMPLATES = [
   '{year}/{dateCompact} {title}',
   '{year}/{date} {title}',
+  '{year}/{month}/{date} {title}',
+  '{year}/{month}/{day}',
   '{dateCompact} {title}',
   '{year}/{title}',
 ];
+
+const DEFAULT_FOLDER_RULES: FolderRulesConfig = {
+  sourceSubfolders: ['Raw', 'RAWs', 'Originals', 'Masters', 'DNG', 'JPG', 'JPEG', 'SOOC'],
+  exportSubfolders: [
+    'Exports',
+    'Export',
+    'Edits',
+    'Edited',
+    'Final',
+    'Finals',
+    'Output',
+    'Web',
+    'Print',
+    'Social',
+    'Selects',
+    'darktable_exported',
+  ],
+  ignoredSubfolders: ['CaptureOne', '.dtrash', 'Lightroom', 'Proxies', 'Cache', 'Trash', 'Rejects'],
+  excludeExportsFromCloudSync: false,
+};
+
+function parseCsvList(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 function slugifyRootId(raw: string): string {
   const s = raw
@@ -74,6 +121,9 @@ export function SettingsView({
   const [form, setForm] = useState<AppConfig | null>(config);
   const [extraPathsText, setExtraPathsText] = useState('');
   const [sidecarExtsText, setSidecarExtsText] = useState('');
+  const [sourceSubfoldersText, setSourceSubfoldersText] = useState('');
+  const [exportSubfoldersText, setExportSubfoldersText] = useState('');
+  const [ignoredSubfoldersText, setIgnoredSubfoldersText] = useState('');
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<CloudConnectionStatus | null>(null);
@@ -91,6 +141,10 @@ export function SettingsView({
       setForm(config);
       setExtraPathsText(config.extraDevicePaths.join('\n'));
       setSidecarExtsText(config.editor.sidecarExtensions.join(', '));
+      const fr = config.folderRules ?? DEFAULT_FOLDER_RULES;
+      setSourceSubfoldersText(fr.sourceSubfolders.join(', '));
+      setExportSubfoldersText(fr.exportSubfolders.join(', '));
+      setIgnoredSubfoldersText(fr.ignoredSubfolders.join(', '));
     }
   }, [config]);
 
@@ -109,12 +163,19 @@ export function SettingsView({
         .split(',')
         .map((s) => s.trim().replace(/^\./, '').toLowerCase())
         .filter(Boolean);
+      const folderRules: FolderRulesConfig = {
+        sourceSubfolders: parseCsvList(sourceSubfoldersText),
+        exportSubfolders: parseCsvList(exportSubfoldersText),
+        ignoredSubfolders: parseCsvList(ignoredSubfoldersText),
+        excludeExportsFromCloudSync: Boolean(form.folderRules?.excludeExportsFromCloudSync),
+      };
       const { config: saved } = await api.updateConfig({
         ...form,
         editor: {
           ...form.editor,
           sidecarExtensions,
         },
+        folderRules,
         extraDevicePaths,
       });
       onConfigSaved(saved);
@@ -337,6 +398,8 @@ export function SettingsView({
       defaultSelectionMode: 'all_non_rejected',
       defaultMinRating: 3,
       includedRootIds: [],
+      sourceMode: 'auto',
+      preferredExportSubfolder: '',
     };
     setForm({ ...form, publishProfiles: [...form.publishProfiles, next] });
   };
@@ -365,7 +428,10 @@ export function SettingsView({
   return (
     <div className="settings-grid">
       <section className="panel-card">
-        <h2>Local Workspace</h2>
+        <div className="card-header-row">
+          <h2>Local Workspace</h2>
+          <DocGuideLink path="/setup/folder-structure" label="Setup guide" />
+        </div>
         <div className="field">
           <label htmlFor="cfg-local-root">Local Archive Root Path</label>
           <div style={{ display: 'flex', gap: 8 }}>
@@ -526,16 +592,148 @@ export function SettingsView({
           </datalist>
           <span className="field-hint">
             Tokens: <span className="mono">{'{year}'}</span>,{' '}
+            <span className="mono">{'{month}'}</span>,{' '}
+            <span className="mono">{'{day}'}</span>,{' '}
             <span className="mono">{'{date}'}</span>,{' '}
             <span className="mono">{'{dateCompact}'}</span>,{' '}
             <span className="mono">{'{title}'}</span>.
+          </span>
+        </div>
+
+        <div className="field">
+          <label htmlFor="cfg-ingest-raw-sub">Ingest RAW Subfolder (optional)</label>
+          <input
+            id="cfg-ingest-raw-sub"
+            className="input mono"
+            placeholder="Leave blank for flat, or e.g. Raw"
+            value={form.ingestRawSubfolder ?? ''}
+            onChange={(e) => setForm({ ...form, ingestRawSubfolder: e.target.value })}
+          />
+          <span className="field-hint">
+            When set (e.g. <span className="mono">Raw</span>), camera ingest places RAW files in
+            that subfolder while companion JPEGs and videos stay in the album root.
           </span>
         </div>
       </section>
 
       <section className="panel-card">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-          <h2 style={{ margin: 0 }}>RAW Editor &amp; Sidecars</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <h2 style={{ margin: 0 }}>Folder Structure &amp; Subfolder Roles</h2>
+            <DocGuideLink path="/setup/folder-structure#subfolder-roles-inside-albums" />
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              setSourceSubfoldersText(DEFAULT_FOLDER_RULES.sourceSubfolders.join(', '));
+              setExportSubfoldersText(DEFAULT_FOLDER_RULES.exportSubfolders.join(', '));
+              setIgnoredSubfoldersText(DEFAULT_FOLDER_RULES.ignoredSubfolders.join(', '));
+              setForm({
+                ...form,
+                folderRules: {
+                  ...DEFAULT_FOLDER_RULES,
+                  excludeExportsFromCloudSync: Boolean(
+                    form.folderRules?.excludeExportsFromCloudSync,
+                  ),
+                },
+              });
+            }}
+          >
+            Reset Defaults
+          </button>
+        </div>
+        <span className="field-hint" style={{ marginTop: -4 }}>
+          Outer folders (up to 6 levels deep) stay flexible. Inside each album folder, matching
+          subfolders are classified by role—unrecognized subfolders with media remain separate child
+          albums and are protected during sync and offload.
+        </span>
+
+        <div className="field">
+          <label htmlFor="cfg-source-subfolders">Source / Master Subfolders</label>
+          <input
+            id="cfg-source-subfolders"
+            className="input mono"
+            value={sourceSubfoldersText}
+            onChange={(e) => setSourceSubfoldersText(e.target.value)}
+          />
+          <span className="field-hint">
+            Comma-separated (case-insensitive). Files inside are merged with the album&apos;s master
+            captures by stem.
+          </span>
+        </div>
+
+        <div className="field">
+          <label htmlFor="cfg-export-subfolders">Export / Derivative Subfolders</label>
+          <input
+            id="cfg-export-subfolders"
+            className="input mono"
+            value={exportSubfoldersText}
+            onChange={(e) => setExportSubfoldersText(e.target.value)}
+          />
+          <span className="field-hint">
+            Comma-separated (scanned recursively, e.g. <span className="mono">Exports/Web</span>,{' '}
+            <span className="mono">Exports/Print</span>). Matched exports attach to their parent
+            shot in Lightbox; unmatched exports appear as standalone export shots.
+          </span>
+        </div>
+
+        <div className="field">
+          <label htmlFor="cfg-ignored-subfolders">Ignored / Tool Subfolders</label>
+          <input
+            id="cfg-ignored-subfolders"
+            className="input mono"
+            value={ignoredSubfoldersText}
+            onChange={(e) => setIgnoredSubfoldersText(e.target.value)}
+          />
+          <span className="field-hint">
+            Comma-separated (dot-prefixed names like <span className="mono">.dtrash</span> are
+            allowed). Skipped during album scanning and sync.
+          </span>
+        </div>
+
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 8,
+            fontSize: 12.5,
+            color: 'var(--text-secondary)',
+            cursor: 'pointer',
+          }}
+        >
+          <input
+            id="cfg-exclude-exports-sync"
+            type="checkbox"
+            style={{ marginTop: 2 }}
+            checked={Boolean(form.folderRules?.excludeExportsFromCloudSync)}
+            onChange={(e) =>
+              setForm({
+                ...form,
+                folderRules: {
+                  ...(form.folderRules ?? DEFAULT_FOLDER_RULES),
+                  excludeExportsFromCloudSync: e.target.checked,
+                },
+              })
+            }
+          />
+          <span>
+            <strong>Exclude export subfolders from Cloud Sync</strong>
+            <br />
+            <span className="field-hint">
+              Keeps derivative exports local-only. For safety, Verify &amp; Offload will refuse to
+              offload an album while unbacked-up local export files remain on disk.
+            </span>
+          </span>
+        </label>
+      </section>
+
+      <section className="panel-card">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <h2 style={{ margin: 0 }}>RAW Editor &amp; Sidecars</h2>
+            <DocGuideLink path="/setup/raw-editors" />
+          </div>
           <button
             type="button"
             className="btn btn-sm"
@@ -693,7 +891,10 @@ export function SettingsView({
       </section>
 
       <section className="panel-card">
-        <h2>Cloud Storage Destination</h2>
+        <div className="card-header-row">
+          <h2>Cloud Storage Destination</h2>
+          <DocGuideLink path="/setup/cloud-storage" label="Setup guide" />
+        </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Quick setup:</span>
           <button type="button" className="btn btn-sm" onClick={() => applyCloudPreset('cloud_folder')}>
@@ -924,7 +1125,10 @@ export function SettingsView({
             flexWrap: 'wrap',
           }}
         >
-          <h2 style={{ margin: 0 }}>Publish Profiles</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <h2 style={{ margin: 0 }}>Publish Profiles</h2>
+            <DocGuideLink path="/setup/publish-profiles" />
+          </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button
               type="button"
@@ -1158,6 +1362,38 @@ export function SettingsView({
                       <option value="min_rating">Min star rating</option>
                     </select>
                   </div>
+                </div>
+
+                <div className="field-row">
+                  <div className="field">
+                    <label>Source Mode</label>
+                    <select
+                      className="select"
+                      value={profile.sourceMode ?? 'auto'}
+                      onChange={(e) =>
+                        updateProfile(idx, {
+                          sourceMode: e.target.value as PublishSourceMode,
+                        })
+                      }
+                    >
+                      <option value="auto">Auto (Editor CLI / Preview)</option>
+                      <option value="prefer_export">Prefer Export Subfolder</option>
+                      <option value="export_only">Export Subfolder Only</option>
+                    </select>
+                  </div>
+                  {(profile.sourceMode ?? 'auto') !== 'auto' && (
+                    <div className="field">
+                      <label>Preferred Export Subfolder (optional)</label>
+                      <input
+                        className="input mono"
+                        placeholder="e.g. Exports/Web (blank = any export)"
+                        value={profile.preferredExportSubfolder ?? ''}
+                        onChange={(e) =>
+                          updateProfile(idx, { preferredExportSubfolder: e.target.value })
+                        }
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>

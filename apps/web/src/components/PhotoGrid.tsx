@@ -45,7 +45,7 @@ interface PhotoGridProps {
   busyAction: string | null;
 }
 
-type PhotoFilter = 'all' | 'edited' | 'picks' | 'raw' | 'video';
+type PhotoFilter = 'all' | 'edited' | 'exports' | 'picks' | 'raw' | 'video';
 
 const GRID_GAP = 14;
 const MIN_TILE_WIDTH = 220;
@@ -106,9 +106,18 @@ export function PhotoGrid({
     [album.photos],
   );
 
+  const exportPhotosCount = useMemo(
+    () =>
+      album.photos.filter(
+        (p) => (p.exports?.length ?? 0) > 0 || p.isStandaloneExport,
+      ).length,
+    [album.photos],
+  );
+
   const visiblePhotos = useMemo(() => {
     return album.photos.filter((p) => {
       if (filter === 'edited') return p.hasEdits;
+      if (filter === 'exports') return (p.exports?.length ?? 0) > 0 || p.isStandaloneExport;
       if (filter === 'picks') return p.xmp?.pickFlag === 'pick' || (p.xmp?.rating ?? 0) >= 4;
       if (filter === 'raw') return Boolean(p.rawFile);
       if (filter === 'video') return Boolean(p.videoFile);
@@ -352,6 +361,9 @@ export function PhotoGrid({
             [
               ['all', `All (${album.photos.length})`],
               ['edited', `Edited (${album.editedCount})`],
+              ...(exportPhotosCount > 0
+                ? ([['exports', `Exports (${exportPhotosCount})`]] as [PhotoFilter, string][])
+                : []),
               ['picks', 'Picks / 4★+'],
               ['raw', `RAW (${album.rawCount})`],
               ...((album.videoCount ?? 0) > 0
@@ -592,6 +604,13 @@ export function PhotoGrid({
                               <span className="proxy-pill">Proxy</span>
                             )}
                             {photo.hasEdits && <span className="edited-pill">Edited</span>}
+                            {photo.isStandaloneExport ? (
+                              <span className="export-pill">Export</span>
+                            ) : (photo.exports?.length ?? 0) > 0 ? (
+                              <span className="export-pill">
+                                {photo.exports.length} exp
+                              </span>
+                            ) : null}
                           </div>
 
                           {(selectMode || isSelected) && photo.location !== 'cloud' && (
@@ -663,8 +682,11 @@ export function PhotoGrid({
           onOpenEditor={(p) =>
             onOpenEditor(album.id, p.rawFile?.name ?? p.jpegFile?.name ?? p.otherImageFile?.name)
           }
-          onRevealFileManager={(p) =>
-            onRevealFileManager(album.id, p.rawFile?.name ?? p.jpegFile?.name ?? p.otherImageFile?.name)
+          onRevealFileManager={(p, filename) =>
+            onRevealFileManager(
+              album.id,
+              filename ?? p.rawFile?.name ?? p.jpegFile?.name ?? p.otherImageFile?.name,
+            )
           }
           onRatePhoto={(p, patch) => onRatePhoto(album.id, p, patch)}
           onBatchUpdateMetadata={

@@ -13,15 +13,15 @@ use crate::immich::{
 };
 use crate::models::{
     AlbumDetail, AlbumPublishRule, AlbumPublishStatus, AlbumPublishSummary, AppConfig, CloudMode,
-    EditorKind, FileEntryMeta, PhotoUnit, PickFlag, PublishedPhotoRecord, PublishJobResult,
-    PublishJobStatus, PublishOverview, PublishProfile, PublishProfileSummary, PublishRenderer,
-    PublishRulePatch, PublishSelectionMode, PublishTargetKind, PublishTargetTestResult,
-    SyncDirection,
+    EditorKind, FileEntryMeta, FileKind, PhotoUnit, PickFlag, PublishedPhotoRecord,
+    PublishJobResult, PublishJobStatus, PublishOverview, PublishProfile, PublishProfileSummary,
+    PublishRenderer, PublishRulePatch, PublishSelectionMode, PublishSourceMode, PublishTargetKind,
+    PublishTargetTestResult, SyncDirection,
 };
 use crate::scanner::{
     build_album_detail_from_scans, build_ssh_rsh_arg, get_album_detail, get_cached_cloud_scan,
     invalidate_cloud_scan_cache, list_merged_albums_from_scans, quote_remote_shell_path,
-    scan_local_root_with_custom,
+    scan_local_root_with_rules,
 };
 use crate::sync::{
     ensure_ssh_dir, run_rsync_dry_run_preflight, run_rsync_transfer, shell_single_quote,
@@ -100,6 +100,97 @@ fn file_sig(meta: Option<&FileEntryMeta>) -> String {
     }
 }
 
+fn export_subfolder_matches(subfolder: &str, preferred: &str) -> bool {
+    let pref = preferred.trim().replace('\\', "/");
+    let pref = pref.trim_matches('/');
+    if pref.is_empty() {
+        return true;
+    }
+    let norm_sub = subfolder.trim().replace('\\', "/");
+    let norm_sub = norm_sub.trim_matches('/');
+    if norm_sub.eq_ignore_ascii_case(pref) {
+        return true;
+    }
+    if let Some(last) = norm_sub.rsplit('/').next() {
+        if last.eq_ignore_ascii_case(pref) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn resolve_publish_export<'a>(
+    photo: &'a PhotoUnit,
+    profile: &PublishProfile,
+) -> Option<&'a FileEntryMeta> {
+    if profile.source_mode == PublishSourceMode::Auto {
+        return None;
+    }
+    let pref = profile.preferred_export_subfolder.trim();
+    let best = photo
+        .exports
+        .iter()
+        .filter(|e| matches!(e.file.kind, FileKind::Jpeg | FileKind::Image))
+        .filter(|e| export_subfolder_matches(&e.subfolder, pref))
+        .max_by(|a, b| {
+            let a_is_jpg = a.file.kind == FileKind::Jpeg;
+            let b_is_jpg = b.file.kind == FileKind::Jpeg;
+            a_is_jpg
+                .cmp(&b_is_jpg)
+                .then_with(|| a.file.mtime_ms.total_cmp(&b.file.mtime_ms))
+        })
+        .map(|e| &e.file);
+
+    if best.is_some() {
+        return best;
+    }
+
+    if photo.is_standalone_export {
+        let sub = photo.export_subfolder.as_deref().unwrap_or("");
+        if export_subfolder_matches(sub, pref) {
+            return photo.jpeg_file.as_ref().or(photo.other_image_file.as_ref());
+        }
+    }
+    None
+}
+
+pub fn compute_photo_publish_fingerprint_for_profile(
+    photo: &PhotoUnit,
+    editor_kind: EditorKind,
+    profile: &PublishProfile,
+) -> String {
+    if profile.source_mode == PublishSourceMode::Auto {
+        return compute_photo_publish_fingerprint(
+            photo,
+            editor_kind,
+            profile.max_edge_px,
+            profile.jpeg_quality,
+        );
+    }
+    let selected_export = resolve_publish_export(photo, profile);
+    let payload = [
+        photo.id.clone(),
+        format!("editor={:?}", editor_kind),
+        format!("src_mode={:?}", profile.source_mode),
+        format!(
+            "pref_exp={}",
+            profile.preferred_export_subfolder.trim().to_ascii_lowercase()
+        ),
+        format!("exp={}", file_sig(selected_export)),
+        file_sig(photo.raw_file.as_ref()),
+        file_sig(photo.jpeg_file.as_ref()),
+        file_sig(photo.other_image_file.as_ref()),
+        file_sig(photo.edit_sidecar_file.as_ref()),
+        file_sig(photo.xmp_file.as_ref()),
+        format!("max={}", profile.max_edge_px),
+        format!("q={}", profile.jpeg_quality),
+    ]
+    .join("|");
+    let mut hasher = Sha1::new();
+    hasher.update(payload.as_bytes());
+    hex::encode(hasher.finalize())[..16].to_string()
+}
+
 pub fn compute_photo_publish_fingerprint(
     photo: &PhotoUnit,
     editor_kind: EditorKind,
@@ -123,10 +214,11 @@ pub fn compute_photo_publish_fingerprint(
     hex::encode(hasher.finalize())[..16].to_string()
 }
 
-pub fn select_eligible_photos(
+pub fn select_eligible_photos_for_profile(
     photos: &[PhotoUnit],
     selection_mode: PublishSelectionMode,
     min_rating: i32,
+    profile: Option<&PublishProfile>,
 ) -> Vec<PhotoUnit> {
     photos
         .iter()
@@ -135,8 +227,16 @@ pub fn select_eligible_photos(
             if photo.jpeg_file.is_none()
                 && photo.other_image_file.is_none()
                 && photo.raw_file.is_none()
+                && photo.exports.is_empty()
             {
                 return false;
+            }
+            if let Some(prof) = profile {
+                if prof.source_mode == PublishSourceMode::ExportOnly
+                    && resolve_publish_export(photo, prof).is_none()
+                {
+                    return false;
+                }
             }
             let pick = photo
                 .xmp
@@ -159,6 +259,14 @@ pub fn select_eligible_photos(
         .collect()
 }
 
+pub fn select_eligible_photos(
+    photos: &[PhotoUnit],
+    selection_mode: PublishSelectionMode,
+    min_rating: i32,
+) -> Vec<PhotoUnit> {
+    select_eligible_photos_for_profile(photos, selection_mode, min_rating, None)
+}
+
 pub struct PublishPlan {
     pub eligible: Vec<PhotoUnit>,
     pub to_render: Vec<PhotoUnit>,
@@ -179,18 +287,18 @@ pub fn plan_album_publish(
             && album.summary.has_cloud
             && !config.cloud_local_path.trim().is_empty());
 
-    let eligible = select_eligible_photos(&album.photos, rule.selection_mode, rule.min_rating);
+    let eligible = select_eligible_photos_for_profile(
+        &album.photos,
+        rule.selection_mode,
+        rule.min_rating,
+        Some(profile),
+    );
     let eligible_ids: HashSet<String> = eligible.iter().map(|p| p.id.clone()).collect();
 
     let mut to_render = Vec::new();
     let mut unchanged = Vec::new();
     for photo in &eligible {
-        let fp = compute_photo_publish_fingerprint(
-            photo,
-            config.editor.kind,
-            profile.max_edge_px,
-            profile.jpeg_quality,
-        );
+        let fp = compute_photo_publish_fingerprint_for_profile(photo, config.editor.kind, profile);
         if let Some(prev) = rule.published_photos.get(&photo.id) {
             if prev.fingerprint == fp {
                 unchanged.push(photo.clone());
@@ -529,8 +637,9 @@ pub async fn get_publish_overview(config: &AppConfig, profile_id: Option<&str>) 
     let local_root = config.local_root.clone();
     let roots = config.roots.clone();
     let custom_exts = config.editor.sidecar_extensions.clone();
+    let rules = config.folder_rules.clone();
     let local_future = tokio::task::spawn_blocking(move || {
-        scan_local_root_with_custom(&local_root, &roots, &custom_exts)
+        scan_local_root_with_rules(&local_root, &roots, &custom_exts, &rules)
     });
     let (local_res, cloud_scan) = tokio::join!(local_future, get_cached_cloud_scan(config, false));
     let local_albums = local_res.unwrap_or_default();
@@ -863,6 +972,7 @@ pub async fn publish_album(
         let staging_dir_owned = staging_dir.clone();
         let max_edge = profile.max_edge_px;
         let jpeg_quality = profile.jpeg_quality;
+        let profile_for_rust = profile.clone();
         let cancel_clone = Arc::clone(&cancel_flag);
         let progress_clone = Arc::clone(&progress_done);
         let job_id_clone = job_id.clone();
@@ -882,7 +992,18 @@ pub async fn publish_album(
                     if cancel_clone.load(Ordering::SeqCst) {
                         return RustRenderOutcome::Cancelled;
                     }
-                    let src_bytes = if let Some(preview_meta) =
+                    let selected_export = resolve_publish_export(photo, &profile_for_rust);
+                    let src_bytes = if let Some(exp_meta) = selected_export {
+                        match std::fs::read(src_dir_owned.join(&exp_meta.name)) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                return RustRenderOutcome::Error(format!(
+                                    "Failed to read export {}: {}",
+                                    exp_meta.name, err
+                                ));
+                            }
+                        }
+                    } else if let Some(preview_meta) =
                         photo.jpeg_file.as_ref().or(photo.other_image_file.as_ref())
                     {
                         match std::fs::read(src_dir_owned.join(&preview_meta.name)) {
@@ -987,7 +1108,7 @@ pub async fn publish_album(
                             size_bytes: rendered_bytes.len() as u64,
                             remote_asset_id: None,
                         },
-                        photo.has_edits,
+                        photo.has_edits && selected_export.is_none(),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1734,6 +1855,9 @@ mod tests {
                 mtime_ms: 2000.0,
                 kind: crate::models::FileKind::Xmp,
             }),
+            exports: Vec::new(),
+            is_standalone_export: false,
+            export_subfolder: None,
             has_edits: true,
             total_bytes: 1820,
             captured_at: None,
@@ -1816,5 +1940,69 @@ mod tests {
             .iter()
             .any(|s| s.marker() == markers::APP1 && s.contents().as_ref() == fake_exif.as_slice());
         assert!(has_app1);
+    }
+
+    #[test]
+    fn resolves_publish_exports_and_fingerprints_for_source_modes() {
+        let mut p_with_exp = base_photo("EXP1", Some(5), PickFlag::Pick);
+        p_with_exp.exports.push(crate::models::ExportFileEntry {
+            file: FileEntryMeta {
+                name: "Exports/Web/EXP1.jpg".into(),
+                size: 400,
+                mtime_ms: 5000.0,
+                kind: FileKind::Jpeg,
+            },
+            subfolder: "Exports/Web".into(),
+            variant_label: "Web".into(),
+            location: PhotoLocation::Local,
+            thumbnail_url: None,
+        });
+        let p_no_exp = base_photo("NOEXP", Some(5), PickFlag::Pick);
+        let photos = vec![p_with_exp.clone(), p_no_exp];
+
+        let mut profile = crate::config::default_publish_profiles()[0].clone();
+        assert!(resolve_publish_export(&p_with_exp, &profile).is_none());
+
+        profile.source_mode = PublishSourceMode::PreferExport;
+        profile.preferred_export_subfolder = "Web".into();
+        assert_eq!(
+            resolve_publish_export(&p_with_exp, &profile).map(|f| f.name.as_str()),
+            Some("Exports/Web/EXP1.jpg")
+        );
+        let prefer_ids: Vec<_> = select_eligible_photos_for_profile(
+            &photos,
+            PublishSelectionMode::AllNonRejected,
+            3,
+            Some(&profile),
+        )
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+        assert_eq!(prefer_ids, vec!["EXP1", "NOEXP"]);
+
+        profile.source_mode = PublishSourceMode::ExportOnly;
+        let export_only_ids: Vec<_> = select_eligible_photos_for_profile(
+            &photos,
+            PublishSelectionMode::AllNonRejected,
+            3,
+            Some(&profile),
+        )
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+        assert_eq!(export_only_ids, vec!["EXP1"]);
+
+        let fp1 =
+            compute_photo_publish_fingerprint_for_profile(&p_with_exp, EditorKind::RapidRaw, &profile);
+        let mut modified = p_with_exp.clone();
+        modified.exports[0].file.mtime_ms = 9000.0;
+        let fp2 =
+            compute_photo_publish_fingerprint_for_profile(&modified, EditorKind::RapidRaw, &profile);
+        assert_ne!(fp1, fp2);
+
+        profile.preferred_export_subfolder = "Print".into();
+        let fp3 =
+            compute_photo_publish_fingerprint_for_profile(&p_with_exp, EditorKind::RapidRaw, &profile);
+        assert_ne!(fp1, fp3);
     }
 }

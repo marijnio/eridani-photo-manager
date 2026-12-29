@@ -4,9 +4,10 @@ use crate::models::{
     SearchQuery, SearchResponse,
 };
 use crate::scanner::{
-    get_album_detail, get_cached_cloud_scan, group_files_into_photo_units_with_custom,
-    hydrate_photo_units, parse_album_folder_name, scan_local_root_with_custom,
+    get_album_detail, get_cached_cloud_scan, group_files_into_photo_units_with_rules,
+    hydrate_photo_units, parse_album_folder_name_with_context, scan_local_root_with_rules,
 };
+use crate::config::extract_parent_segments;
 use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -88,14 +89,17 @@ pub async fn rebuild_search_index(config: &AppConfig) -> Result<SearchIndexStats
     let started = Instant::now();
     let local_root = config.local_root.clone();
     let roots = config.roots.clone();
+    let roots_for_index = config.roots.clone();
     let custom_exts = config.editor.sidecar_extensions.clone();
+    let rules = config.folder_rules.clone();
+    let rules_for_index = config.folder_rules.clone();
     let editor_kind = config.editor.kind;
     let cloud_mode = config.cloud_mode;
     let cloud_local_empty = config.cloud_local_path.trim().is_empty();
 
     let (local_res, cloud_scan) = tokio::join!(
         tokio::task::spawn_blocking(move || {
-            scan_local_root_with_custom(&local_root, &roots, &custom_exts)
+            scan_local_root_with_rules(&local_root, &roots, &custom_exts, &rules)
         }),
         get_cached_cloud_scan(config, false)
     );
@@ -116,13 +120,16 @@ pub async fn rebuild_search_index(config: &AppConfig) -> Result<SearchIndexStats
             let Some(meta) = local.or(cloud) else {
                 continue;
             };
-            let (_, album_title) = parse_album_folder_name(&meta.folder_name);
-            let mut units = group_files_into_photo_units_with_custom(
+            let parent_segs = extract_parent_segments(&roots_for_index, &album_id);
+            let (_, album_title) =
+                parse_album_folder_name_with_context(&meta.folder_name, &parent_segs);
+            let mut units = group_files_into_photo_units_with_rules(
                 &album_id,
                 local.map(|l| l.files.as_slice()).unwrap_or(&[]),
                 cloud.map(|c| c.files.as_slice()).unwrap_or(&[]),
                 cloud_readable_locally,
                 &custom_exts,
+                &rules_for_index,
             );
             let readable_dir = if let Some(l) = local {
                 Some(Path::new(&l.dir_path).to_path_buf())

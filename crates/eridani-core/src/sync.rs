@@ -8,8 +8,9 @@ use crate::models::{
     SyncResolutionAction, SyncResolveRequest,
 };
 use crate::scanner::{
-    build_cloud_remote_spec, build_ssh_rsh_arg, get_cached_cloud_scan,
-    invalidate_cloud_scan_cache, is_ignored_filename, is_raw_subfolder,
+    build_cloud_remote_spec, build_ssh_rsh_arg, classify_subfolder, get_cached_cloud_scan,
+    invalidate_cloud_scan_cache, is_file_in_export_subfolder, is_ignored_filename,
+    scan_directory_files_with_rules, SubfolderRole,
 };
 use crate::sync_compare::{
     compare_album, diff_xmp_contents, fetch_cloud_file_to_staging, read_cloud_file_bytes,
@@ -19,6 +20,7 @@ use crate::xmp::write_xmp_merged_metadata;
 use anyhow::Result;
 use chrono::Utc;
 use regex::Regex;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +29,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use uuid::Uuid;
-use walkdir::WalkDir;
 
 const COMMON_EXCLUDES: &[&str] = &[
     "--exclude=.DS_Store",
@@ -416,6 +417,79 @@ fn action_verb(action: SyncAction) -> &'static str {
     }
 }
 
+pub async fn collect_album_sync_excludes(config: &AppConfig, album_id: &str) -> Vec<String> {
+    let mut excludes = BTreeSet::new();
+    let rules = &config.folder_rules;
+
+    let collect_from_dir = |dir: &Path, out: &mut BTreeSet<String>| {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_ignored_filename(&name) {
+                continue;
+            }
+            match classify_subfolder(&name, rules) {
+                SubfolderRole::Unknown | SubfolderRole::Ignored => {
+                    out.insert(name);
+                }
+                SubfolderRole::Export if rules.exclude_exports_from_cloud_sync => {
+                    out.insert(name);
+                }
+                _ => {}
+            }
+        }
+    };
+
+    if let Ok(local_dir) = resolve_album_path(Path::new(&config.local_root), album_id) {
+        if local_dir.is_dir() {
+            collect_from_dir(&local_dir, &mut excludes);
+        }
+    }
+
+    if config.cloud_mode == CloudMode::Local && !config.cloud_local_path.trim().is_empty() {
+        if let Ok(cloud_dir) = resolve_album_path(Path::new(&config.cloud_local_path), album_id) {
+            if cloud_dir.is_dir() {
+                collect_from_dir(&cloud_dir, &mut excludes);
+            }
+        }
+    } else if matches!(config.cloud_mode, CloudMode::Ssh | CloudMode::Rclone) {
+        let cloud_scan = get_cached_cloud_scan(config, false).await;
+        let prefix = format!("{}/", album_id.trim_matches('/'));
+        for other_id in cloud_scan.albums.keys() {
+            if let Some(rest) = other_id.strip_prefix(&prefix) {
+                if let Some(child_seg) = rest.split('/').next() {
+                    if !child_seg.is_empty() && !is_ignored_filename(child_seg) {
+                        excludes.insert(child_seg.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for ig in &rules.ignored_subfolders {
+        let trimmed = ig.trim();
+        if !trimmed.is_empty() {
+            excludes.insert(trimmed.to_string());
+        }
+    }
+
+    if rules.exclude_exports_from_cloud_sync {
+        for ex in &rules.export_subfolders {
+            let trimmed = ex.trim();
+            if !trimmed.is_empty() {
+                excludes.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    excludes.into_iter().collect()
+}
+
 pub async fn preview_album_sync(
     config: &AppConfig,
     album_id: &str,
@@ -446,6 +520,7 @@ pub async fn preview_album_sync_cancellable(
     }
     let parsed = validate_album_id(album_id)?;
     let (src, dst, extra_args) = build_rsync_endpoints(config, &parsed.normalized_id, direction)?;
+    let dir_excludes = collect_album_sync_excludes(config, &parsed.normalized_id).await;
 
     let mut args = vec![
         "-a".to_string(),
@@ -457,6 +532,9 @@ pub async fn preview_album_sync_cancellable(
     }
     for ex in COMMON_EXCLUDES {
         args.push((*ex).to_string());
+    }
+    for dir_name in &dir_excludes {
+        args.push(format!("--exclude=/{}/", dir_name));
     }
     args.extend(extra_args);
     args.push(src);
@@ -525,46 +603,40 @@ pub async fn preview_album_sync_cancellable(
                 }
             };
             let mut items = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(local_src_dir) {
-                for e in entries.flatten() {
-                    let Ok(ft) = e.file_type() else {
-                        continue;
-                    };
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if is_ignored_filename(&name) {
-                        continue;
-                    }
-                    let (action, code) = match direction {
-                        SyncDirection::Push => (SyncAction::Upload, ">f+++++++++"),
-                        SyncDirection::Pull => (SyncAction::Download, "<f+++++++++"),
-                    };
-                    if ft.is_file() {
-                        items.push(SyncDiffItem {
-                            relative_path: name,
-                            action,
-                            itemize_code: code.to_string(),
-                            size_bytes: e.metadata().ok().map(|m| m.len()),
-                        });
-                    } else if ft.is_dir() && is_raw_subfolder(&name) {
-                        if let Ok(raw_entries) = std::fs::read_dir(e.path()) {
-                            for re in raw_entries.flatten() {
-                                if !re.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                                    continue;
-                                }
-                                let rname = re.file_name().to_string_lossy().into_owned();
-                                if is_ignored_filename(&rname) {
-                                    continue;
-                                }
-                                items.push(SyncDiffItem {
-                                    relative_path: format!("{}/{}", name, rname),
-                                    action,
-                                    itemize_code: code.to_string(),
-                                    size_bytes: re.metadata().ok().map(|m| m.len()),
-                                });
-                            }
-                        }
-                    }
+            let root = match_album_root(&config.roots, &parsed.normalized_id)
+                .cloned()
+                .unwrap_or_else(|| crate::models::LibraryRoot {
+                    id: "default".to_string(),
+                    path: String::new(),
+                    label: "Archive".to_string(),
+                    icon: "folder".to_string(),
+                    publish_by_default: true,
+                });
+            let scanned = scan_directory_files_with_rules(
+                &local_src_dir,
+                &parsed.normalized_id,
+                &root,
+                parsed.year.clone(),
+                &parsed.folder_name,
+                &config.editor.sidecar_extensions,
+                &config.folder_rules,
+            );
+            let (action, code) = match direction {
+                SyncDirection::Push => (SyncAction::Upload, ">f+++++++++"),
+                SyncDirection::Pull => (SyncAction::Download, "<f+++++++++"),
+            };
+            for f in scanned.files {
+                if config.folder_rules.exclude_exports_from_cloud_sync
+                    && is_file_in_export_subfolder(&f.name, &config.folder_rules)
+                {
+                    continue;
                 }
+                items.push(SyncDiffItem {
+                    relative_path: f.name,
+                    action,
+                    itemize_code: code.to_string(),
+                    size_bytes: Some(f.size),
+                });
             }
             items.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
             let raw_output = items
@@ -1302,6 +1374,7 @@ pub async fn run_album_sync(
         }
 
         let (src, dst, extra_args) = build_rsync_endpoints(config, &normalized, direction)?;
+        let dir_excludes = collect_album_sync_excludes(config, &normalized).await;
         let mut args = vec![
             "-a".to_string(),
             RSYNC_OUT_FORMAT_ARG.to_string(),
@@ -1309,6 +1382,9 @@ pub async fn run_album_sync(
         ];
         for ex in COMMON_EXCLUDES {
             args.push((*ex).to_string());
+        }
+        for dir_name in &dir_excludes {
+            args.push(format!("--exclude=/{}/", dir_name));
         }
         args.extend(extra_args);
         args.push(src);
@@ -1427,18 +1503,63 @@ pub async fn offload_album_from_local(config: &AppConfig, album_id: &str) -> Syn
             anyhow::bail!("Local album directory does not exist: {}", local_dir.display());
         }
 
+        let root_for_scan = match_album_root(&config.roots, &normalized)
+            .cloned()
+            .unwrap_or_else(|| crate::models::LibraryRoot {
+                id: "default".to_string(),
+                path: String::new(),
+                label: "Archive".to_string(),
+                icon: "folder".to_string(),
+                publish_by_default: true,
+            });
+        let year_for_scan = parsed_opt.as_ref().and_then(|p| p.year.clone());
+        let folder_for_scan = parsed_opt
+            .as_ref()
+            .map(|p| p.folder_name.clone())
+            .unwrap_or_else(|| normalized.rsplit('/').next().unwrap_or(&normalized).to_string());
+        let owned_scanned = scan_directory_files_with_rules(
+            &local_dir,
+            &normalized,
+            &root_for_scan,
+            year_for_scan,
+            &folder_for_scan,
+            &config.editor.sidecar_extensions,
+            &config.folder_rules,
+        );
+
+        if config.folder_rules.exclude_exports_from_cloud_sync {
+            let mut export_files_count = 0usize;
+            let mut export_dirs = BTreeSet::new();
+            for f in &owned_scanned.files {
+                if is_file_in_export_subfolder(&f.name, &config.folder_rules) {
+                    export_files_count += 1;
+                    if let Some((top_dir, _)) = f.name.replace('\\', "/").split_once('/') {
+                        export_dirs.insert(format!("{}/", top_dir));
+                    }
+                }
+            }
+            if export_files_count > 0 {
+                let dirs_list = export_dirs.into_iter().collect::<Vec<_>>().join(", ");
+                return Ok((
+                    0,
+                    0,
+                    String::new(),
+                    Some(format!(
+                        "Cannot offload: {} local export file(s) in {} are excluded from cloud sync and not backed up in cloud.",
+                        export_files_count, dirs_list
+                    )),
+                ));
+            }
+        }
+
         let mut local_files: Vec<(PathBuf, String, u64)> = Vec::new();
         let mut total_bytes = 0u64;
-        for entry in WalkDir::new(&local_dir).into_iter().flatten() {
-            if entry.file_type().is_file() {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let rel = entry
-                    .path()
-                    .strip_prefix(&local_dir)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| entry.file_name().to_string_lossy().into_owned());
-                total_bytes += sz;
-                local_files.push((entry.path().to_path_buf(), rel, sz));
+        for f in &owned_scanned.files {
+            if let Ok(p) = resolve_safe_album_file(&local_dir, &f.name) {
+                if p.is_file() {
+                    total_bytes += f.size;
+                    local_files.push((p, f.name.clone(), f.size));
+                }
             }
         }
         let total_files = local_files.len();
@@ -1549,22 +1670,25 @@ pub async fn offload_album_from_local(config: &AppConfig, album_id: &str) -> Syn
             let year = parsed.year.clone();
             let folder = parsed.folder_name.clone();
             let custom_exts = config.editor.sidecar_extensions.clone();
+            let rules_for_covers = config.folder_rules.clone();
             let editor_kind = config.editor.kind;
             let _ = tokio::task::spawn_blocking(move || {
-                let scanned = crate::scanner::scan_directory_files_with_custom(
+                let scanned = crate::scanner::scan_directory_files_with_rules(
                     &local_dir_for_covers,
                     &norm_id,
                     &root,
                     year,
                     &folder,
                     &custom_exts,
+                    &rules_for_covers,
                 );
-                let units = crate::scanner::group_files_into_photo_units_with_custom(
+                let units = crate::scanner::group_files_into_photo_units_with_rules(
                     &norm_id,
                     &scanned.files,
                     &[],
                     false,
                     &custom_exts,
+                    &rules_for_covers,
                 );
                 let hydrated =
                     crate::scanner::hydrate_photo_units(&local_dir_for_covers, units, editor_kind);
@@ -1603,12 +1727,24 @@ pub async fn offload_album_from_local(config: &AppConfig, album_id: &str) -> Syn
             .await;
         }
 
-        // Remove files individually while reporting progress, then remove empty directories
+        // Remove verified album-owned files individually while reporting progress,
+        // then remove only empty owned subdirectories (never remove_dir_all, to preserve child albums).
         let mut reclaimed_bytes = 0u64;
         let mut removed_files = 0usize;
         let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut owned_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
         for (idx, (path, rel, sz)) in local_files.iter().enumerate() {
+            if let Some(parent) = path.parent() {
+                let mut cur = parent;
+                while cur != local_dir && cur.starts_with(&local_dir) {
+                    owned_dirs.insert(cur.to_path_buf());
+                    match cur.parent() {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
+            }
             if std::fs::remove_file(path).is_ok() {
                 reclaimed_bytes += *sz;
                 removed_files += 1;
@@ -1652,11 +1788,31 @@ pub async fn offload_album_from_local(config: &AppConfig, album_id: &str) -> Syn
             }
         }
 
-        let _ = std::fs::remove_dir_all(&local_dir);
-        if let Some(year_dir) = local_dir.parent() {
-            if let Ok(mut rd) = std::fs::read_dir(year_dir) {
-                if rd.next().is_none() {
-                    let _ = std::fs::remove_dir(year_dir);
+        // Prune empty owned subdirectories deepest-first.
+        let mut owned_dirs_sorted: Vec<PathBuf> = owned_dirs.into_iter().collect();
+        owned_dirs_sorted.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+        for dir in owned_dirs_sorted {
+            let _ = std::fs::remove_dir(&dir);
+        }
+
+        // Remove the album folder itself only if completely empty (preserving any child albums).
+        let album_dir_removed = std::fs::remove_dir(&local_dir).is_ok();
+        if album_dir_removed {
+            let abs_local_root = std::path::absolute(Path::new(&config.local_root))
+                .unwrap_or_else(|_| PathBuf::from(&config.local_root));
+            if let Some(parent_dir) = local_dir.parent() {
+                if parent_dir.starts_with(&abs_local_root) && parent_dir != abs_local_root {
+                    let is_configured_root = config.roots.iter().any(|r| {
+                        let trimmed = r.path.trim();
+                        !trimmed.is_empty() && parent_dir == abs_local_root.join(trimmed)
+                    });
+                    if !is_configured_root {
+                        if let Ok(mut rd) = std::fs::read_dir(parent_dir) {
+                            if rd.next().is_none() {
+                                let _ = std::fs::remove_dir(parent_dir);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1740,15 +1896,17 @@ async fn refresh_and_record_baseline(config: &AppConfig, album_id: &str) {
     let year = parsed.year.clone();
     let folder = parsed.folder_name.clone();
     let custom_exts = config.editor.sidecar_extensions.clone();
+    let rules = config.folder_rules.clone();
     let local_future = tokio::task::spawn_blocking(move || {
         if local_dir.is_dir() {
-            crate::scanner::scan_directory_files_with_custom(
+            crate::scanner::scan_directory_files_with_rules(
                 &local_dir,
                 &norm,
                 &root,
                 year,
                 &folder,
                 &custom_exts,
+                &rules,
             )
             .files
         } else {
@@ -1759,13 +1917,17 @@ async fn refresh_and_record_baseline(config: &AppConfig, album_id: &str) {
     if !cloud_scan.reachable {
         return;
     }
-    let local_files = local_res.unwrap_or_default();
-    let cloud_files = cloud_scan
+    let mut local_files = local_res.unwrap_or_default();
+    let mut cloud_files = cloud_scan
         .albums
         .get(&parsed.normalized_id)
-        .map(|s| s.files.as_slice())
-        .unwrap_or(&[]);
-    record_synced_album_baseline(config, &parsed.normalized_id, &local_files, cloud_files);
+        .map(|s| s.files.clone())
+        .unwrap_or_default();
+    if config.folder_rules.exclude_exports_from_cloud_sync {
+        local_files.retain(|f| !is_file_in_export_subfolder(&f.name, &config.folder_rules));
+        cloud_files.retain(|f| !is_file_in_export_subfolder(&f.name, &config.folder_rules));
+    }
+    record_synced_album_baseline(config, &parsed.normalized_id, &local_files, &cloud_files);
 }
 
 /// Checks whether a blind one-way Push or Pull would risk overwriting changes on the opposite side

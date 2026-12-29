@@ -1,7 +1,9 @@
 import {
   Aperture,
+  BookOpen,
   Briefcase,
   Camera,
+  ExternalLink,
   Film,
   Folder,
   FolderOpen,
@@ -17,6 +19,7 @@ import {
   User,
 } from 'lucide-react';
 import { AlbumSummary, AppConfig, IngestDevice } from '@eridani/shared';
+import { docsUrl } from '../utils/docs';
 import { formatBytes } from '../utils/format';
 
 export type ActiveTab = 'albums' | 'search' | 'ingest' | 'sync' | 'storage' | 'publish' | 'settings';
@@ -263,6 +266,19 @@ export function Sidebar({
       )}
 
       <div className="sidebar-footer">
+        <a
+          className="sidebar-manual-link"
+          href={docsUrl()}
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Open the Eridani User Manual"
+        >
+          <span className="nav-item-left">
+            <BookOpen size={14} />
+            <span>User Manual</span>
+          </span>
+          <ExternalLink size={12} style={{ opacity: 0.65 }} />
+        </a>
         <div
           className="cloud-pill"
           title={config?.cloudMode === 'ssh' ? config.cloudSshHost : config?.cloudLocalPath}

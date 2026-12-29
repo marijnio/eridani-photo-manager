@@ -1,10 +1,12 @@
-use crate::config::{is_valid_segment, match_album_root, validate_album_id};
+use crate::config::{match_album_root, validate_album_id};
 use crate::events::{global_event_hub, JobLogEntry, ServerEvent};
 use crate::models::{
-    AppConfig, CloudConnectionStatus, CloudMode, FileEntryMeta, LibraryRoot, SyncAction,
-    SyncDiffItem, SyncDiffResult, SyncDirection,
+    AppConfig, CloudConnectionStatus, CloudMode, FileEntryMeta, FolderRulesConfig, LibraryRoot,
+    SyncAction, SyncDiffItem, SyncDiffResult, SyncDirection,
 };
-use crate::scanner::{classify_file_kind_with_custom, is_ignored_filename, is_raw_subfolder, CloudScanResult, ScannedAlbumFiles};
+use crate::scanner::{
+    classify_file_kind_with_custom, split_remote_file_path, CloudScanResult, ScannedAlbumFiles,
+};
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -169,11 +171,12 @@ struct RcloneLsJsonEntry {
     is_dir: bool,
 }
 
-pub fn parse_rclone_lsjson_output(
+pub fn parse_rclone_lsjson_output_with_rules(
     stdout: &str,
     remote_root: &str,
     roots: &[LibraryRoot],
     custom_exts: &[String],
+    rules: &FolderRulesConfig,
 ) -> Result<HashMap<String, ScannedAlbumFiles>> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -188,28 +191,10 @@ pub fn parse_rclone_lsjson_output(
         }
         let rel = item.path.replace('\\', "/");
         let parts: Vec<&str> = rel.trim_start_matches('/').split('/').collect();
-        if parts.len() < 2 {
+        let Some((album_id_raw, file_name)) = split_remote_file_path(&parts, roots, rules) else {
             continue;
-        }
-        if parts
-            .iter()
-            .any(|p| is_ignored_filename(p) || !is_valid_segment(p))
-        {
-            continue;
-        }
-        let (album_segments, file_name) =
-            if parts.len() >= 3 && is_raw_subfolder(parts[parts.len() - 2]) {
-                (
-                    &parts[..parts.len() - 2],
-                    format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]),
-                )
-            } else {
-                (&parts[..parts.len() - 1], parts[parts.len() - 1].to_string())
-            };
-        if album_segments.is_empty() {
-            continue;
-        }
-        let Ok(parsed) = validate_album_id(&album_segments.join("/")) else {
+        };
+        let Ok(parsed) = validate_album_id(&album_id_raw) else {
             continue;
         };
         let Some(root) = match_album_root(roots, &parsed.normalized_id) else {
@@ -252,6 +237,21 @@ pub fn parse_rclone_lsjson_output(
     Ok(result)
 }
 
+pub fn parse_rclone_lsjson_output(
+    stdout: &str,
+    remote_root: &str,
+    roots: &[LibraryRoot],
+    custom_exts: &[String],
+) -> Result<HashMap<String, ScannedAlbumFiles>> {
+    parse_rclone_lsjson_output_with_rules(
+        stdout,
+        remote_root,
+        roots,
+        custom_exts,
+        &FolderRulesConfig::default(),
+    )
+}
+
 pub async fn scan_rclone_root(config: &AppConfig) -> CloudScanResult {
     let remote = config.cloud_rclone_remote.trim();
     if remote.is_empty() {
@@ -274,11 +274,12 @@ pub async fn scan_rclone_root(config: &AppConfig) -> CloudScanResult {
     match out {
         Ok(Ok(res)) if res.status.success() => {
             let stdout = String::from_utf8_lossy(&res.stdout);
-            match parse_rclone_lsjson_output(
+            match parse_rclone_lsjson_output_with_rules(
                 &stdout,
                 remote,
                 &config.roots,
                 &config.editor.sidecar_extensions,
+                &config.folder_rules,
             ) {
                 Ok(albums) => CloudScanResult {
                     reachable: true,
@@ -426,8 +427,13 @@ pub async fn preview_rclone_sync(
             "--use-json-log".to_string(),
         ]
     };
+    let dir_excludes = crate::sync::collect_album_sync_excludes(config, &parsed.normalized_id).await;
     for ex in RCLONE_EXCLUDES {
         args.push((*ex).to_string());
+    }
+    for dir_name in &dir_excludes {
+        args.push("--exclude".to_string());
+        args.push(format!("/{}/**", dir_name));
     }
 
     let command_preview = format!("{} {}", bin, args.join(" "));
@@ -564,9 +570,16 @@ pub async fn run_rclone_transfer(opts: RcloneTransferOptions<'_>) -> Result<Rclo
     if let Some(ff) = opts.files_from {
         args.push("--files-from-raw".to_string());
         args.push(ff.to_string_lossy().into_owned());
-    }
-    for ex in RCLONE_EXCLUDES {
-        args.push((*ex).to_string());
+    } else {
+        let dir_excludes =
+            crate::sync::collect_album_sync_excludes(opts.config, &parsed.normalized_id).await;
+        for ex in RCLONE_EXCLUDES {
+            args.push((*ex).to_string());
+        }
+        for dir_name in &dir_excludes {
+            args.push("--exclude".to_string());
+            args.push(format!("/{}/**", dir_name));
+        }
     }
 
     let mut child = Command::new(bin)
@@ -916,5 +929,37 @@ mod tests {
         assert_eq!(dry_items[0].action, SyncAction::Upload);
         assert_eq!(dry_items[0].size_bytes, Some(1234));
         assert_eq!(dry_items[1].action, SyncAction::Update);
+    }
+
+    #[test]
+    fn parses_rclone_nested_exports_source_ignored_and_child_albums() {
+        let sample = r#"[
+            {"Path":"Personal/2026/Trip/IMG_01.JPG","Size":1000,"ModTime":"2026-08-21T10:00:00Z","IsDir":false},
+            {"Path":"Personal/2026/Trip/RAWs/IMG_01.DNG","Size":2000,"ModTime":"2026-08-21T10:00:00Z","IsDir":false},
+            {"Path":"Personal/2026/Trip/Exports/Web/IMG_01.jpg","Size":500,"ModTime":"2026-08-21T10:05:00Z","IsDir":false},
+            {"Path":"Personal/2026/Trip/CaptureOne/cache.jpg","Size":100,"ModTime":"2026-08-21T10:06:00Z","IsDir":false},
+            {"Path":"Personal/2026/Trip/Drone/DJI_01.DNG","Size":3000,"ModTime":"2026-08-21T10:10:00Z","IsDir":false}
+        ]"#;
+        let roots = vec![LibraryRoot {
+            id: "personal".into(),
+            path: "Personal".into(),
+            label: "Personal".into(),
+            icon: "user".into(),
+            publish_by_default: true,
+        }];
+        let albums = parse_rclone_lsjson_output_with_rules(
+            sample,
+            "b2:archive",
+            &roots,
+            &[],
+            &FolderRulesConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(albums.len(), 2);
+        let trip = &albums["Personal/2026/Trip"];
+        assert!(trip.files.iter().any(|f| f.name == "RAWs/IMG_01.DNG"));
+        assert!(trip.files.iter().any(|f| f.name == "Exports/Web/IMG_01.jpg"));
+        assert!(!trip.files.iter().any(|f| f.name.contains("CaptureOne")));
+        assert!(albums.contains_key("Personal/2026/Trip/Drone"));
     }
 }

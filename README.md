@@ -4,6 +4,8 @@ An open-source, folder-first **tiered archive & publishing control plane** with 
 
 No monolithic catalog database and no editor lock-in — your real folders (single-root or multi-root, any layout up to 6 levels deep) are the single source of truth across **Camera Ingest → Local SSD Working Set → Cold Master Archive → Derived Published Galleries**, with pluggable adapters for **RapidRAW**, **Darktable**, **RawTherapee**, **ART**, and custom CLI editors.
 
+**[📖 Read the User Manual](https://marijnio.github.io/eridani-photo-manager/)** — Step-by-step setup guides for folder structures, multi-exports, cloud storage (Sync Folder / Drive / SSH+NAS / `rclone`), RAW editors, Publish Profiles (including Immich), and troubleshooting.
+
 ---
 
 ## Screenshots
@@ -210,6 +212,8 @@ eridani-photo-manager/
 | `npm run test` | Run Rust unit & end-to-end Axum integration tests (`cargo test --workspace`) |
 | `npm run typecheck` | Typecheck TS workspaces and run `cargo check --workspace` |
 | `npm run desktop:check` | Verify the Tauri v2 native desktop wrapper compiles cleanly |
+| `npm run docs:dev` | Run the VitePress User Manual locally on `:5174` with live reload |
+| `npm run docs:build` | Build the static User Manual (`docs/.vitepress/dist/`) for GitHub Pages |
 
 ---
 

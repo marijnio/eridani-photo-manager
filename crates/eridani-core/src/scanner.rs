@@ -1,7 +1,7 @@
 use crate::cache_db;
 use crate::config::{
-    is_four_digit_year, is_valid_segment, match_album_root, resolve_album_path, validate_album_id,
-    MAX_ALBUM_DEPTH,
+    extract_parent_segments, is_four_digit_year, is_single_root_mode, is_valid_segment,
+    match_album_root, resolve_album_path, validate_album_id, MAX_ALBUM_DEPTH,
 };
 use crate::editors::{
     check_editor_cli, detect_sidecar_editor_by_ext, resolve_edit_source,
@@ -10,8 +10,8 @@ use crate::editors::{
 use crate::exif::read_exif_summary;
 use crate::models::{
     AlbumDetail, AlbumSummary, AlbumSyncBaseline, AlbumSyncStatus, AppConfig, CloudMode,
-    EditorKind, FileEntryMeta, FileKind, LibraryRoot, MergedAlbumsResponse, PhotoLocation,
-    PhotoUnit,
+    EditorKind, ExportFileEntry, FileEntryMeta, FileKind, FolderRulesConfig, LibraryRoot,
+    MergedAlbumsResponse, PhotoLocation, PhotoUnit,
 };
 use crate::sync_compare::summarize_album_sync;
 use crate::sync_state::{get_album_baseline, get_all_baselines_for_cloud};
@@ -21,14 +21,102 @@ use anyhow::{anyhow, Result};
 use chrono::NaiveDateTime;
 use rayon::prelude::*;
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::process::Command;
 
+pub const MAX_EXPORT_SUBFOLDER_DEPTH: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubfolderRole {
+    Source,
+    Export,
+    Ignored,
+    Unknown,
+}
+
+pub fn classify_subfolder(name: &str, rules: &FolderRulesConfig) -> SubfolderRole {
+    if is_ignored_filename(name)
+        || rules
+            .ignored_subfolders
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(name))
+    {
+        return SubfolderRole::Ignored;
+    }
+    if rules
+        .source_subfolders
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(name))
+    {
+        return SubfolderRole::Source;
+    }
+    if rules
+        .export_subfolders
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(name))
+    {
+        return SubfolderRole::Export;
+    }
+    SubfolderRole::Unknown
+}
+
 pub fn is_raw_subfolder(name: &str) -> bool {
     name.eq_ignore_ascii_case("raw")
+}
+
+pub fn is_file_in_export_subfolder(rel_file: &str, rules: &FolderRulesConfig) -> bool {
+    let normalized = rel_file.replace('\\', "/");
+    let Some((first, _)) = normalized.split_once('/') else {
+        return false;
+    };
+    classify_subfolder(first, rules) == SubfolderRole::Export
+}
+
+pub fn split_remote_file_path(
+    parts: &[&str],
+    roots: &[LibraryRoot],
+    rules: &FolderRulesConfig,
+) -> Option<(String, String)> {
+    if parts.len() < 2 {
+        return None;
+    }
+    if parts
+        .iter()
+        .any(|p| is_ignored_filename(p) || !is_valid_segment(p))
+    {
+        return None;
+    }
+    for dir_seg in &parts[..parts.len() - 1] {
+        if classify_subfolder(dir_seg, rules) == SubfolderRole::Ignored {
+            return None;
+        }
+    }
+
+    let min_album_segments = if is_single_root_mode(roots) { 1 } else { 2 };
+    if parts.len() > min_album_segments + 1 {
+        for i in min_album_segments..(parts.len() - 1) {
+            if classify_subfolder(parts[i], rules) == SubfolderRole::Export {
+                return Some((parts[..i].join("/"), parts[i..].join("/")));
+            }
+        }
+    }
+
+    if parts.len() >= min_album_segments + 2
+        && classify_subfolder(parts[parts.len() - 2], rules) == SubfolderRole::Source
+    {
+        return Some((
+            parts[..parts.len() - 2].join("/"),
+            format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]),
+        ));
+    }
+
+    Some((
+        parts[..parts.len() - 1].join("/"),
+        parts[parts.len() - 1].to_string(),
+    ))
 }
 
 pub fn classify_file_kind_with_custom(filename: &str, custom_exts: &[String]) -> FileKind {
@@ -131,7 +219,10 @@ pub fn extract_logical_stem(filename: &str) -> String {
     extract_logical_stem_with_custom(filename, &[])
 }
 
-pub fn parse_album_folder_name(folder_name: &str) -> (Option<String>, String) {
+pub fn parse_album_folder_name_with_context(
+    folder_name: &str,
+    parent_segments: &[String],
+) -> (Option<String>, String) {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"^(\d{4})-?(\d{2})-?(\d{2})[\s_-]+(.+)$").unwrap());
     if let Some(cap) = re.captures(folder_name) {
@@ -139,7 +230,40 @@ pub fn parse_album_folder_name(folder_name: &str) -> (Option<String>, String) {
         let title = cap[4].trim().to_string();
         return (Some(date_prefix), title);
     }
+
+    static DATE_ONLY_RE: OnceLock<Regex> = OnceLock::new();
+    let date_only_re =
+        DATE_ONLY_RE.get_or_init(|| Regex::new(r"^(\d{4})-?(\d{2})-?(\d{2})$").unwrap());
+    if let Some(cap) = date_only_re.captures(folder_name) {
+        let date_prefix = format!("{}-{}-{}", &cap[1], &cap[2], &cap[3]);
+        return (Some(date_prefix.clone()), date_prefix);
+    }
+
+    // Handle YYYY/MM/DD nested layouts cleanly.
+    if parent_segments.len() >= 2
+        && folder_name.len() == 2
+        && folder_name.chars().all(|c| c.is_ascii_digit())
+    {
+        let year = &parent_segments[parent_segments.len() - 2];
+        let month = &parent_segments[parent_segments.len() - 1];
+        if is_four_digit_year(year)
+            && month.len() == 2
+            && month.chars().all(|c| c.is_ascii_digit())
+        {
+            if let (Ok(m), Ok(d)) = (month.parse::<u8>(), folder_name.parse::<u8>()) {
+                if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                    let date_prefix = format!("{}-{}-{}", year, month, folder_name);
+                    return (Some(date_prefix.clone()), date_prefix);
+                }
+            }
+        }
+    }
+
     (None, folder_name.to_string())
+}
+
+pub fn parse_album_folder_name(folder_name: &str) -> (Option<String>, String) {
+    parse_album_folder_name_with_context(folder_name, &[])
 }
 
 pub fn is_ignored_filename(name: &str) -> bool {
@@ -167,13 +291,80 @@ fn is_album_media_kind(kind: FileKind) -> bool {
     )
 }
 
-pub fn scan_directory_files_with_custom(
+fn scan_export_subfolder_recursive(
+    dir_path: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    custom_exts: &[String],
+    rules: &FolderRulesConfig,
+    files: &mut Vec<FileEntryMeta>,
+    total_bytes: &mut u64,
+    latest_mtime_ms: &mut f64,
+) {
+    if depth > MAX_EXPORT_SUBFOLDER_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir_path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_ignored_filename(&name) {
+            continue;
+        }
+        if ft.is_dir() {
+            if classify_subfolder(&name, rules) == SubfolderRole::Ignored {
+                continue;
+            }
+            let next_prefix = format!("{}/{}", rel_prefix, name);
+            scan_export_subfolder_recursive(
+                &entry.path(),
+                &next_prefix,
+                depth + 1,
+                custom_exts,
+                rules,
+                files,
+                total_bytes,
+                latest_mtime_ms,
+            );
+        } else if ft.is_file() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let size = meta.len();
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let rel = format!("{}/{}", rel_prefix, name);
+            let kind = classify_file_kind_with_custom(&rel, custom_exts);
+            files.push(FileEntryMeta {
+                name: rel,
+                size,
+                mtime_ms,
+                kind,
+            });
+            *total_bytes += size;
+            if mtime_ms > *latest_mtime_ms {
+                *latest_mtime_ms = mtime_ms;
+            }
+        }
+    }
+}
+
+pub fn scan_directory_files_with_rules(
     dir_path: &Path,
     album_id: &str,
     root: &LibraryRoot,
     year: Option<String>,
     folder_name: &str,
     custom_exts: &[String],
+    rules: &FolderRulesConfig,
 ) -> ScannedAlbumFiles {
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
@@ -210,39 +401,57 @@ pub fn scan_directory_files_with_custom(
                 if mtime_ms > latest_mtime_ms {
                     latest_mtime_ms = mtime_ms;
                 }
-            } else if ft.is_dir() && is_raw_subfolder(&name) {
-                if let Ok(raw_entries) = std::fs::read_dir(entry.path()) {
-                    for raw_entry in raw_entries.flatten() {
-                        if !raw_entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                            continue;
-                        }
-                        let raw_name = raw_entry.file_name().to_string_lossy().into_owned();
-                        if is_ignored_filename(&raw_name) {
-                            continue;
-                        }
-                        let Ok(meta) = raw_entry.metadata() else {
-                            continue;
-                        };
-                        let size = meta.len();
-                        let mtime_ms = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs_f64() * 1000.0)
-                            .unwrap_or(0.0);
-                        let rel = format!("{}/{}", name, raw_name);
-                        let kind = classify_file_kind_with_custom(&rel, custom_exts);
-                        files.push(FileEntryMeta {
-                            name: rel,
-                            size,
-                            mtime_ms,
-                            kind,
-                        });
-                        total_bytes += size;
-                        if mtime_ms > latest_mtime_ms {
-                            latest_mtime_ms = mtime_ms;
+            } else if ft.is_dir() {
+                match classify_subfolder(&name, rules) {
+                    SubfolderRole::Source => {
+                        if let Ok(raw_entries) = std::fs::read_dir(entry.path()) {
+                            for raw_entry in raw_entries.flatten() {
+                                if !raw_entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                                    continue;
+                                }
+                                let raw_name =
+                                    raw_entry.file_name().to_string_lossy().into_owned();
+                                if is_ignored_filename(&raw_name) {
+                                    continue;
+                                }
+                                let Ok(meta) = raw_entry.metadata() else {
+                                    continue;
+                                };
+                                let size = meta.len();
+                                let mtime_ms = meta
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                    .map(|d| d.as_secs_f64() * 1000.0)
+                                    .unwrap_or(0.0);
+                                let rel = format!("{}/{}", name, raw_name);
+                                let kind = classify_file_kind_with_custom(&rel, custom_exts);
+                                files.push(FileEntryMeta {
+                                    name: rel,
+                                    size,
+                                    mtime_ms,
+                                    kind,
+                                });
+                                total_bytes += size;
+                                if mtime_ms > latest_mtime_ms {
+                                    latest_mtime_ms = mtime_ms;
+                                }
+                            }
                         }
                     }
+                    SubfolderRole::Export => {
+                        scan_export_subfolder_recursive(
+                            &entry.path(),
+                            &name,
+                            1,
+                            custom_exts,
+                            rules,
+                            &mut files,
+                            &mut total_bytes,
+                            &mut latest_mtime_ms,
+                        );
+                    }
+                    SubfolderRole::Ignored | SubfolderRole::Unknown => {}
                 }
             }
         }
@@ -261,6 +470,25 @@ pub fn scan_directory_files_with_custom(
         total_bytes,
         latest_mtime_ms,
     }
+}
+
+pub fn scan_directory_files_with_custom(
+    dir_path: &Path,
+    album_id: &str,
+    root: &LibraryRoot,
+    year: Option<String>,
+    folder_name: &str,
+    custom_exts: &[String],
+) -> ScannedAlbumFiles {
+    scan_directory_files_with_rules(
+        dir_path,
+        album_id,
+        root,
+        year,
+        folder_name,
+        custom_exts,
+        &FolderRulesConfig::default(),
+    )
 }
 
 pub fn scan_directory_files(
@@ -291,6 +519,37 @@ fn dir_contains_media_directly(dir: &Path, custom_exts: &[String]) -> bool {
     false
 }
 
+fn dir_contains_media_recursive(
+    dir: &Path,
+    depth: usize,
+    custom_exts: &[String],
+    rules: &FolderRulesConfig,
+) -> bool {
+    if depth > MAX_EXPORT_SUBFOLDER_DEPTH {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_ignored_filename(&name) {
+            continue;
+        }
+        if ft.is_file() && is_album_media_kind(classify_file_kind_with_custom(&name, custom_exts)) {
+            return true;
+        } else if ft.is_dir() && classify_subfolder(&name, rules) != SubfolderRole::Ignored {
+            if dir_contains_media_recursive(&entry.path(), depth + 1, custom_exts, rules) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn collect_albums_recursive(
     dir: &Path,
     archive_root: &Path,
@@ -298,6 +557,7 @@ fn collect_albums_recursive(
     is_root_container: bool,
     depth_from_archive: usize,
     custom_exts: &[String],
+    rules: &FolderRulesConfig,
     out: &mut Vec<(PathBuf, String, LibraryRoot, Option<String>, String)>,
 ) {
     if depth_from_archive > MAX_ALBUM_DEPTH {
@@ -309,7 +569,8 @@ fn collect_albums_recursive(
     };
 
     let mut has_direct_media = false;
-    let mut has_raw_media = false;
+    let mut has_owned_subfolder_media = false;
+    let mut has_ignored_or_owned_subdirs = false;
     let mut child_dirs: Vec<(PathBuf, String)> = Vec::new();
 
     for entry in entries.flatten() {
@@ -325,12 +586,25 @@ fn collect_albums_recursive(
                 has_direct_media = true;
             }
         } else if ft.is_dir() {
-            if is_raw_subfolder(&name) {
-                if dir_contains_media_directly(&entry.path(), custom_exts) {
-                    has_raw_media = true;
+            match classify_subfolder(&name, rules) {
+                SubfolderRole::Source => {
+                    has_ignored_or_owned_subdirs = true;
+                    if dir_contains_media_directly(&entry.path(), custom_exts) {
+                        has_owned_subfolder_media = true;
+                    }
                 }
-            } else {
-                child_dirs.push((entry.path(), name));
+                SubfolderRole::Export => {
+                    has_ignored_or_owned_subdirs = true;
+                    if dir_contains_media_recursive(&entry.path(), 1, custom_exts, rules) {
+                        has_owned_subfolder_media = true;
+                    }
+                }
+                SubfolderRole::Ignored => {
+                    has_ignored_or_owned_subdirs = true;
+                }
+                SubfolderRole::Unknown => {
+                    child_dirs.push((entry.path(), name));
+                }
             }
         }
     }
@@ -343,14 +617,15 @@ fn collect_albums_recursive(
     let is_empty_leaf = !is_root_container
         && child_dirs.is_empty()
         && !has_direct_media
-        && !has_raw_media
+        && !has_owned_subfolder_media
+        && !has_ignored_or_owned_subdirs
         && !is_four_digit_year(&folder_name_opt);
 
     let is_album_dir = if is_root_container {
         // Only treat a named root itself as an album if someone put media files directly in it.
-        !root.path.trim().is_empty() && (has_direct_media || has_raw_media)
+        !root.path.trim().is_empty() && (has_direct_media || has_owned_subfolder_media)
     } else {
-        has_direct_media || has_raw_media || is_empty_leaf
+        has_direct_media || has_owned_subfolder_media || is_empty_leaf
     };
 
     if is_album_dir && depth_from_archive >= 1 {
@@ -372,7 +647,7 @@ fn collect_albums_recursive(
         }
     }
 
-    // Continue walking child directories so nested shoots inside any parent remain discoverable.
+    // Continue walking unknown child directories so nested shoots inside any parent remain discoverable.
     if depth_from_archive < MAX_ALBUM_DEPTH {
         child_dirs.sort_by(|a, b| a.1.cmp(&b.1));
         for (child_path, _) in child_dirs {
@@ -383,16 +658,18 @@ fn collect_albums_recursive(
                 false,
                 depth_from_archive + 1,
                 custom_exts,
+                rules,
                 out,
             );
         }
     }
 }
 
-pub fn scan_local_root_with_custom(
+pub fn scan_local_root_with_rules(
     root_dir: &str,
     roots: &[LibraryRoot],
     custom_exts: &[String],
+    rules: &FolderRulesConfig,
 ) -> HashMap<String, ScannedAlbumFiles> {
     if root_dir.trim().is_empty() {
         return HashMap::new();
@@ -419,6 +696,7 @@ pub fn scan_local_root_with_custom(
             true,
             start_depth,
             custom_exts,
+            rules,
             &mut found,
         );
         for task in found {
@@ -431,17 +709,26 @@ pub fn scan_local_root_with_custom(
     album_tasks
         .into_par_iter()
         .map(|(dir, album_id, root, year, folder_name)| {
-            let scanned = scan_directory_files_with_custom(
+            let scanned = scan_directory_files_with_rules(
                 &dir,
                 &album_id,
                 &root,
                 year,
                 &folder_name,
                 custom_exts,
+                rules,
             );
             (album_id, scanned)
         })
         .collect()
+}
+
+pub fn scan_local_root_with_custom(
+    root_dir: &str,
+    roots: &[LibraryRoot],
+    custom_exts: &[String],
+) -> HashMap<String, ScannedAlbumFiles> {
+    scan_local_root_with_rules(root_dir, roots, custom_exts, &FolderRulesConfig::default())
 }
 
 pub fn scan_local_root(
@@ -531,8 +818,16 @@ fn cloud_cache_key(config: &AppConfig) -> String {
         .map(|r| format!("{}:{}:{}:{}", r.id, r.path, r.label, r.publish_by_default))
         .collect();
     let exts = config.editor.sidecar_extensions.join(",");
+    let fr = &config.folder_rules;
+    let rules_key = format!(
+        "s={};e={};i={};x={}",
+        fr.source_subfolders.join(","),
+        fr.export_subfolders.join(","),
+        fr.ignored_subfolders.join(","),
+        fr.exclude_exports_from_cloud_sync
+    );
     format!(
-        "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         config.cloud_mode,
         config.cloud_local_path,
         config.cloud_ssh_host,
@@ -542,7 +837,8 @@ fn cloud_cache_key(config: &AppConfig) -> String {
         config.cloud_rclone_bin,
         config.cloud_rclone_remote,
         roots_key.join(";"),
-        exts
+        exts,
+        rules_key
     )
 }
 
@@ -606,8 +902,9 @@ pub async fn scan_cloud_root(config: &AppConfig) -> CloudScanResult {
         let root = config.cloud_local_path.clone();
         let roots = config.roots.clone();
         let custom_exts = config.editor.sidecar_extensions.clone();
+        let rules = config.folder_rules.clone();
         let albums = tokio::task::spawn_blocking(move || {
-            scan_local_root_with_custom(&root, &roots, &custom_exts)
+            scan_local_root_with_rules(&root, &roots, &custom_exts, &rules)
         })
         .await
         .unwrap_or_default();
@@ -649,11 +946,12 @@ pub async fn scan_cloud_root(config: &AppConfig) -> CloudScanResult {
     match output {
         Ok(Ok(out)) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let albums = parse_rsync_list_output_with_custom(
+            let albums = parse_rsync_list_output_with_rules(
                 &stdout,
                 &config.cloud_remote_path,
                 &config.roots,
                 &config.editor.sidecar_extensions,
+                &config.folder_rules,
             );
             CloudScanResult {
                 reachable: true,
@@ -686,11 +984,12 @@ pub async fn scan_cloud_root(config: &AppConfig) -> CloudScanResult {
     }
 }
 
-pub fn parse_rsync_list_output_with_custom(
+pub fn parse_rsync_list_output_with_rules(
     stdout: &str,
     remote_root: &str,
     roots: &[LibraryRoot],
     custom_exts: &[String],
+    rules: &FolderRulesConfig,
 ) -> HashMap<String, ScannedAlbumFiles> {
     static LINE_RE: OnceLock<Regex> = OnceLock::new();
     let line_re = LINE_RE.get_or_init(|| {
@@ -714,30 +1013,10 @@ pub fn parse_rsync_list_output_with_custom(
         let rel_path = &cap[4];
 
         let parts: Vec<&str> = rel_path.split('/').collect();
-        if parts.len() < 2 {
+        let Some((album_id_raw, file_name)) = split_remote_file_path(&parts, roots, rules) else {
             continue;
-        }
-        if parts
-            .iter()
-            .any(|p| is_ignored_filename(p) || !is_valid_segment(p))
-        {
-            continue;
-        }
+        };
 
-        let (album_segments, file_name) =
-            if parts.len() >= 3 && is_raw_subfolder(parts[parts.len() - 2]) {
-                (
-                    &parts[..parts.len() - 2],
-                    format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]),
-                )
-            } else {
-                (&parts[..parts.len() - 1], parts[parts.len() - 1].to_string())
-            };
-
-        if album_segments.is_empty() {
-            continue;
-        }
-        let album_id_raw = album_segments.join("/");
         let Ok(parsed) = validate_album_id(&album_id_raw) else {
             continue;
         };
@@ -779,6 +1058,21 @@ pub fn parse_rsync_list_output_with_custom(
     result
 }
 
+pub fn parse_rsync_list_output_with_custom(
+    stdout: &str,
+    remote_root: &str,
+    roots: &[LibraryRoot],
+    custom_exts: &[String],
+) -> HashMap<String, ScannedAlbumFiles> {
+    parse_rsync_list_output_with_rules(
+        stdout,
+        remote_root,
+        roots,
+        custom_exts,
+        &FolderRulesConfig::default(),
+    )
+}
+
 pub fn parse_rsync_list_output(
     stdout: &str,
     remote_root: &str,
@@ -808,28 +1102,82 @@ pub fn build_edited_preview_url(
     )
 }
 
-pub fn group_files_into_photo_units_with_custom(
+fn export_subfolder_of(rel_file: &str) -> String {
+    let normalized = rel_file.replace('\\', "/");
+    match normalized.rsplit_once('/') {
+        Some((dir, _)) => dir.to_string(),
+        None => String::new(),
+    }
+}
+
+fn build_export_variant_label(subfolder: &str, matched_suffix: Option<&str>) -> String {
+    let base = match subfolder.split_once('/') {
+        Some((_, rest)) if !rest.is_empty() => rest.replace('/', " / "),
+        _ => subfolder.to_string(),
+    };
+    if let Some(suf) = matched_suffix {
+        let cleaned = suf.trim_start_matches(|c: char| c == '-' || c == '_' || c.is_whitespace());
+        if !cleaned.is_empty() {
+            return format!("{} · {}", base, cleaned);
+        }
+    }
+    base
+}
+
+fn disambiguate_export_labels(exports: &mut [ExportFileEntry]) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for e in exports.iter() {
+        *counts.entry(e.variant_label.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    for e in exports.iter_mut() {
+        if counts
+            .get(&e.variant_label.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            if let Some(ext) = Path::new(&e.file.name).extension().and_then(|s| s.to_str()) {
+                e.variant_label = format!("{} ({})", e.variant_label, ext.to_ascii_uppercase());
+            }
+        }
+    }
+}
+
+fn make_thumb_url(album_id: &str, rel_name: &str) -> String {
+    format!(
+        "/api/albums/{}/thumb/{}",
+        urlencoding::encode(album_id),
+        urlencoding::encode(rel_name)
+    )
+}
+
+pub fn group_files_into_photo_units_with_rules(
     album_id: &str,
     local_files: &[FileEntryMeta],
     cloud_files: &[FileEntryMeta],
     cloud_readable_locally: bool,
     custom_exts: &[String],
+    rules: &FolderRulesConfig,
 ) -> Vec<PhotoUnit> {
     let local_map: HashMap<&str, &FileEntryMeta> =
         local_files.iter().map(|f| (f.name.as_str(), f)).collect();
     let cloud_map: HashMap<&str, &FileEntryMeta> =
         cloud_files.iter().map(|f| (f.name.as_str(), f)).collect();
 
-    let mut all_names: HashSet<&str> = HashSet::new();
-    all_names.extend(local_map.keys().copied());
-    all_names.extend(cloud_map.keys().copied());
+    let mut all_names_set: HashSet<&str> = HashSet::new();
+    all_names_set.extend(local_map.keys().copied());
+    all_names_set.extend(cloud_map.keys().copied());
+    let mut all_names: Vec<&str> = all_names_set.into_iter().collect();
+    all_names.sort();
 
     struct GroupEntry<'a> {
         stem: String,
         files: Vec<(&'a FileEntryMeta, bool, bool)>,
     }
 
-    let mut groups: HashMap<String, GroupEntry<'_>> = HashMap::new();
+    let mut master_groups: HashMap<String, GroupEntry<'_>> = HashMap::new();
+    let mut export_candidates: Vec<(&FileEntryMeta, bool, bool)> = Vec::new();
+
     for name in all_names {
         let local_meta = local_map.get(name).copied();
         let cloud_meta = cloud_map.get(name).copied();
@@ -839,19 +1187,28 @@ pub fn group_files_into_photo_units_with_custom(
         if meta.kind == FileKind::Other {
             continue;
         }
+        let in_local = local_meta.is_some();
+        let in_cloud = cloud_meta.is_some();
+        if is_file_in_export_subfolder(name, rules) {
+            if matches!(meta.kind, FileKind::Jpeg | FileKind::Image | FileKind::Video) {
+                export_candidates.push((meta, in_local, in_cloud));
+            }
+            continue;
+        }
         let stem = extract_logical_stem_with_custom(name, custom_exts);
-        groups
-            .entry(stem.clone())
+        let key = stem.to_ascii_lowercase();
+        master_groups
+            .entry(key)
             .or_insert_with(|| GroupEntry {
                 stem,
                 files: Vec::new(),
             })
             .files
-            .push((meta, local_meta.is_some(), cloud_meta.is_some()));
+            .push((meta, in_local, in_cloud));
     }
 
-    let mut units = Vec::new();
-    for grp in groups.into_values() {
+    let mut units_by_key: HashMap<String, PhotoUnit> = HashMap::new();
+    for (key, grp) in master_groups {
         let mut raw_file = None;
         let mut jpeg_file = None;
         let mut other_image_file = None;
@@ -911,13 +1268,7 @@ pub fn group_files_into_photo_units_with_custom(
         };
 
         let thumbnail_url = if can_serve_thumb {
-            preview_source.map(|src| {
-                format!(
-                    "/api/albums/{}/thumb/{}",
-                    urlencoding::encode(album_id),
-                    urlencoding::encode(&src.name)
-                )
-            })
+            preview_source.map(|src| make_thumb_url(album_id, &src.name))
         } else {
             None
         };
@@ -944,18 +1295,196 @@ pub fn group_files_into_photo_units_with_custom(
         };
 
         let has_edits = edit_sidecar_file.is_some();
+        units_by_key.insert(
+            key,
+            PhotoUnit {
+                id: grp.stem.clone(),
+                album_id: album_id.to_string(),
+                display_name: grp.stem,
+                raw_file,
+                jpeg_file,
+                other_image_file,
+                video_file,
+                edit_sidecar_file,
+                edit_sidecar_editor,
+                xmp_file,
+                exports: Vec::new(),
+                is_standalone_export: false,
+                export_subfolder: None,
+                has_edits,
+                total_bytes,
+                captured_at: None,
+                mtime_ms,
+                xmp: None,
+                exif: None,
+                location,
+                thumbnail_url,
+                edited_thumbnail_url,
+                edited_preview_cached: false,
+                proxy_cached: false,
+            },
+        );
+    }
+
+    // Sort master keys deterministically by descending length then lexicographically for prefix matching.
+    let mut master_keys_desc: Vec<String> = units_by_key.keys().cloned().collect();
+    master_keys_desc.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let mut unmatched_groups: HashMap<String, GroupEntry<'_>> = HashMap::new();
+
+    for (meta, in_local, in_cloud) in export_candidates {
+        let export_stem = extract_logical_stem_with_custom(&meta.name, custom_exts);
+        let export_stem_lower = export_stem.to_ascii_lowercase();
+        let subfolder = export_subfolder_of(&meta.name);
+        let location = if in_local && in_cloud {
+            PhotoLocation::Both
+        } else if in_local {
+            PhotoLocation::Local
+        } else {
+            PhotoLocation::Cloud
+        };
+        let thumb_url = if in_local || (cloud_readable_locally && in_cloud) {
+            Some(make_thumb_url(album_id, &meta.name))
+        } else {
+            None
+        };
+
+        let matched: Option<(String, Option<&str>)> = if units_by_key.contains_key(&export_stem_lower)
+        {
+            Some((export_stem_lower.clone(), None))
+        } else {
+            master_keys_desc.iter().find_map(|k| {
+                if k.len() >= 2 && export_stem_lower.starts_with(k.as_str()) {
+                    let rest = &export_stem[k.len()..];
+                    if matches!(rest.chars().next(), Some('-' | '_' | ' ' | '(')) {
+                        return Some((k.clone(), Some(rest)));
+                    }
+                }
+                None
+            })
+        };
+
+        if let Some((target_key, suffix)) = matched {
+            if let Some(unit) = units_by_key.get_mut(&target_key) {
+                let variant_label = build_export_variant_label(&subfolder, suffix);
+                unit.exports.push(ExportFileEntry {
+                    file: meta.clone(),
+                    subfolder,
+                    variant_label,
+                    location,
+                    thumbnail_url: thumb_url,
+                });
+                unit.total_bytes += meta.size;
+                if meta.mtime_ms > unit.mtime_ms {
+                    unit.mtime_ms = meta.mtime_ms;
+                }
+            }
+        } else {
+            unmatched_groups
+                .entry(export_stem_lower)
+                .or_insert_with(|| GroupEntry {
+                    stem: export_stem,
+                    files: Vec::new(),
+                })
+                .files
+                .push((meta, in_local, in_cloud));
+        }
+    }
+
+    let mut units: Vec<PhotoUnit> = units_by_key.into_values().collect();
+
+    // Build standalone PhotoUnits for unmatched export files (e.g. stitched panoramas or export-only albums).
+    for grp in unmatched_groups.into_values() {
+        let mut jpeg_file = None;
+        let mut other_image_file = None;
+        let mut video_file = None;
+        let mut total_bytes = 0u64;
+        let mut mtime_ms = 0f64;
+        let mut any_local = false;
+        let mut any_cloud = false;
+        let mut exports = Vec::new();
+        let mut primary_subfolder: Option<String> = None;
+
+        for (f, in_local, in_cloud) in grp.files {
+            if in_local {
+                any_local = true;
+            }
+            if in_cloud {
+                any_cloud = true;
+            }
+            total_bytes += f.size;
+            if f.mtime_ms > mtime_ms {
+                mtime_ms = f.mtime_ms;
+            }
+            let subfolder = export_subfolder_of(&f.name);
+            if primary_subfolder.is_none() && !subfolder.is_empty() {
+                primary_subfolder = Some(subfolder.clone());
+            }
+            let loc = if in_local && in_cloud {
+                PhotoLocation::Both
+            } else if in_local {
+                PhotoLocation::Local
+            } else {
+                PhotoLocation::Cloud
+            };
+            let thumb = if in_local || (cloud_readable_locally && in_cloud) {
+                Some(make_thumb_url(album_id, &f.name))
+            } else {
+                None
+            };
+            let variant_label = build_export_variant_label(&subfolder, None);
+            exports.push(ExportFileEntry {
+                file: f.clone(),
+                subfolder,
+                variant_label,
+                location: loc,
+                thumbnail_url: thumb,
+            });
+            match f.kind {
+                FileKind::Jpeg if jpeg_file.is_none() => jpeg_file = Some(f.clone()),
+                FileKind::Image if other_image_file.is_none() => other_image_file = Some(f.clone()),
+                FileKind::Video if video_file.is_none() => video_file = Some(f.clone()),
+                _ => {}
+            }
+        }
+
+        let preview_source = jpeg_file
+            .as_ref()
+            .or(other_image_file.as_ref())
+            .or(video_file.as_ref());
+        let can_serve_thumb =
+            preview_source.is_some() && (any_local || (cloud_readable_locally && any_cloud));
+        let location = if any_local && any_cloud {
+            PhotoLocation::Both
+        } else if any_local {
+            PhotoLocation::Local
+        } else {
+            PhotoLocation::Cloud
+        };
+        let thumbnail_url = if can_serve_thumb {
+            preview_source.map(|src| make_thumb_url(album_id, &src.name))
+        } else {
+            None
+        };
+
+        exports.sort_by(|a, b| a.subfolder.cmp(&b.subfolder).then_with(|| a.file.name.cmp(&b.file.name)));
+        disambiguate_export_labels(&mut exports);
+
         units.push(PhotoUnit {
             id: grp.stem.clone(),
             album_id: album_id.to_string(),
             display_name: grp.stem,
-            raw_file,
+            raw_file: None,
             jpeg_file,
             other_image_file,
             video_file,
-            edit_sidecar_file,
-            edit_sidecar_editor,
-            xmp_file,
-            has_edits,
+            edit_sidecar_file: None,
+            edit_sidecar_editor: None,
+            xmp_file: None,
+            exports,
+            is_standalone_export: true,
+            export_subfolder: primary_subfolder,
+            has_edits: false,
             total_bytes,
             captured_at: None,
             mtime_ms,
@@ -963,14 +1492,39 @@ pub fn group_files_into_photo_units_with_custom(
             exif: None,
             location,
             thumbnail_url,
-            edited_thumbnail_url,
+            edited_thumbnail_url: None,
             edited_preview_cached: false,
             proxy_cached: false,
         });
     }
 
+    for unit in &mut units {
+        if !unit.is_standalone_export && !unit.exports.is_empty() {
+            unit.exports
+                .sort_by(|a, b| a.subfolder.cmp(&b.subfolder).then_with(|| a.file.name.cmp(&b.file.name)));
+            disambiguate_export_labels(&mut unit.exports);
+        }
+    }
+
     units.sort_by(|a, b| a.display_name.cmp(&b.display_name));
     units
+}
+
+pub fn group_files_into_photo_units_with_custom(
+    album_id: &str,
+    local_files: &[FileEntryMeta],
+    cloud_files: &[FileEntryMeta],
+    cloud_readable_locally: bool,
+    custom_exts: &[String],
+) -> Vec<PhotoUnit> {
+    group_files_into_photo_units_with_rules(
+        album_id,
+        local_files,
+        cloud_files,
+        cloud_readable_locally,
+        custom_exts,
+        &FolderRulesConfig::default(),
+    )
 }
 
 pub fn group_files_into_photo_units(
@@ -988,6 +1542,20 @@ pub fn group_files_into_photo_units(
     )
 }
 
+fn filter_files_for_sync<'a>(
+    files: &'a [FileEntryMeta],
+    rules: &FolderRulesConfig,
+) -> Vec<FileEntryMeta> {
+    if !rules.exclude_exports_from_cloud_sync {
+        return files.to_vec();
+    }
+    files
+        .iter()
+        .filter(|f| !is_file_in_export_subfolder(&f.name, rules))
+        .cloned()
+        .collect()
+}
+
 fn build_album_summary_for_pair(
     album_id: &str,
     local: Option<&ScannedAlbumFiles>,
@@ -995,11 +1563,22 @@ fn build_album_summary_for_pair(
     cloud_reachable: bool,
     units: &[PhotoUnit],
     baseline: Option<&AlbumSyncBaseline>,
-    editor_kind: EditorKind,
+    config: &AppConfig,
 ) -> Option<AlbumSummary> {
     let meta = local.or(cloud)?;
     let has_local = local.is_some();
     let has_cloud = cloud.is_some();
+    let rules = &config.folder_rules;
+    let editor_kind = config.editor.kind;
+
+    let local_sync_files = filter_files_for_sync(
+        local.map(|l| l.files.as_slice()).unwrap_or(&[]),
+        rules,
+    );
+    let cloud_sync_files = filter_files_for_sync(
+        cloud.map(|n| n.files.as_slice()).unwrap_or(&[]),
+        rules,
+    );
 
     let (sync_status, has_pending_changes, sync_breakdown) = if !cloud_reachable {
         (
@@ -1012,19 +1591,13 @@ fn build_album_summary_for_pair(
             None,
         )
     } else if has_local && !has_cloud {
-        let local_files = local.map(|l| l.files.as_slice()).unwrap_or(&[]);
-        let (_, breakdown) = summarize_album_sync(local_files, &[], baseline);
+        let (_, breakdown) = summarize_album_sync(&local_sync_files, &[], baseline);
         (AlbumSyncStatus::LocalOnly, true, Some(breakdown))
     } else if !has_local && has_cloud {
-        let cloud_files = cloud.map(|n| n.files.as_slice()).unwrap_or(&[]);
-        let (_, breakdown) = summarize_album_sync(&[], cloud_files, baseline);
+        let (_, breakdown) = summarize_album_sync(&[], &cloud_sync_files, baseline);
         (AlbumSyncStatus::CloudOnly, false, Some(breakdown))
     } else {
-        let (st, breakdown) = summarize_album_sync(
-            local.map(|l| l.files.as_slice()).unwrap_or(&[]),
-            cloud.map(|n| n.files.as_slice()).unwrap_or(&[]),
-            baseline,
-        );
+        let (st, breakdown) = summarize_album_sync(&local_sync_files, &cloud_sync_files, baseline);
         let pending = matches!(
             st,
             AlbumSyncStatus::LocalOnly
@@ -1076,13 +1649,37 @@ fn build_album_summary_for_pair(
         }
     }
 
-    let (date_prefix, title) = parse_album_folder_name(&meta.folder_name);
+    let parent_segments = extract_parent_segments(&config.roots, album_id);
+    let (date_prefix, title) =
+        parse_album_folder_name_with_context(&meta.folder_name, &parent_segments);
+
+    let mut export_subfolders_set: BTreeSet<String> = BTreeSet::new();
+    let mut seen_export_files: HashSet<&str> = HashSet::new();
+    for f in local
+        .map(|l| l.files.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .chain(cloud.map(|c| c.files.as_slice()).unwrap_or(&[]).iter())
+    {
+        if is_file_in_export_subfolder(&f.name, rules)
+            && is_album_media_kind(f.kind)
+            && seen_export_files.insert(f.name.as_str())
+        {
+            let sub = export_subfolder_of(&f.name);
+            if !sub.is_empty() {
+                export_subfolders_set.insert(sub);
+            }
+        }
+    }
+    let export_count = seen_export_files.len();
+    let export_subfolders: Vec<String> = export_subfolders_set.into_iter().collect();
 
     Some(AlbumSummary {
         id: album_id.to_string(),
         root_id: meta.root_id.clone(),
         root_label: meta.root_label.clone(),
         root_publish_by_default: meta.root_publish_by_default,
+        parent_segments,
         year: meta.year.clone(),
         folder_name: meta.folder_name.clone(),
         date_prefix,
@@ -1102,6 +1699,8 @@ fn build_album_summary_for_pair(
             .count(),
         video_count: units.iter().filter(|u| u.video_file.is_some()).count(),
         edited_count: units.iter().filter(|u| u.has_edits).count(),
+        export_count,
+        export_subfolders,
         latest_mtime_ms: local
             .map(|l| l.latest_mtime_ms)
             .unwrap_or(0.0)
@@ -1131,12 +1730,13 @@ pub fn list_merged_albums_from_scans(
     for album_id in all_ids {
         let local = local_albums.get(&album_id);
         let cloud = cloud_scan.albums.get(&album_id);
-        let units = group_files_into_photo_units_with_custom(
+        let units = group_files_into_photo_units_with_rules(
             &album_id,
             local.map(|l| l.files.as_slice()).unwrap_or(&[]),
             cloud.map(|n| n.files.as_slice()).unwrap_or(&[]),
             cloud_readable_locally,
             custom_exts,
+            &config.folder_rules,
         );
         if let Some(summary) = build_album_summary_for_pair(
             &album_id,
@@ -1145,7 +1745,7 @@ pub fn list_merged_albums_from_scans(
             cloud_scan.reachable,
             &units,
             baselines.get(&album_id),
-            config.editor.kind,
+            config,
         ) {
             summaries.push(summary);
         }
@@ -1171,8 +1771,9 @@ pub async fn list_merged_albums_with_refresh(
     let local_root = config.local_root.clone();
     let roots = config.roots.clone();
     let custom_exts = config.editor.sidecar_extensions.clone();
+    let rules = config.folder_rules.clone();
     let local_future = tokio::task::spawn_blocking(move || {
-        scan_local_root_with_custom(&local_root, &roots, &custom_exts)
+        scan_local_root_with_rules(&local_root, &roots, &custom_exts, &rules)
     });
     let (local_res, cloud_scan) =
         tokio::join!(local_future, get_cached_cloud_scan(config, force_refresh));
@@ -1298,12 +1899,13 @@ pub fn build_album_detail_from_scans(
     let local_files = local.map(|s| s.files.as_slice()).unwrap_or(&[]);
     let cloud_files = cloud.map(|s| s.files.as_slice()).unwrap_or(&[]);
 
-    let mut units = group_files_into_photo_units_with_custom(
+    let mut units = group_files_into_photo_units_with_rules(
         &parsed.normalized_id,
         local_files,
         cloud_files,
         cloud_readable_locally,
         &config.editor.sidecar_extensions,
+        &config.folder_rules,
     );
 
     let readable_dir = if let Some(l) = local {
@@ -1358,7 +1960,7 @@ pub fn build_album_detail_from_scans(
         cloud_scan.reachable,
         &units,
         baseline.as_ref(),
-        config.editor.kind,
+        config,
     ) else {
         return Ok(None);
     };
@@ -1386,16 +1988,18 @@ pub async fn get_album_detail(config: &AppConfig, album_id: &str) -> Result<Opti
     let year = parsed.year.clone();
     let folder_name = parsed.folder_name.clone();
     let custom_exts = config.editor.sidecar_extensions.clone();
+    let rules = config.folder_rules.clone();
 
     let local_future = tokio::task::spawn_blocking(move || {
         if local_dir.is_dir() {
-            Some(scan_directory_files_with_custom(
+            Some(scan_directory_files_with_rules(
                 &local_dir,
                 &norm_id_for_local,
                 &root,
                 year,
                 &folder_name,
                 &custom_exts,
+                &rules,
             ))
         } else {
             None
@@ -1608,5 +2212,116 @@ mod tests {
             .as_deref()
             .unwrap()
             .ends_with("IMG_0001.JPG"));
+    }
+
+    #[test]
+    fn scans_roles_and_groups_multi_exports_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir.path().join("Personal/2026/20260821 Hike");
+        std::fs::create_dir_all(album.join("Raw")).unwrap();
+        std::fs::create_dir_all(album.join("Exports/Web")).unwrap();
+        std::fs::create_dir_all(album.join("Exports/Print")).unwrap();
+        std::fs::create_dir_all(album.join("CaptureOne/Cache")).unwrap();
+        std::fs::create_dir_all(album.join("Drone")).unwrap();
+
+        std::fs::write(album.join("IMG_001.JPG"), b"jpg").unwrap();
+        std::fs::write(album.join("Raw/IMG_001.DNG"), b"dng").unwrap();
+        std::fs::write(album.join("Exports/Web/IMG_001.jpg"), b"web").unwrap();
+        std::fs::write(album.join("Exports/Print/IMG_001-bw.tif"), b"bw").unwrap();
+        std::fs::write(album.join("Exports/IMG_001 (1).jpg"), b"copy").unwrap();
+        std::fs::write(album.join("Exports/IMG_0010.jpg"), b"other").unwrap();
+        std::fs::write(album.join("Exports/Pano.jpg"), b"pano").unwrap();
+        std::fs::write(album.join("CaptureOne/Cache/tmp.jpg"), b"tmp").unwrap();
+        std::fs::write(album.join("Drone/DJI_001.DNG"), b"drone").unwrap();
+
+        let roots = vec![LibraryRoot {
+            id: "personal".into(),
+            path: "Personal".into(),
+            label: "Personal".into(),
+            icon: "user".into(),
+            publish_by_default: true,
+        }];
+        let rules = FolderRulesConfig::default();
+        let found = scan_local_root_with_rules(&dir.path().to_string_lossy(), &roots, &[], &rules);
+
+        // Exports/Web, Exports/Print, Raw, and CaptureOne do NOT spawn albums; Drone DOES.
+        assert!(found.contains_key("Personal/2026/20260821 Hike"));
+        assert!(found.contains_key("Personal/2026/20260821 Hike/Drone"));
+        assert_eq!(found.len(), 2);
+
+        let parent = &found["Personal/2026/20260821 Hike"];
+        assert!(!parent.files.iter().any(|f| f.name.contains("CaptureOne")));
+        assert!(!parent.files.iter().any(|f| f.name.contains("DJI_001")));
+
+        let units = group_files_into_photo_units_with_rules(
+            &parent.album_id,
+            &parent.files,
+            &[],
+            false,
+            &[],
+            &rules,
+        );
+        let main = units.iter().find(|u| u.id == "IMG_001").unwrap();
+        assert_eq!(main.exports.len(), 3);
+        let labels: Vec<&str> = main.exports.iter().map(|e| e.variant_label.as_str()).collect();
+        assert!(labels.iter().any(|l| l.contains("Web")));
+        assert!(labels.iter().any(|l| l.contains("Print") && l.contains("bw")));
+        assert!(labels.iter().any(|l| l.contains("(1)")));
+
+        // IMG_0010 must NOT attach to IMG_001
+        let other = units.iter().find(|u| u.id == "IMG_0010").unwrap();
+        assert!(other.is_standalone_export);
+
+        let pano = units.iter().find(|u| u.id == "Pano").unwrap();
+        assert!(pano.is_standalone_export);
+        assert_eq!(pano.export_subfolder.as_deref(), Some("Exports"));
+    }
+
+    #[test]
+    fn parses_date_only_and_nested_ymd_folder_names() {
+        assert_eq!(
+            parse_album_folder_name_with_context("2026-08-21", &[]),
+            (Some("2026-08-21".to_string()), "2026-08-21".to_string())
+        );
+        assert_eq!(
+            parse_album_folder_name_with_context("21", &["2026".into(), "08".into()]),
+            (Some("2026-08-21".to_string()), "2026-08-21".to_string())
+        );
+        assert_eq!(
+            parse_album_folder_name_with_context("20260821 Trip", &[]),
+            (Some("2026-08-21".to_string()), "Trip".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_rsync_nested_exports_source_ignored_and_child_albums() {
+        let sample = [
+            "-rw-r--r-- 1,000 2026/08/21 10:00:00 Personal/2026/Trip/IMG_01.JPG",
+            "-rw-r--r-- 2,000 2026/08/21 10:00:00 Personal/2026/Trip/RAWs/IMG_01.DNG",
+            "-rw-r--r--   500 2026/08/21 10:05:00 Personal/2026/Trip/Exports/Web/IMG_01.jpg",
+            "-rw-r--r--   100 2026/08/21 10:06:00 Personal/2026/Trip/CaptureOne/cache.jpg",
+            "-rw-r--r-- 3,000 2026/08/21 10:10:00 Personal/2026/Trip/Drone/DJI_01.DNG",
+        ]
+        .join("\n");
+        let roots = vec![LibraryRoot {
+            id: "personal".into(),
+            path: "Personal".into(),
+            label: "Personal".into(),
+            icon: "user".into(),
+            publish_by_default: true,
+        }];
+        let albums = parse_rsync_list_output_with_rules(
+            &sample,
+            "/srv/archive",
+            &roots,
+            &[],
+            &FolderRulesConfig::default(),
+        );
+        assert_eq!(albums.len(), 2);
+        let trip = &albums["Personal/2026/Trip"];
+        assert!(trip.files.iter().any(|f| f.name == "RAWs/IMG_01.DNG"));
+        assert!(trip.files.iter().any(|f| f.name == "Exports/Web/IMG_01.jpg"));
+        assert!(!trip.files.iter().any(|f| f.name.contains("CaptureOne")));
+        assert!(albums.contains_key("Personal/2026/Trip/Drone"));
     }
 }
