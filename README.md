@@ -14,9 +14,19 @@ Browse your configurable library roots (single-root or multi-root) across your l
 ![Photo Archive Overview](docs/screenshots/albums.png)
 
 ### Grouped RAW + JPEG + Sidecar Lightbox
-RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, editor sidecars (`.rrdata`, `.pp3`, `.arp`), and `.xmp` ratings/flags/keywords are grouped into one clean logical shot — with keyboard-first `.xmp` culling (`1`–`5`, `P`, `X`), one-click launch in your configured RAW editor, and OS-adaptive **Reveal in Finder / Explorer / Files**.
+RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, editor sidecars (`.rrdata`, `.pp3`, `.arp`), and `.xmp` ratings/flags/keywords are grouped into one clean logical shot — with keyboard-first `.xmp` culling (`1`–`5`, `P`, `X`), inline keyword editing, 100% loupe zoom/pan (`Z`), one-click launch in your configured RAW editor, and OS-adaptive **Reveal in Finder / Explorer / Files**.
 
 ![Lightbox and Grouped Sidecars](docs/screenshots/lightbox.png)
+
+### Side-by-Side Lightbox Compare & Loupe
+Compare two shots side-by-side (`C`, `S` to swap) with synchronized zoom and pan to pick the sharpest frame and cull faster across bursts.
+
+![Side-by-Side Lightbox Compare](docs/screenshots/compare.png)
+
+### Cross-Album Faceted Search (`⌘K`)
+Search instantaneously across filenames, albums, keywords, titles, captions, cameras, ratings, pick flags, and media types — including offloaded *Cloud only* shoots backed by cached offline proxies and metadata in the rebuildable `redb` index.
+
+![Cross-Album Faceted Search](docs/screenshots/search.png)
 
 ### Camera & SD Card Ingest
 Detects connected SD cards (`/Volumes` on macOS, `/media` on Linux, drive letters `D:`–`Z:` on Windows), groups shots by capture date, detects already-imported shots across both local and cloud archives, and builds destinations using your customizable folder template.
@@ -27,6 +37,11 @@ Detects connected SD cards (`/Volumes` on macOS, `/media` on Linux, drive letter
 Preview exact dry-run diffs before moving a byte, resolve 3-way conflicts side-by-side (including `.xmp` keyword merges and JSON/INI/Darktable-XMP sidecar diffs), push edits to cold storage, pull archived shoots back locally, and safely **Verify & Offload** local copies only after a zero-diff `rsync --checksum` or `rclone check` verification.
 
 ![Cloud Sync with Dry-Run Diff](docs/screenshots/sync.png)
+
+### Storage & Safe Disk Reclamation
+Monitor local SSD footprint, cold-storage archive totals, and local cache size across each library root. Filter safely reclaimable *Synced* albums by size or age and run checksum-verified batch offload while preserving offline cover thumbnails and photo proxies.
+
+![Storage and Safe Disk Reclamation](docs/screenshots/storage.png)
 
 ### Named Publish Profiles & Direct Immich Publishing
 Keep private roots excluded by default (`publishByDefault: false`) and publish selected albums (all non-rejected, picks only, or `3★+` / `4★+` / `5★`) as resized, metadata-preserving web JPEGs to multiple independent targets — local/synced folders, remote SSH servers, or directly to the **Immich API**. Edits are rendered headlessly via your editor CLI (with automatic preview fallback) and tracked incrementally by fingerprint so only changed photos re-render and pruned shots are cleaned up automatically.
