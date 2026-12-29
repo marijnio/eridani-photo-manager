@@ -12,6 +12,8 @@ pub mod rclone;
 pub mod editors;
 pub mod sandbox;
 pub mod scanner;
+pub mod search;
+pub mod storage;
 pub mod sync;
 pub mod sync_compare;
 pub mod sync_state;

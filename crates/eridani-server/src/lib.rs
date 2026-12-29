@@ -23,8 +23,8 @@ use eridani_core::{
     events::{emit_library_changed, global_event_hub, ServerEvent},
     ingest::{run_ingest, scan_ingest_device},
     models::{
-        AppConfigPatch, IngestRequest, PickFlag, PublishRulePatch, SyncDirection,
-        SyncResolveRequest,
+        AppConfigPatch, BatchMetadataPatch, BatchMetadataResult, IngestRequest, PickFlag,
+        PublishRulePatch, SearchQuery, SyncDirection, SyncResolveRequest,
     },
     publish::{
         get_publish_overview, publish_album, publish_all_pending, test_publish_profile,
@@ -35,6 +35,8 @@ use eridani_core::{
     scanner::{
         get_album_detail, invalidate_cloud_scan_cache, list_merged_albums_with_refresh,
     },
+    search::{query_search_index, rebuild_search_index, reindex_album_in_search},
+    storage::{get_storage_overview, offload_albums_batch},
     sync::{
         check_safe_one_way_sync, execute_sync_resolution, list_recent_sync_jobs,
         offload_album_from_local, preview_album_sync, run_album_sync, test_cloud_connection,
@@ -43,10 +45,11 @@ use eridani_core::{
     thumbnails::{
         compute_edited_thumbnail_etag, compute_thumbnail_etag,
         get_or_create_edited_thumbnail_dedup, get_or_create_thumbnail_dedup,
-        render_album_edited_previews, warm_album_offline_covers_with_edits, ThumbnailVariant,
+        render_album_edited_previews, warm_album_offline_covers_with_edits,
+        warm_album_offline_proxies, ThumbnailVariant,
     },
     watcher::notify_config_reloaded,
-    xmp::write_xmp_cull_metadata,
+    xmp::{apply_xmp_metadata_patch, write_xmp_cull_metadata},
 };
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
@@ -602,6 +605,11 @@ async fn rate_photo_handler(
     match write_res {
         Ok(Ok(xmp)) => {
             invalidate_cloud_scan_cache();
+            let alb_for_idx = parsed.normalized_id.clone();
+            let cfg_for_idx = config.clone();
+            tokio::spawn(async move {
+                reindex_album_in_search(&cfg_for_idx, &alb_for_idx).await;
+            });
             emit_library_changed("photo_rated", Some(parsed.normalized_id.clone()));
             Json(json!({
                 "ok": true,
@@ -612,6 +620,360 @@ async fn rate_photo_handler(
             .into_response()
         }
         Ok(Err(err)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn album_proxy_handler(
+    AxumPath((album_id, photo_id)): AxumPath<(String, String)>,
+    Query(query): Query<ThumbQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let decoded_album = decode_param(&album_id);
+    let decoded_photo = decode_param(&photo_id);
+    let parsed = match validate_album_id(&decoded_album) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let variant = if query.variant.as_deref() == Some("preview") {
+        "preview"
+    } else {
+        "grid"
+    };
+    let norm_id = parsed.normalized_id;
+    let photo_key = decoded_photo.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        cache_db::get_photo_proxy(&norm_id, &photo_key, variant).or_else(|| {
+            if variant == "preview" {
+                cache_db::get_photo_proxy(&norm_id, &photo_key, "grid")
+            } else {
+                None
+            }
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(bytes) = bytes else {
+        return err_json(StatusCode::NOT_FOUND, "Offline proxy not cached");
+    };
+    let etag = format!("proxy-{}-{}-{}", decoded_photo, variant, bytes.len());
+    if etag_matches(&headers, &etag) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, format!("\"{}\"", etag))
+            .header(header::CACHE_CONTROL, "public, max-age=3600")
+            .body(Body::empty())
+            .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Response error"));
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/webp")
+        .header(header::ETAG, format!("\"{}\"", etag))
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Response error"))
+}
+
+async fn warm_album_proxies_handler(AxumPath(album_id): AxumPath<String>) -> Response {
+    let config = load_config();
+    let decoded = decode_param(&album_id);
+    let parsed = match validate_album_id(&decoded) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let detail = match get_album_detail(&config, &parsed.normalized_id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Album not found"),
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    if !detail.summary.has_local {
+        return err_json(StatusCode::BAD_REQUEST, "Album is not available locally");
+    }
+    let local_dir = match resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let norm_id = parsed.normalized_id.clone();
+    let editor_kind = config.editor.kind;
+    let photos = detail.photos;
+    let proxied_count = tokio::task::spawn_blocking(move || {
+        warm_album_offline_proxies(editor_kind, &norm_id, &local_dir, &photos)
+    })
+    .await
+    .unwrap_or(0);
+
+    emit_library_changed("proxies_warmed", Some(parsed.normalized_id.clone()));
+    Json(json!({
+        "ok": true,
+        "albumId": parsed.normalized_id,
+        "proxiedCount": proxied_count
+    }))
+    .into_response()
+}
+
+fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let raw = header_val.trim().strip_prefix("bytes=")?;
+    let first = raw.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix = end_s.parse::<u64>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start = start_s.parse::<u64>().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        end_s.parse::<u64>().ok()?.min(total_len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+async fn album_media_handler(
+    AxumPath((album_id, filename)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let config = load_config();
+    let decoded_album = decode_param(&album_id);
+    let decoded_file = decode_param(&filename);
+    let parsed = match validate_album_id(&decoded_album) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    let mut resolved_file: Option<PathBuf> = None;
+    if let Ok(local_dir) = resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)
+    {
+        match resolve_safe_album_file(&local_dir, &decoded_file) {
+            Ok(cand) if cand.is_file() => resolved_file = Some(cand),
+            Ok(_) => {}
+            Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+        }
+    }
+    if resolved_file.is_none()
+        && config.cloud_mode == eridani_core::models::CloudMode::Local
+        && !config.cloud_local_path.trim().is_empty()
+    {
+        if let Ok(cloud_dir) =
+            resolve_album_path(Path::new(&config.cloud_local_path), &parsed.normalized_id)
+        {
+            match resolve_safe_album_file(&cloud_dir, &decoded_file) {
+                Ok(cand) if cand.is_file() => resolved_file = Some(cand),
+                Ok(_) => {}
+                Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+            }
+        }
+    }
+
+    let Some(file_path) = resolved_file else {
+        return err_json(StatusCode::NOT_FOUND, "Media file not found locally");
+    };
+    let mime = mime_guess::from_path(&file_path).first_or_octet_stream();
+    let Ok(meta) = tokio::fs::metadata(&file_path).await else {
+        return err_json(StatusCode::NOT_FOUND, "Media file unreadable");
+    };
+    let total_len = meta.len();
+
+    let range_opt = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| parse_byte_range(raw, total_len));
+
+    let Ok(mut file) = tokio::fs::File::open(&file_path).await else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to open media file");
+    };
+
+    if let Some((start, end)) = range_opt {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let chunk_len = end - start + 1;
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return err_json(StatusCode::RANGE_NOT_SATISFIABLE, "Invalid seek range");
+        }
+        let mut buf = vec![0u8; chunk_len as usize];
+        if file.read_exact(&mut buf).await.is_err() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed reading media range");
+        }
+        return Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, mime.as_ref())
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {}-{}/{}", start, end, total_len),
+            )
+            .header(header::CONTENT_LENGTH, chunk_len.to_string())
+            .body(Body::from(buf))
+            .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Response error"));
+    }
+
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(total_len.min(16 * 1024 * 1024) as usize);
+    if file.read_to_end(&mut buf).await.is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed reading media file");
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime.as_ref())
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, total_len.to_string())
+        .body(Body::from(buf))
+        .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Response error"))
+}
+
+async fn batch_metadata_handler(
+    AxumPath(album_id): AxumPath<String>,
+    Json(patch): Json<BatchMetadataPatch>,
+) -> Response {
+    let config = load_config();
+    let decoded = decode_param(&album_id);
+    let parsed = match validate_album_id(&decoded) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    if patch.photo_ids.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "photoIds must not be empty");
+    }
+
+    let detail = match get_album_detail(&config, &parsed.normalized_id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Album not found"),
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let local_dir = match resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    let targets: Vec<(String, PathBuf)> = patch
+        .photo_ids
+        .iter()
+        .filter_map(|pid| {
+            let photo = detail.photos.iter().find(|p| p.id == *pid)?;
+            if photo.location == eridani_core::models::PhotoLocation::Cloud {
+                return None;
+            }
+            let rel_xmp = if let Some(ref existing) = photo.xmp_file {
+                existing.name.clone()
+            } else {
+                let primary = photo
+                    .raw_file
+                    .as_ref()
+                    .or(photo.jpeg_file.as_ref())
+                    .or(photo.other_image_file.as_ref())
+                    .or(photo.video_file.as_ref())?;
+                let p = Path::new(&primary.name);
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&photo.id);
+                match p.parent().filter(|par| !par.as_os_str().is_empty()) {
+                    Some(parent) => format!("{}/{}.xmp", parent.to_string_lossy(), stem),
+                    None => format!("{}.xmp", stem),
+                }
+            };
+            let full = resolve_safe_album_file(&local_dir, &rel_xmp).ok()?;
+            Some((pid.clone(), full))
+        })
+        .collect();
+
+    let requested_len = patch.photo_ids.len();
+    let skipped_count = requested_len.saturating_sub(targets.len());
+    let patch_clone = patch.clone();
+    let alb_id = parsed.normalized_id.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let mut updated_xmp = std::collections::HashMap::new();
+        let mut errors = Vec::new();
+        for (pid, xmp_path) in targets {
+            match apply_xmp_metadata_patch(&xmp_path, &patch_clone) {
+                Ok(xmp) => {
+                    updated_xmp.insert(pid, xmp);
+                }
+                Err(err) => {
+                    errors.push(format!("{}: {}", pid, err));
+                }
+            }
+        }
+        BatchMetadataResult {
+            album_id: alb_id,
+            updated_count: updated_xmp.len(),
+            skipped_count,
+            updated_xmp,
+            errors,
+        }
+    })
+    .await;
+
+    match res {
+        Ok(result) => {
+            invalidate_cloud_scan_cache();
+            let alb_for_idx = parsed.normalized_id.clone();
+            let cfg_for_idx = config.clone();
+            tokio::spawn(async move {
+                reindex_album_in_search(&cfg_for_idx, &alb_for_idx).await;
+            });
+            emit_library_changed("batch_metadata_updated", Some(parsed.normalized_id));
+            Json(result).into_response()
+        }
+        Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn storage_overview_handler() -> impl IntoResponse {
+    let config = load_config();
+    Json(get_storage_overview(&config).await)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchOffloadBody {
+    album_ids: Vec<String>,
+}
+
+async fn storage_offload_batch_handler(Json(body): Json<BatchOffloadBody>) -> Response {
+    if body.album_ids.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "albumIds must not be empty");
+    }
+    let config = load_config();
+    let res = offload_albums_batch(&config, &body.album_ids).await;
+    invalidate_cloud_scan_cache();
+    let cfg_for_idx = config.clone();
+    let ids = body.album_ids.clone();
+    tokio::spawn(async move {
+        for id in ids {
+            reindex_album_in_search(&cfg_for_idx, &id).await;
+        }
+    });
+    emit_library_changed("sync_offload_batch", None);
+    Json(res).into_response()
+}
+
+async fn search_handler(Query(query): Query<SearchQuery>) -> Response {
+    let config = load_config();
+    match query_search_index(&config, &query).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn search_rebuild_handler() -> Response {
+    let config = load_config();
+    match rebuild_search_index(&config).await {
+        Ok(stats) => Json(stats).into_response(),
         Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
@@ -926,6 +1288,11 @@ async fn sync_offload_handler(Json(body): Json<AlbumIdBody>) -> impl IntoRespons
     let config = load_config();
     let res = offload_album_from_local(&config, &body.album_id).await;
     invalidate_cloud_scan_cache();
+    let cfg_for_idx = config.clone();
+    let alb_for_idx = res.album_id.clone();
+    tokio::spawn(async move {
+        reindex_album_in_search(&cfg_for_idx, &alb_for_idx).await;
+    });
     emit_library_changed("sync_offload", Some(res.album_id.clone()));
     Json(res)
 }
@@ -1123,7 +1490,30 @@ pub fn build_router() -> Router {
             "/api/albums/{albumId}/photos/{photoId}/rating",
             post(rate_photo_handler),
         )
+        .route(
+            "/api/albums/{albumId}/photos/batch-metadata",
+            post(batch_metadata_handler),
+        )
+        .route(
+            "/api/albums/{albumId}/proxies/{photoId}",
+            get(album_proxy_handler),
+        )
+        .route(
+            "/api/albums/{albumId}/warm-proxies",
+            post(warm_album_proxies_handler),
+        )
+        .route(
+            "/api/albums/{albumId}/media/{filename}",
+            get(album_media_handler),
+        )
         .route("/api/albums/{albumId}/open", post(open_album_handler))
+        .route("/api/storage/overview", get(storage_overview_handler))
+        .route(
+            "/api/storage/offload-batch",
+            post(storage_offload_batch_handler),
+        )
+        .route("/api/search", get(search_handler))
+        .route("/api/search/rebuild", post(search_rebuild_handler))
         .route("/api/ingest/devices", get(list_devices_handler))
         .route(
             "/api/ingest/devices/{deviceId}/scan",

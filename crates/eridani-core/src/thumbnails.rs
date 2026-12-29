@@ -6,12 +6,16 @@ use crate::dng_preview::{extract_embedded_jpeg_from_raw, DEFAULT_MAX_BYTES_TO_SC
 use crate::editors::{check_editor_cli, render_with_editor_cli, resolve_edit_source};
 use crate::events::{emit_library_changed, global_event_hub, JobLogEntry, ServerEvent};
 use crate::exif::{read_exif_orientation, read_exif_orientation_from_bytes};
-use crate::models::{AppConfig, CloudMode, EditorConfig, EditorKind, RenderAlbumPreviewsResult};
+use crate::models::{
+    AppConfig, CloudMode, EditorConfig, EditorKind, OfflinePhotoMeta, PhotoUnit,
+    RenderAlbumPreviewsResult,
+};
 use crate::scanner::get_album_detail;
 use anyhow::{bail, Context, Result};
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, IntoImageView, ResizeOptions, Resizer};
 use image::{DynamicImage, GenericImageView, RgbImage};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,6 +66,37 @@ pub fn is_raw_extension(ext_lower: &str) -> bool {
         ext_lower,
         "dng" | "arw" | "cr2" | "cr3" | "nef" | "raf" | "orf" | "rw2" | "pef" | "srw"
     )
+}
+
+pub fn is_video_extension(ext_lower: &str) -> bool {
+    matches!(ext_lower, "mov" | "mp4" | "m4v" | "avi" | "mkv" | "webm")
+}
+
+fn extract_video_frame_jpeg(video_path: &Path) -> Option<Vec<u8>> {
+    for seek in ["0.5", "0"] {
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-ss",
+                seek,
+                "-i",
+                &video_path.to_string_lossy(),
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-",
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() && !out.stdout.is_empty() {
+            return Some(out.stdout);
+        }
+    }
+    None
 }
 
 pub fn apply_exif_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
@@ -172,7 +207,22 @@ pub fn get_or_create_thumbnail_with_etag(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let (decoded, orientation) = if is_raw_extension(&ext_lower) {
+    let (decoded, orientation) = if is_video_extension(&ext_lower) {
+        let Some(frame) = extract_video_frame_jpeg(source_file_path) else {
+            let name = source_file_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("VIDEO");
+            let svg = make_video_placeholder_svg(name, &ext_lower.to_ascii_uppercase());
+            return Ok(ThumbnailOutput {
+                bytes: svg.into_bytes(),
+                content_type: "image/svg+xml",
+                etag: key,
+            });
+        };
+        let img = image::load_from_memory(&frame)?;
+        (img, 1)
+    } else if is_raw_extension(&ext_lower) {
         let Some(embedded) =
             extract_embedded_jpeg_from_raw(source_file_path, DEFAULT_MAX_BYTES_TO_SCAN)
         else {
@@ -956,6 +1006,109 @@ pub fn warm_album_offline_covers_with_edits(
     }
 }
 
+/// Generates and persists photo-level WebP proxies (grid + preview) and offline
+/// EXIF/XMP metadata in redb so offloaded cloud-only albums remain browsable offline.
+/// Returns the number of photos with cached proxies.
+pub fn warm_album_offline_proxies(
+    editor_kind: EditorKind,
+    album_id: &str,
+    local_dir: &Path,
+    units: &[PhotoUnit],
+) -> usize {
+    let thumbs_dir = get_thumbs_dir();
+    let results: Vec<(Vec<(String, Vec<u8>)>, Option<(String, Vec<u8>)>)> = units
+        .par_iter()
+        .filter_map(|unit| {
+            let src_file = unit
+                .jpeg_file
+                .as_ref()
+                .or(unit.other_image_file.as_ref())
+                .or(unit.raw_file.as_ref())
+                .or(unit.video_file.as_ref())?;
+            let src_path = local_dir.join(&src_file.name);
+            if !src_path.is_file() {
+                return None;
+            }
+            let edit_sc_path = unit
+                .edit_sidecar_file
+                .as_ref()
+                .map(|sc| local_dir.join(&sc.name))
+                .filter(|p| p.is_file());
+            let edit_src_path = resolve_edit_source(unit)
+                .map(|f| local_dir.join(&f.name))
+                .filter(|p| p.is_file());
+
+            let mut proxy_entries = Vec::with_capacity(2);
+            for variant in [ThumbnailVariant::Grid, ThumbnailVariant::Preview] {
+                let mut bytes_opt: Option<Vec<u8>> = None;
+                if let (Some(ref esrc), Some(ref esc)) = (&edit_src_path, &edit_sc_path) {
+                    if let Ok(etag) =
+                        compute_edited_thumbnail_etag(editor_kind, esrc, esc, variant)
+                    {
+                        if let Ok(bytes) = std::fs::read(thumbs_dir.join(format!("{}.webp", etag)))
+                        {
+                            if !bytes.is_empty() {
+                                bytes_opt = Some(bytes);
+                            }
+                        }
+                    }
+                }
+                if bytes_opt.is_none() {
+                    if let Ok(out) = get_or_create_thumbnail_with_etag(&src_path, variant) {
+                        if out.content_type == "image/webp" && !out.bytes.is_empty() {
+                            bytes_opt = Some(out.bytes);
+                        }
+                    }
+                }
+                if let Some(bytes) = bytes_opt {
+                    proxy_entries.push((
+                        cache_db::photo_proxy_key(album_id, &unit.id, variant.as_str()),
+                        bytes,
+                    ));
+                }
+            }
+
+            let meta_entry = if unit.xmp.is_some()
+                || unit.exif.is_some()
+                || unit.captured_at.is_some()
+            {
+                let meta = OfflinePhotoMeta {
+                    xmp: unit.xmp.clone(),
+                    exif: unit.exif.clone(),
+                    captured_at: unit.captured_at.clone(),
+                };
+                serde_json::to_vec(&meta)
+                    .ok()
+                    .map(|bytes| (cache_db::offline_photo_meta_key(album_id, &unit.id), bytes))
+            } else {
+                None
+            };
+
+            if proxy_entries.is_empty() && meta_entry.is_none() {
+                None
+            } else {
+                Some((proxy_entries, meta_entry))
+            }
+        })
+        .collect();
+
+    let mut all_proxies = Vec::new();
+    let mut all_metas = Vec::new();
+    let mut proxied_count = 0usize;
+    for (p_entries, m_entry) in results {
+        if !p_entries.is_empty() {
+            proxied_count += 1;
+            all_proxies.extend(p_entries);
+        }
+        if let Some(m) = m_entry {
+            all_metas.push(m);
+        }
+    }
+
+    cache_db::put_photo_proxies_batch(&all_proxies, &all_metas);
+    proxied_count
+}
+
 fn make_raw_placeholder_svg(filename: &str, ext_label: &str) -> String {
     let safe = filename.replace(['<', '>', '&', '"'], "");
     format!(
@@ -964,6 +1117,21 @@ fn make_raw_placeholder_svg(filename: &str, ext_label: &str) -> String {
   <rect x="20" y="20" width="480" height="320" rx="8" fill="none" stroke="#2e2e34" stroke-dasharray="6 6"/>
   <text x="260" y="168" fill="#d99b4e" font-family="ui-monospace, monospace" font-size="24" font-weight="600" text-anchor="middle">{} RAW</text>
   <text x="260" y="202" fill="#8e8e98" font-family="system-ui, sans-serif" font-size="13" text-anchor="middle">{}</text>
+</svg>"##,
+        ext_label, safe
+    )
+}
+
+fn make_video_placeholder_svg(filename: &str, ext_label: &str) -> String {
+    let safe = filename.replace(['<', '>', '&', '"'], "");
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="520" height="360" viewBox="0 0 520 360">
+  <rect width="520" height="360" fill="#18181b"/>
+  <rect x="20" y="20" width="480" height="320" rx="8" fill="none" stroke="#2e2e34"/>
+  <circle cx="260" cy="160" r="34" fill="#27272a" stroke="#52525b"/>
+  <polygon points="251,145 251,175 277,160" fill="#e4a951"/>
+  <text x="260" y="224" fill="#d99b4e" font-family="ui-monospace, monospace" font-size="14" font-weight="600" text-anchor="middle">{}</text>
+  <text x="260" y="246" fill="#8e8e98" font-family="system-ui, sans-serif" font-size="12" text-anchor="middle">{}</text>
 </svg>"##,
         ext_label, safe
     )

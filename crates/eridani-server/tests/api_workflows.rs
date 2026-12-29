@@ -1550,6 +1550,188 @@ elif cmd == "copy":
         assert!(rc_local.join(rc_album).join("RCL01.JPG").is_file());
     }
 
+    // 12. Phase 7: video companions + Range streaming, batch metadata, cross-album search,
+    // storage overview, batch offload, and offline photo-level proxies + metadata
+    {
+        let p7_tmp = tempfile::TempDir::new().unwrap();
+        let p7_local = p7_tmp.path().join("local");
+        let p7_cloud = p7_tmp.path().join("cloud");
+        let p7_alb_id = "Archive/2026/20261229 Phase7 Test";
+        let p7_alb_dir = p7_local.join(p7_alb_id);
+        let p7_cloud_alb = p7_cloud.join(p7_alb_id);
+        std::fs::create_dir_all(&p7_alb_dir).unwrap();
+        std::fs::create_dir_all(&p7_cloud_alb).unwrap();
+
+        std::fs::copy(orig_jpg_fixture, p7_alb_dir.join("IMG_01.JPG")).unwrap();
+        std::fs::write(p7_alb_dir.join("IMG_01.MOV"), b"0123456789abcdefghijklmnopqrstuvwxyz").unwrap();
+        std::fs::copy(edited_jpg_fixture, p7_alb_dir.join("IMG_02.JPG")).unwrap();
+        std::fs::write(p7_alb_dir.join("CLIP_01.MP4"), b"abcdefghijklmnopqrstuvwxyz0123456789").unwrap();
+
+        // Copy identically to cloud so the album is Synced and safe to offload
+        for entry in std::fs::read_dir(&p7_alb_dir).unwrap().flatten() {
+            std::fs::copy(entry.path(), p7_cloud_alb.join(entry.file_name())).unwrap();
+        }
+
+        let (cfg_status, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/config",
+            Some(json!({
+                "localRoot": p7_local.to_string_lossy(),
+                "cloudMode": "local",
+                "cloudLocalPath": p7_cloud.to_string_lossy(),
+                "roots": [{
+                    "id": "archive",
+                    "path": "Archive",
+                    "label": "Archive",
+                    "icon": "camera",
+                    "publishByDefault": true
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(cfg_status, StatusCode::OK);
+
+        // Verify video companion + standalone video grouping
+        let p7_enc = urlencoding::encode(p7_alb_id);
+        let (det_status, det_json) =
+            send_json(&app, Method::GET, &format!("/api/albums/{}", p7_enc), None).await;
+        assert_eq!(det_status, StatusCode::OK);
+        assert_eq!(det_json["videoCount"], 2);
+        let photos = det_json["photos"].as_array().unwrap();
+        assert_eq!(photos.len(), 3);
+        let live = photos.iter().find(|p| p["id"] == "IMG_01").unwrap();
+        assert_eq!(live["videoFile"]["name"], "IMG_01.MOV");
+
+        // Verify HTTP Range streaming on /api/albums/{id}/media/{filename}
+        let range_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/albums/{}/media/IMG_01.MOV", p7_enc))
+            .header("Range", "bytes=0-15")
+            .body(Body::empty())
+            .unwrap();
+        let range_resp = app.clone().oneshot(range_req).await.unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp.headers().get("content-range").unwrap().to_str().unwrap(),
+            "bytes 0-15/36"
+        );
+        let range_bytes = axum::body::to_bytes(range_resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&range_bytes[..], b"0123456789abcdef");
+
+        // Batch metadata editing across IMG_01 + IMG_02
+        let (bm_status, bm_json) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/albums/{}/photos/batch-metadata", p7_enc),
+            Some(json!({
+                "photoIds": ["IMG_01", "IMG_02"],
+                "rating": 5,
+                "pickFlag": "pick",
+                "label": "Green",
+                "addKeywords": ["Alps", "Phase7"],
+                "title": "Alpine Test"
+            })),
+        )
+        .await;
+        assert_eq!(bm_status, StatusCode::OK);
+        assert_eq!(bm_json["updatedCount"], 2);
+
+        // Remove one keyword from IMG_02 only
+        let (_, bm2_json) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/albums/{}/photos/batch-metadata", p7_enc),
+            Some(json!({
+                "photoIds": ["IMG_02"],
+                "removeKeywords": ["phase7"]
+            })),
+        )
+        .await;
+        assert_eq!(bm2_json["updatedCount"], 1);
+        assert_eq!(bm2_json["updatedXmp"]["IMG_02"]["keywords"], json!(["Alps"]));
+
+        // Sync updated XMP sidecars to cloud so album returns to Synced
+        let (_, push_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/sync/push",
+            Some(json!({ "albumId": p7_alb_id, "force": true })),
+        )
+        .await;
+        assert_eq!(push_res["status"], "completed");
+
+        // Rebuild cross-album search index and run multi-facet query
+        let (rb_status, rb_json) =
+            send_json(&app, Method::POST, "/api/search/rebuild", None).await;
+        assert_eq!(rb_status, StatusCode::OK);
+        assert_eq!(rb_json["indexedPhotos"], 3);
+
+        let (sr_status, sr_json) = send_json(
+            &app,
+            Method::GET,
+            "/api/search?q=alpine&minRating=5&keyword=phase7&hasVideo=true",
+            None,
+        )
+        .await;
+        assert_eq!(sr_status, StatusCode::OK);
+        assert_eq!(sr_json["totalMatched"], 1);
+        assert_eq!(sr_json["items"][0]["photoId"], "IMG_01");
+
+        // Storage overview reports accurate local & reclaimable bytes
+        let (st_status, st_json) =
+            send_json(&app, Method::GET, "/api/storage/overview", None).await;
+        assert_eq!(st_status, StatusCode::OK);
+        assert_eq!(st_json["syncedLocalAlbumCount"], 1);
+        assert!(st_json["reclaimableBytes"].as_u64().unwrap() > 0);
+
+        // Batch offload verifies checksums, warms offline photo proxies, and deletes local copy
+        let (bo_status, bo_json) = send_json(
+            &app,
+            Method::POST,
+            "/api/storage/offload-batch",
+            Some(json!({ "albumIds": [p7_alb_id] })),
+        )
+        .await;
+        assert_eq!(bo_status, StatusCode::OK);
+        assert_eq!(bo_json["succeededCount"], 1);
+        assert!(!p7_local.join(p7_alb_id).exists());
+
+        // Offline photo proxy serves WebP bytes even after local files are removed
+        let proxy_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/albums/{}/proxies/IMG_01?variant=preview", p7_enc))
+            .body(Body::empty())
+            .unwrap();
+        let proxy_resp = app.clone().oneshot(proxy_req).await.unwrap();
+        assert_eq!(proxy_resp.status(), StatusCode::OK);
+        assert_eq!(
+            proxy_resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            "image/webp"
+        );
+        let proxy_bytes = axum::body::to_bytes(proxy_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(!proxy_bytes.is_empty());
+
+        // Cloud-only unit hydration serves proxyCached & offline XMP metadata when cloud is unreachable
+        let _ = send_json(
+            &app,
+            Method::PUT,
+            "/api/config",
+            Some(json!({
+                "cloudMode": "local",
+                "cloudLocalPath": p7_tmp.path().join("missing-cloud").to_string_lossy()
+            })),
+        )
+        .await;
+        // Direct check against cache_db offline metadata & proxy API
+        assert!(eridani_core::cache_db::has_photo_proxy(p7_alb_id, "IMG_01", "grid"));
+        let meta_bytes = eridani_core::cache_db::get_offline_photo_meta(p7_alb_id, "IMG_01").unwrap();
+        let meta: eridani_core::models::OfflinePhotoMeta = serde_json::from_slice(&meta_bytes).unwrap();
+        assert_eq!(meta.xmp.unwrap().rating, Some(5));
+    }
+
     if let Some(p) = prev {
         std::env::set_var("ERIDANI_HOME", p);
     } else {

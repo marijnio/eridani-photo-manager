@@ -9,38 +9,43 @@ No monolithic catalog database and no editor lock-in — your real folders (sing
 ## Screenshots
 
 ### Unified Photo Archive (Local + Cloud)
-Browse your `Work`, `Personal`, and `Analog` roots across your local workspace and cloud storage with at-a-glance sync status pills (*Local only*, *Local edits*, *Cloud edits*, *Conflict*, *Synced*, *Cloud only*).
+Browse your configurable library roots (single-root or multi-root) across your local workspace and cold archive with at-a-glance sync status pills (*Local only*, *Local edits*, *Cloud edits*, *Conflict*, *Synced*, *Cloud only*) and persistent offline cover thumbnails even after offloading.
 
 ![Photo Archive Overview](docs/screenshots/albums.png)
 
 ### Grouped RAW + JPEG + Sidecar Lightbox
-`IMG_0001.DNG`, `IMG_0001.JPG`, RapidRAW's `.rrdata` edit sidecar, and `.xmp` ratings/flags/keywords are grouped into one clean logical shot — with one-click **Open in RapidRAW** and OS-adaptive **Reveal in Finder / Explorer / Files**.
+RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, editor sidecars (`.rrdata`, `.pp3`, `.arp`), and `.xmp` ratings/flags/keywords are grouped into one clean logical shot — with keyboard-first `.xmp` culling (`1`–`5`, `P`, `X`), one-click launch in your configured RAW editor, and OS-adaptive **Reveal in Finder / Explorer / Files**.
 
 ![Lightbox and Grouped Sidecars](docs/screenshots/lightbox.png)
 
 ### Camera & SD Card Ingest
-Detects connected SD cards (`/Volumes` on macOS, `/media` on Linux, drive letters `D:`–`Z:` on Windows), groups shots by capture date, detects already-imported shots across both local and cloud archives, and builds your `Category/YYYY/YYYYMMDD Album` destination automatically.
+Detects connected SD cards (`/Volumes` on macOS, `/media` on Linux, drive letters `D:`–`Z:` on Windows), groups shots by capture date, detects already-imported shots across both local and cloud archives, and builds destinations using your customizable folder template.
 
 ![Camera Ingest](docs/screenshots/ingest.png)
 
-### Transparent `rsync` Sync, Conflict Resolution & Safe Offload
-Preview exact `rsync` dry-run diffs before moving a byte, resolve 3-way conflicts side-by-side (including XMP keyword merges and `.rrdata` edit diffs), push edits to cloud storage, pull archived shoots back locally, and safely **Verify & Offload** local copies only after a zero-diff `rsync --checksum` verification.
+### Transparent `rsync` & `rclone` Sync, Conflict Resolution & Safe Offload
+Preview exact dry-run diffs before moving a byte, resolve 3-way conflicts side-by-side (including `.xmp` keyword merges and JSON/INI/Darktable-XMP sidecar diffs), push edits to cold storage, pull archived shoots back locally, and safely **Verify & Offload** local copies only after a zero-diff `rsync --checksum` or `rclone check` verification.
 
 ![Cloud Sync with Dry-Run Diff](docs/screenshots/sync.png)
 
-### One-Way Publish Gallery
-Keep `Work/` private by default and publish `Personal/` and `Analog/` albums (or only picks / 3★+ / 4★+ / 5★) as resized, metadata-preserving web JPEGs to any local/synced folder or remote SSH target (e.g., Immich, PhotoPrism, Nextcloud, Synology Photos, or a shared delivery folder). Edits saved in RapidRAW `.rrdata` sidecars are rendered headlessly via RapidRAW CLI (with automatic fallback preview when running without the CLI) and tracked incrementally by fingerprint so only changed photos re-render and pruned shots are removed cleanly with `rsync --delete`.
+### Named Publish Profiles & Direct Immich Publishing
+Keep private roots excluded by default (`publishByDefault: false`) and publish selected albums (all non-rejected, picks only, or `3★+` / `4★+` / `5★`) as resized, metadata-preserving web JPEGs to multiple independent targets — local/synced folders, remote SSH servers, or directly to the **Immich API**. Edits are rendered headlessly via your editor CLI (with automatic preview fallback) and tracked incrementally by fingerprint so only changed photos re-render and pruned shots are cleaned up automatically.
 
 ![Publish Gallery](docs/screenshots/publish.png)
+
+### Flexible Configuration: Roots, Editors, `rclone` & Publish Profiles
+Configure single-root or multi-root libraries, auto-detect installed RAW editors, connect `rsync`/SSH or `rclone` remotes, and manage named publish profiles (Local Folder, SSH, or Immich API) with live target connection testing.
+
+![Settings and Publish Profiles](docs/screenshots/settings.png)
 
 ---
 
 ## Core Design Principles
 
 1. **Filesystem as Source of Truth:** Your folders are your albums. All caches (WebP thumbnails and EXIF summaries in `~/.eridani/cache`) are disposable and rebuildable from disk at any time.
-2. **One Logical Photo Unit:** RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, RapidRAW `.rrdata` sidecars, and `.xmp` metadata travel and display together.
-3. **Master Archive vs. Gallery Separation:** Keep one canonical master archive (`PhotoArchive/{Work,Personal,Analog}`) outside gallery app indexing so professional shoots and heavy RAWs stay private and duplicate-free, while the **Publish** tab maintains a derived one-way web-JPEG mirror on an independent local or remote target.
-4. **Native Performance, Safe by Default:** Built on Rust (`axum`, `tokio`, `rayon`, SIMD `fast_image_resize`, static C `libwebp`, `kamadak-exif`, and `img-parts` EXIF/ICC metadata preservation). Every `rsync` operation supports dry-run inspection, and offloading an album is blocked unless `rsync --checksum` confirms an identical copy exists in cloud storage.
+2. **One Logical Photo Unit:** RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, editor sidecars (`.rrdata`, `.pp3`, `.arp`), and `.xmp` metadata travel and display together.
+3. **Master Archive vs. Gallery Separation:** Keep one canonical master archive outside gallery app indexing so private shoots and heavy RAWs stay safe and duplicate-free, while independent named **Publish Profiles** maintain derived one-way mirrors on local folders, SSH targets, or Immich.
+4. **Native Performance, Safe by Default:** Built on Rust (`axum`, `tokio`, `rayon`, SIMD `fast_image_resize`, static C `libwebp`, `kamadak-exif`, and `img-parts` EXIF/ICC metadata preservation). Every `rsync` and `rclone` operation supports dry-run inspection, and offloading an album is blocked unless `rsync --checksum` or `rclone check` confirms an identical copy exists in your archive.
 
 ---
 
@@ -49,9 +54,9 @@ Keep `Work/` private by default and publish `Personal/` and `Analog/` albums (or
 ### Prerequisites
 - **Rust 1.80+** (`rustup.rs`) and a C compiler (`xcode-select --install` on macOS, `build-essential` on Linux, MSVC Build Tools on Windows) for static `libwebp`
 - **Node.js 20+** (only needed to develop/build the React UI — release builds embed the frontend into a single **~12 MB** LTO-stripped binary including `redb`, `notify`, Brotli/Gzip compression, and static `libwebp`)
-- `rsync` and `ssh` (built into macOS & Linux; available via WSL/Git Bash/OpenSSH on Windows)
-- [RapidRAW](https://www.getrapidraw.com/) installed at `/Applications/RapidRAW.app` (macOS), `C:\Program Files\RapidRAW\RapidRAW.exe` (Windows), or on `PATH` (Linux)
-  - *Recommended:* Enable **Create Missing XMP Files** in RapidRAW settings so ratings, pick/reject flags, and keywords stay readable in Eridani.
+- `rsync` and `ssh` (built into macOS & Linux; available via WSL/Git Bash/OpenSSH on Windows) **or** [`rclone`](https://rclone.org/) (works natively on Windows without WSL/Cygwin)
+- *(Optional)* A pluggable RAW editor — **RapidRAW**, **Darktable**, **RawTherapee**, **ART**, **Generic**, or any **Custom CLI** editor (auto-detected via **Settings → Detect Editors**)
+  - *Recommended:* Enable XMP sidecar creation in your editor so ratings, pick/reject flags, and keywords stay readable and editable in Eridani.
 
 ### Install & Run
 ```bash
@@ -88,18 +93,19 @@ On first launch, you can either:
 
 ## Key Features & Optimizations
 
-- **Singleflight Cloud Scan Cache:** Coalesces concurrent SSH `rsync --list-only` requests (30s TTL, auto-invalidated on mutations and manual Rescan) and reuses one snapshot in parallel with `rayon` for Publish status — eliminating N+1 SSH round-trips.
+- **Singleflight Cloud Scan Cache:** Coalesces concurrent SSH `rsync --list-only` and `rclone lsjson` requests (30s TTL, auto-invalidated on mutations and manual Rescan) and reuses one snapshot in parallel with `rayon` for Publish status — eliminating N+1 round-trips.
 - **Fast RAW Previews & Thumbnail Pipeline:** Direct TIFF/DNG IFD/SubIFD seek-based preview extraction (with linear byte-scan fallback), single-pass SIMD `fast_image_resize` for all pixel formats, bounded-concurrency singleflight WebP encoding, and HTTP `ETag` / `304 Not Modified` caching.
-- **Durable Embedded Cache (`redb`):** Crash-safe pure-Rust key-value cache in `~/.eridani/cache/eridani-cache.redb` storing EXIF summaries and persistent offline WebP cover thumbnails so offloaded `Cloud only` albums retain covers.
-- **Live Filesystem & Device Watching (`notify` + SSE):** Automatically detects `.rrdata`/`.xmp`/photo changes and mounted SD cards over `GET /api/events` (unbuffered outside Brotli/Gzip `CompressionLayer`), with real-time progress and cancellation for `rsync`, ingest, and publish jobs.
-- **Keyboard-First Culling & Virtualized Grid:** Rate (`1`–`5`, `0` clear), Pick (`P`), and Reject (`X`) directly in the Lightbox — atomically updating standard `.xmp` sidecars while preserving existing keywords/titles — and scroll 1,000+ shot albums smoothly via `@tanstack/react-virtual`.
-- **Parallel Publishing:** `publish_album` renders pure-Rust JPEGs in parallel via `rayon` and pipelines RapidRAW CLI renders with bounded concurrency.
+- **Durable Embedded Cache (`redb`):** Crash-safe pure-Rust key-value cache in `~/.eridani/cache/eridani-cache.redb` storing EXIF summaries, persistent offline WebP cover thumbnails, photo-level offline proxies (with preserved EXIF/XMP metadata), and a rebuildable cross-album search index.
+- **Cross-Album Search & Disk Reclamation:** Instant faceted search (`⌘K` / **Search** tab) across filenames, keywords, titles, captions, cameras, ratings, flags, and media types; plus a **Storage** dashboard showing per-root disk usage, reclaimable synced albums, and checksum-verified batch offload.
+- **Live Filesystem & Device Watching (`notify` + SSE):** Automatically detects sidecar/photo changes and mounted SD cards over `GET /api/events` (unbuffered outside Brotli/Gzip `CompressionLayer`), with real-time progress and cancellation for sync, ingest, and publish jobs.
+- **Keyboard-First Culling, Compare, Loupe & Batch Editing:** Rate (`1`–`5`, `0` clear), Pick (`P`), Reject (`X`), toggle 100% loupe zoom & pan (`Z` / wheel / drag / `R`), compare shots side-by-side (`C`, `S` to swap, synced zoom/pan), play companion/standalone videos via HTTP `Range` streaming, edit inline keywords, and batch-update metadata across multi-selected shots in the virtualized grid.
+- **Parallel Publishing:** `publish_album` renders pure-Rust JPEGs in parallel via `rayon` and pipelines editor CLI renders with bounded concurrency.
 
 ---
 
 ## Cloud Storage Setup
 
-Eridani supports three cloud / secondary storage setups out of the box (configurable in **Settings** with customizable display labels):
+Eridani supports four cloud / secondary storage setups out of the box (configurable in **Settings** with customizable display labels):
 
 ### Option A: Cloud Sync Folder (iCloud Drive, Dropbox, Google Drive, OneDrive, Nextcloud)
 1. In **Settings**, click the **Cloud Sync Folder** quick-setup preset.
@@ -114,12 +120,12 @@ Eridani supports three cloud / secondary storage setups out of the box (configur
 ### Option C: Remote Server / NAS (SSH + `rsync`)
 SSH + `rsync` with key authentication is faster, more reliable over Wi-Fi, and works with any Linux server, private cloud, storage box (e.g. Hetzner Storage Box, rsync.net), or NAS (Synology, TrueNAS, QNAP):
 
-1. Enable **SSH** and **rsync** on your remote host and create your master archive directory:
+1. Enable **SSH** and **rsync** on your remote host and create your master archive directory matching your configured library roots (or a single flat folder for single-root mode):
    ```text
    /path/to/PhotoArchive/
-   ├── Work/
    ├── Personal/
-   └── Analog/
+   ├── Client Work/
+   └── Film/
    ```
 2. Configure passwordless SSH key authentication (one time):
    ```bash
@@ -143,7 +149,7 @@ SSH + `rsync` with key authentication is faster, more reliable over Wi-Fi, and w
    ```bash
    ssh <user>@<host> "chmod 755 ~ && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys"
    ```
-5. Optionally set your **Published Gallery** target to `/volume1/photo/Published` in Settings.
+5. Optionally add a **Publish Profile** targeting `/volume1/photo/Published` in Settings.
 
 </details>
 
@@ -153,11 +159,15 @@ SSH + `rsync` with key authentication is faster, more reliable over Wi-Fi, and w
 3. Click **Detect Remotes** to pick an existing remote (e.g. `b2:my-bucket/PhotoArchive`), then **Test Cloud Connection**.
 4. Works natively on Windows without WSL/Cygwin `rsync`!
 
-### Named Publish Profiles & Direct Immich Publishing
-Configure multiple independent export targets under **Settings → Publish Profiles**:
-- **Local / Synced Folder** (e.g. Nextcloud, PhotoPrism, Synology Photos, client delivery folder)
-- **Remote Server / NAS (SSH)** (with optional dedicated SSH credentials per profile)
-- **Immich API** (direct upload, album creation, fingerprint-based replacement of updated edits, filter pruning, and unpublish cleanup via `x-api-key`)
+---
+
+## Publish Profiles & Immich
+
+Configure multiple independent export targets under **Settings → Publish Profiles**, each with its own resize edge, JPEG quality, default rating/pick filter, and root inclusion list:
+
+- **Local / Synced Folder:** Export one-way web JPEGs to any local or cloud-synced directory (e.g. Nextcloud, PhotoPrism, Synology Photos, or a client delivery folder).
+- **Remote Server / NAS (SSH):** Sync published JPEGs directly over SSH with optional per-profile SSH host, user, port, and key path overrides.
+- **Immich API:** Publish directly to your Immich server using an API key (`x-api-key`) and album naming template (e.g. `{datePrefix} {title}`). Supports connection testing, automatic album creation, fingerprint-based replacement of updated edits, filter pruning, and remote cleanup on unpublish.
 
 ---
 
@@ -167,7 +177,7 @@ Configure multiple independent export targets under **Settings → Publish Profi
 eridani-photo-manager/
 ├── Cargo.toml                  # Rust workspace manifest (LTO release profile)
 ├── crates/
-│   ├── eridani-core/           # Pure domain crate (scanner, singleflight cache, redb, notify, XMP writer, EXIF, IFD seek, SIMD/WebP, ingest, rsync, publish, sandbox)
+│   ├── eridani-core/           # Pure domain crate (scanner, editors, rclone, immich, sync_compare, storage, search, singleflight cache, redb, notify, XMP writer, EXIF, IFD seek, SIMD/WebP, ingest, rsync, publish, sandbox)
 │   └── eridani-server/         # Thin Axum 0.8 HTTP + SSE server with Brotli/Gzip, ETag/304, CLI flags, and optional `embed-web`
 ├── packages/shared/            # Shared TypeScript type definitions matching eridani-core serde models
 ├── apps/web/                   # React + Vite darkroom UI (virtualized grid, Lightbox culling, live job bar, SSE)
@@ -190,9 +200,10 @@ eridani-photo-manager/
 
 ## Roadmap
 
-- **Phase 1 (Done):** Unified Local + Cloud album browser, RAW+JPEG+sidecar grouping, RapidRAW/file-manager integration, SD card ingest with duplicate detection, `rsync` dry-run/push/pull/checksum-verified offload, and Safe Local Sandbox.
-- **Phase 2 (Done):** One-way **Publish Gallery** — per-album publish rules (`All non-rejected`, `Picks only`, `3★+` / `4★+` / `5★`), `Work/` hidden and private by default, RapidRAW CLI headless rendering with metadata preservation, deterministic fingerprint stale detection, incremental re-publish, and `rsync --delete` pruning/unpublish.
+- **Phase 1 (Done):** Unified Local + Cloud album browser, RAW+JPEG+sidecar grouping, editor/file-manager integration, SD card ingest with duplicate detection, `rsync` dry-run/push/pull/checksum-verified offload, and Safe Local Sandbox.
+- **Phase 2 (Done):** One-way **Publish Gallery** — per-album publish rules (`All non-rejected`, `Picks only`, `3★+` / `4★+` / `5★`), private roots excluded by default, headless RAW rendering with metadata preservation, deterministic fingerprint stale detection, incremental re-publish, and `rsync --delete` pruning/unpublish.
 - **Phase 3 (Done):** Cross-platform **Rust backend** (`eridani-core` + Axum `eridani-server`) with `rayon` parallelism, SIMD `fast_image_resize`, static C `libwebp` thumbnails, `img-parts` EXIF/ICC preservation, single-binary embedded web UI, and macOS/Linux/Windows device & launcher support. Legacy Node server removed.
 - **Phase 4 (Done):** **Pass A** (singleflight cloud scan cache, TIFF/DNG IFD seek previews, `redb` cache, thumbnail singleflight/`ETag`/`304`, parallel publishing, Brotli/Gzip, LTO binary, CLI flags), **Pass B** (`notify` + SSE live updates, streaming job progress/cancellation, Lightbox `1`–`5`/`P`/`X` `.xmp` culling, virtualized photo grid, offline cloud covers), and **Pass C** (**Tauri v2** native desktop wrapper with tray icon and native OS pickers).
 - **Phase 5 (Done):** **Open-Source Core Generalization** — user-configurable `LibraryRoot`s (single-root or multi-root, 1–6 level folder discovery, per-root `publishByDefault`), pluggable `EditorConfig` adapters (**RapidRAW**, **Darktable**, **RawTherapee**, **ART**, **Generic**, **Custom CLI**) with auto-detection (`GET /api/editors/detect`), generalized JSON/INI/Darktable-XMP sidecar conflict diffing, customizable ingest folder templates, and removal of all legacy NAS/Synology aliases.
 - **Phase 6 (Done):** **Ecosystem Connectors** — **`rclone` Archive Backend** (`CloudMode::Rclone` for S3/B2/R2/WebDAV/Google Drive/OneDrive and native Windows sync with checksum-verified offload via `rclone check`), **Named Publish Profiles** with independent presets and root filtering, and direct **Immich API** publishing (album sync, incremental asset replacement, filter pruning, and unpublish cleanup).
+- **Phase 7 (Done):** **Tiered Archive UX & Power-User Tools** — offline photo-level WebP proxies & preserved EXIF/XMP metadata in `redb`, disk reclamation dashboard (**Storage** tab + batch checksum-verified offload), rebuildable cross-album search index (**Search** tab, `⌘K`), Lightbox side-by-side compare (`C`) & 100% loupe zoom/pan (`Z`), batch metadata/keyword editing, and video companion/standalone playback with HTTP `Range` streaming.

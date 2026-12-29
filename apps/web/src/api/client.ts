@@ -4,6 +4,9 @@ import {
   AlbumSummary,
   AlbumSyncComparison,
   AppConfig,
+  BatchMetadataPatch,
+  BatchMetadataResult,
+  BatchOffloadResult,
   CloudConnectionStatus,
   DetectedEditor,
   IngestDevice,
@@ -18,6 +21,10 @@ import {
   RcloneRemotesResponse,
   RenderAlbumPreviewsResult,
   SandboxStatus,
+  SearchIndexStats,
+  SearchQuery,
+  SearchResponse,
+  StorageOverview,
   SyncConflictInspection,
   SyncDiffResult,
   SyncJobResult,
@@ -39,6 +46,11 @@ export function resolveMediaUrl(path?: string): string | undefined {
   if (!path) return undefined;
   if (/^https?:\/\//i.test(path)) return path;
   return apiBaseUrl ? `${apiBaseUrl}${path}` : path;
+}
+
+export function albumMediaUrl(albumId: string, filename: string): string {
+  const path = `/api/albums/${encodeURIComponent(albumId)}/media/${encodeURIComponent(filename)}`;
+  return resolveMediaUrl(path) ?? path;
 }
 
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -204,4 +216,46 @@ export const api = {
         method: 'POST',
       },
     ),
+
+  warmAlbumProxies: (albumId: string) =>
+    apiJson<{ ok: boolean; albumId: string; proxiedCount: number }>(
+      `/api/albums/${encodeURIComponent(albumId)}/warm-proxies`,
+      { method: 'POST' },
+    ),
+  batchUpdateMetadata: (albumId: string, patch: BatchMetadataPatch) =>
+    apiJson<BatchMetadataResult>(
+      `/api/albums/${encodeURIComponent(albumId)}/photos/batch-metadata`,
+      {
+        method: 'POST',
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  getStorageOverview: () => apiJson<StorageOverview>('/api/storage/overview'),
+  offloadAlbumsBatch: (albumIds: string[]) =>
+    apiJson<BatchOffloadResult>('/api/storage/offload-batch', {
+      method: 'POST',
+      body: JSON.stringify({ albumIds }),
+    }),
+
+  searchLibrary: (query: SearchQuery) => {
+    const params = new URLSearchParams();
+    if (query.q?.trim()) params.set('q', query.q.trim());
+    if (query.rootId) params.set('rootId', query.rootId);
+    if (query.year) params.set('year', query.year);
+    if (query.minRating !== undefined) params.set('minRating', String(query.minRating));
+    if (query.pickFlag) params.set('pickFlag', query.pickFlag);
+    if (query.hasEdits !== undefined) params.set('hasEdits', String(query.hasEdits));
+    if (query.hasVideo !== undefined) params.set('hasVideo', String(query.hasVideo));
+    if (query.hasRaw !== undefined) params.set('hasRaw', String(query.hasRaw));
+    if (query.camera) params.set('camera', query.camera);
+    if (query.keyword) params.set('keyword', query.keyword);
+    if (query.location) params.set('location', query.location);
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    if (query.offset !== undefined) params.set('offset', String(query.offset));
+    const qs = params.toString();
+    return apiJson<SearchResponse>(qs ? `/api/search?${qs}` : '/api/search');
+  },
+  rebuildSearchIndex: () =>
+    apiJson<SearchIndexStats>('/api/search/rebuild', { method: 'POST' }),
 };

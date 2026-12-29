@@ -49,7 +49,7 @@ pub fn classify_file_kind_with_custom(filename: &str, custom_exts: &[String]) ->
         }
         "jpg" | "jpeg" => FileKind::Jpeg,
         "png" | "tif" | "tiff" | "heic" | "webp" => FileKind::Image,
-        "mov" | "mp4" | "m4v" | "avi" => FileKind::Video,
+        "mov" | "mp4" | "m4v" | "avi" | "mkv" | "webm" => FileKind::Video,
         _ => FileKind::Other,
     }
 }
@@ -82,6 +82,8 @@ fn is_media_ext(ext_lower: &str) -> bool {
             | "mp4"
             | "m4v"
             | "avi"
+            | "mkv"
+            | "webm"
     )
 }
 
@@ -159,7 +161,10 @@ pub struct ScannedAlbumFiles {
 }
 
 fn is_album_media_kind(kind: FileKind) -> bool {
-    matches!(kind, FileKind::Raw | FileKind::Jpeg | FileKind::Image)
+    matches!(
+        kind,
+        FileKind::Raw | FileKind::Jpeg | FileKind::Image | FileKind::Video
+    )
 }
 
 pub fn scan_directory_files_with_custom(
@@ -850,6 +855,7 @@ pub fn group_files_into_photo_units_with_custom(
         let mut raw_file = None;
         let mut jpeg_file = None;
         let mut other_image_file = None;
+        let mut video_file = None;
         let mut edit_sidecar_file = None;
         let mut xmp_file = None;
         let mut total_bytes = 0u64;
@@ -872,6 +878,7 @@ pub fn group_files_into_photo_units_with_custom(
                 FileKind::Raw if raw_file.is_none() => raw_file = Some(f.clone()),
                 FileKind::Jpeg if jpeg_file.is_none() => jpeg_file = Some(f.clone()),
                 FileKind::Image if other_image_file.is_none() => other_image_file = Some(f.clone()),
+                FileKind::Video if video_file.is_none() => video_file = Some(f.clone()),
                 FileKind::EditSidecar if edit_sidecar_file.is_none() => {
                     edit_sidecar_file = Some(f.clone())
                 }
@@ -880,14 +887,19 @@ pub fn group_files_into_photo_units_with_custom(
             }
         }
 
-        if raw_file.is_none() && jpeg_file.is_none() && other_image_file.is_none() {
+        if raw_file.is_none()
+            && jpeg_file.is_none()
+            && other_image_file.is_none()
+            && video_file.is_none()
+        {
             continue;
         }
 
         let preview_source = jpeg_file
             .as_ref()
             .or(other_image_file.as_ref())
-            .or(raw_file.as_ref());
+            .or(raw_file.as_ref())
+            .or(video_file.as_ref());
         let can_serve_thumb =
             preview_source.is_some() && (any_local || (cloud_readable_locally && any_cloud));
         let location = if any_local && any_cloud {
@@ -939,6 +951,7 @@ pub fn group_files_into_photo_units_with_custom(
             raw_file,
             jpeg_file,
             other_image_file,
+            video_file,
             edit_sidecar_file,
             edit_sidecar_editor,
             xmp_file,
@@ -952,6 +965,7 @@ pub fn group_files_into_photo_units_with_custom(
             thumbnail_url,
             edited_thumbnail_url,
             edited_preview_cached: false,
+            proxy_cached: false,
         });
     }
 
@@ -1086,6 +1100,7 @@ fn build_album_summary_for_pair(
             .iter()
             .filter(|u| u.jpeg_file.is_some() || u.other_image_file.is_some())
             .count(),
+        video_count: units.iter().filter(|u| u.video_file.is_some()).count(),
         edited_count: units.iter().filter(|u| u.has_edits).count(),
         latest_mtime_ms: local
             .map(|l| l.latest_mtime_ms)
@@ -1169,7 +1184,7 @@ pub async fn list_merged_albums(config: &AppConfig) -> MergedAlbumsResponse {
     list_merged_albums_with_refresh(config, false).await
 }
 
-fn hydrate_photo_units(dir: &Path, units: Vec<PhotoUnit>, editor_kind: EditorKind) -> Vec<PhotoUnit> {
+pub fn hydrate_photo_units(dir: &Path, units: Vec<PhotoUnit>, editor_kind: EditorKind) -> Vec<PhotoUnit> {
     units
         .into_par_iter()
         .map(|mut unit| {
@@ -1301,6 +1316,38 @@ pub fn build_album_detail_from_scans(
 
     if let Some(dir) = readable_dir {
         units = hydrate_photo_units(&dir, units, config.editor.kind);
+    } else {
+        // Hydrate offloaded cloud-only units from redb offline proxies and metadata cache.
+        let encoded_album = urlencoding::encode(&parsed.normalized_id);
+        for unit in &mut units {
+            if unit.thumbnail_url.is_none()
+                && cache_db::has_photo_proxy(&parsed.normalized_id, &unit.id, "grid")
+            {
+                unit.thumbnail_url = Some(format!(
+                    "/api/albums/{}/proxies/{}",
+                    encoded_album,
+                    urlencoding::encode(&unit.id)
+                ));
+                unit.proxy_cached = true;
+            }
+            if let Some(meta_bytes) =
+                cache_db::get_offline_photo_meta(&parsed.normalized_id, &unit.id)
+            {
+                if let Ok(meta) =
+                    serde_json::from_slice::<crate::models::OfflinePhotoMeta>(&meta_bytes)
+                {
+                    if unit.xmp.is_none() {
+                        unit.xmp = meta.xmp;
+                    }
+                    if unit.exif.is_none() {
+                        unit.exif = meta.exif;
+                    }
+                    if unit.captured_at.is_none() {
+                        unit.captured_at = meta.captured_at;
+                    }
+                }
+            }
+        }
     }
 
     let baseline = get_album_baseline(config, &parsed.normalized_id);
@@ -1528,5 +1575,38 @@ mod tests {
                 .map(|f| f.name.as_str()),
             Some("IMG_001.JPG")
         );
+    }
+
+    #[test]
+    fn groups_video_companions_and_standalone_videos() {
+        let mk = |name: &str, kind: FileKind| FileEntryMeta {
+            name: name.to_string(),
+            size: 1024,
+            mtime_ms: 1000.0,
+            kind,
+        };
+        let files = vec![
+            mk("IMG_0001.JPG", classify_file_kind("IMG_0001.JPG")),
+            mk("IMG_0001.MOV", classify_file_kind("IMG_0001.MOV")),
+            mk("CLIP_0002.MP4", classify_file_kind("CLIP_0002.MP4")),
+            mk("CLIP_0002.xmp", classify_file_kind("CLIP_0002.xmp")),
+        ];
+        let units = group_files_into_photo_units("Personal/2026/Live", &files, &[], false);
+        assert_eq!(units.len(), 2);
+
+        let clip = units.iter().find(|u| u.id == "CLIP_0002").unwrap();
+        assert!(clip.video_file.is_some());
+        assert!(clip.jpeg_file.is_none());
+        assert!(clip.xmp_file.is_some());
+        assert!(clip.thumbnail_url.is_some());
+
+        let live = units.iter().find(|u| u.id == "IMG_0001").unwrap();
+        assert!(live.jpeg_file.is_some());
+        assert!(live.video_file.is_some());
+        assert!(live
+            .thumbnail_url
+            .as_deref()
+            .unwrap()
+            .ends_with("IMG_0001.JPG"));
     }
 }

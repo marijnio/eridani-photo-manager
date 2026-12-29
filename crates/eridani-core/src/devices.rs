@@ -27,7 +27,7 @@ fn has_dcim_directory(dir: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn get_disk_stats(path: &Path) -> (Option<u64>, Option<u64>) {
+pub fn get_disk_stats(path: &Path) -> (Option<u64>, Option<u64>) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
@@ -49,7 +49,7 @@ fn get_disk_stats(path: &Path) -> (Option<u64>, Option<u64>) {
 }
 
 #[cfg(not(unix))]
-fn get_disk_stats(_path: &Path) -> (Option<u64>, Option<u64>) {
+pub fn get_disk_stats(_path: &Path) -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 

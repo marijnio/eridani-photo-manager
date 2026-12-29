@@ -4,6 +4,7 @@ import {
   AlbumDetail,
   AlbumSummary,
   AppConfig,
+  BatchMetadataPatch,
   IngestDevice,
   LiveJobState,
   PhotoRatingPatch,
@@ -16,6 +17,8 @@ import { api, resolveMediaUrl } from './api/client';
 import { ActiveTab, Sidebar } from './components/Sidebar';
 import { AlbumGrid } from './components/AlbumGrid';
 import { PhotoGrid } from './components/PhotoGrid';
+import { SearchView } from './components/SearchView';
+import { StorageView } from './components/StorageView';
 import { IngestView } from './components/IngestView';
 import { SyncView } from './components/SyncView';
 import { PublishView } from './components/PublishView';
@@ -51,6 +54,7 @@ export function App() {
   const [selectedRootId, setSelectedRootId] = useState<string | 'all'>('all');
   const [selectedYear, setSelectedYear] = useState<string | 'all'>('all');
   const [activeAlbum, setActiveAlbum] = useState<AlbumDetail | null>(null);
+  const [initialPhotoId, setInitialPhotoId] = useState<string | undefined>();
   const [compareTarget, setCompareTarget] = useState<{ albumId: string; title?: string } | null>(null);
   const [liveJobs, setLiveJobs] = useState<LiveJobState[]>([]);
 
@@ -111,6 +115,22 @@ export function App() {
   useEffect(() => {
     refreshAll(false);
   }, [refreshAll]);
+
+  // Global Cmd/Ctrl+K shortcut opens Search tab
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setActiveTab('search');
+        setActiveAlbum(null);
+        setTimeout(() => {
+          document.getElementById('global-search-input')?.focus();
+        }, 60);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   // Live SSE stream from Rust backend (notify watcher, SD cards, job progress)
   useEffect(() => {
@@ -321,13 +341,39 @@ export function App() {
   }, []);
 
   const openAlbum = useCallback(
-    async (albumId: string) => {
+    async (albumId: string, photoId?: string) => {
       try {
         const detail = await api.getAlbum(albumId);
+        setInitialPhotoId(photoId);
         setActiveAlbum(detail);
         setActiveTab('albums');
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Could not open album', 'error');
+      }
+    },
+    [notify],
+  );
+
+  const handleBatchMetadata = useCallback(
+    async (albumId: string, patch: BatchMetadataPatch) => {
+      try {
+        const res = await api.batchUpdateMetadata(albumId, patch);
+        setActiveAlbum((curr) => {
+          if (!curr || curr.id !== albumId) return curr;
+          return {
+            ...curr,
+            photos: curr.photos.map((p) => {
+              const updated = res.updatedXmp[p.id];
+              return updated ? { ...p, xmp: updated } : p;
+            }),
+          };
+        });
+        notify(
+          `Updated metadata for ${res.updatedCount} photo${res.updatedCount === 1 ? '' : 's'}.`,
+          res.errors.length > 0 ? 'error' : 'success',
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Batch metadata update failed', 'error');
       }
     },
     [notify],
@@ -542,6 +588,18 @@ export function App() {
         subtitle: `${scope}${selectedYear !== 'all' ? ` · ${selectedYear}` : ''}`,
       };
     }
+    if (activeTab === 'search') {
+      return {
+        title: 'Cross-Album Search',
+        subtitle: 'Instant metadata, keyword, camera, rating, and media search backed by a rebuildable index',
+      };
+    }
+    if (activeTab === 'storage') {
+      return {
+        title: 'Storage & Reclamation',
+        subtitle: `Inspect local SSD footprint, ${cloudLabel} archive usage, and safely reclaim space with offline proxies`,
+      };
+    }
     if (activeTab === 'ingest') {
       return {
         title: 'Camera Ingest',
@@ -636,6 +694,8 @@ export function App() {
               <PhotoGrid
                 album={activeAlbum}
                 scrollContainerRef={scrollBodyRef}
+                initialPhotoId={initialPhotoId}
+                onInitialPhotoConsumed={() => setInitialPhotoId(undefined)}
                 onBack={() => setActiveAlbum(null)}
                 onOpenEditor={(id, file) => handleOpenExternal(id, 'editor', file)}
                 onRevealFileManager={(id, file) => handleOpenExternal(id, 'file_manager', file)}
@@ -644,6 +704,7 @@ export function App() {
                 onOffloadAlbum={handleOffloadAlbum}
                 onCompareAlbum={(id, title) => setCompareTarget({ albumId: id, title })}
                 onRatePhoto={handleRatePhoto}
+                onBatchUpdateMetadata={handleBatchMetadata}
                 onRenderEditedPreviews={handleRenderEditedPreviews}
                 onEditedPreviewCached={handleMarkPhotoPreviewCached}
                 busyAction={busyAction}
@@ -653,12 +714,25 @@ export function App() {
                 albums={albums}
                 selectedRootId={selectedRootId}
                 selectedYear={selectedYear}
-                onOpenAlbum={openAlbum}
+                onOpenAlbum={(id) => openAlbum(id)}
                 onLaunchSandbox={handleLaunchSandbox}
                 onGoSettings={() => setActiveTab('settings')}
                 launchingSandbox={launchingSandbox}
               />
             )
+          ) : activeTab === 'search' ? (
+            <SearchView
+              roots={config?.roots ?? []}
+              onOpenPhoto={(albId, photoId) => openAlbum(albId, photoId)}
+              onNotify={notify}
+            />
+          ) : activeTab === 'storage' ? (
+            <StorageView
+              cloudLabel={cloudLabel}
+              onOpenAlbum={(id) => openAlbum(id)}
+              onRefreshArchive={() => refreshAll(true)}
+              onNotify={notify}
+            />
           ) : activeTab === 'ingest' ? (
             <IngestView
               config={config}

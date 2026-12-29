@@ -1,4 +1,4 @@
-use crate::models::{PickFlag, XmpMetadata};
+use crate::models::{BatchMetadataPatch, PickFlag, XmpMetadata};
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::HashSet;
@@ -560,6 +560,75 @@ pub fn write_xmp_merged_metadata(path: &Path, merged: &XmpMetadata) -> Result<Xm
     atomic_write_xmp(path, &updated)
 }
 
+/// Applies a partial batch metadata patch (rating, pick flag, label, title, caption,
+/// add/remove keywords) to an `.xmp` sidecar while preserving unrelated fields and namespaces.
+pub fn apply_xmp_metadata_patch(path: &Path, patch: &BatchMetadataPatch) -> Result<XmpMetadata> {
+    let mut merged = if path.is_file() {
+        read_xmp_file(path).unwrap_or_default()
+    } else {
+        XmpMetadata::default()
+    };
+
+    if let Some(r) = patch.rating {
+        merged.rating = Some(r.clamp(0, 5));
+    }
+    if let Some(flag) = patch.pick_flag {
+        merged.pick_flag = Some(flag);
+    }
+    if let Some(ref label) = patch.label {
+        let trimmed = label.trim();
+        merged.label = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(ref title) = patch.title {
+        let trimmed = title.trim();
+        merged.title = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(ref caption) = patch.caption {
+        let trimmed = caption.trim();
+        merged.caption = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    if !patch.remove_keywords.is_empty() {
+        let remove_set: HashSet<String> = patch
+            .remove_keywords
+            .iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        merged
+            .keywords
+            .retain(|k| !remove_set.contains(&k.trim().to_ascii_lowercase()));
+    }
+
+    if !patch.add_keywords.is_empty() {
+        let mut seen: HashSet<String> = merged
+            .keywords
+            .iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .collect();
+        for raw in &patch.add_keywords {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                merged.keywords.push(trimmed.to_string());
+            }
+        }
+    }
+
+    write_xmp_merged_metadata(path, &merged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,5 +778,39 @@ mod tests {
         assert_eq!(reread.title, None);
         let raw2 = std::fs::read_to_string(&xmp_path).unwrap();
         assert!(raw2.contains("crs:Version=\"15.0\""));
+    }
+
+    #[test]
+    fn applies_batch_metadata_patch_preserving_existing_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xmp_path = tmp.path().join("BATCH_001.xmp");
+
+        let initial = XmpMetadata {
+            rating: Some(3),
+            label: Some("Blue".to_string()),
+            pick_flag: Some(PickFlag::None),
+            keywords: vec!["Travel".to_string(), "OldTag".to_string()],
+            title: Some("Original Title".to_string()),
+            caption: Some("Original Caption".to_string()),
+        };
+        write_xmp_merged_metadata(&xmp_path, &initial).unwrap();
+
+        let patch = BatchMetadataPatch {
+            photo_ids: vec!["BATCH_001".to_string()],
+            rating: Some(5),
+            pick_flag: Some(PickFlag::Pick),
+            label: None,
+            add_keywords: vec!["Alps".to_string(), "travel".to_string(), "Summer".to_string()],
+            remove_keywords: vec!["oldtag".to_string()],
+            title: None,
+            caption: Some("".to_string()),
+        };
+        let updated = apply_xmp_metadata_patch(&xmp_path, &patch).unwrap();
+        assert_eq!(updated.rating, Some(5));
+        assert_eq!(updated.pick_flag, Some(PickFlag::Pick));
+        assert_eq!(updated.label.as_deref(), Some("Blue"));
+        assert_eq!(updated.title.as_deref(), Some("Original Title"));
+        assert_eq!(updated.caption, None);
+        assert_eq!(updated.keywords, vec!["Travel", "Alps", "Summer"]);
     }
 }

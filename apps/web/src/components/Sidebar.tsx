@@ -6,17 +6,20 @@ import {
   Folder,
   FolderOpen,
   Globe,
+  HardDrive,
   HardDriveDownload,
   Layers,
   RefreshCw,
+  Search,
   Send,
   Settings,
   Star,
   User,
 } from 'lucide-react';
 import { AlbumSummary, AppConfig, IngestDevice } from '@eridani/shared';
+import { formatBytes } from '../utils/format';
 
-export type ActiveTab = 'albums' | 'ingest' | 'sync' | 'publish' | 'settings';
+export type ActiveTab = 'albums' | 'search' | 'ingest' | 'sync' | 'storage' | 'publish' | 'settings';
 
 interface SidebarProps {
   activeTab: ActiveTab;
@@ -75,6 +78,10 @@ export function Sidebar({
       a.syncStatus === 'conflict',
   ).length;
 
+  const syncedReclaimableBytes = albums
+    .filter((a) => a.syncStatus === 'synced' && a.hasLocal)
+    .reduce((sum, a) => sum + a.localBytes, 0);
+
   const years = Array.from(
     new Set(albums.map((a) => a.year).filter((y): y is string => Boolean(y && y.trim()))),
   ).sort((a, b) => b.localeCompare(a));
@@ -107,6 +114,18 @@ export function Sidebar({
         </button>
 
         <button
+          id="nav-search"
+          className={`nav-item ${activeTab === 'search' ? 'active' : ''}`}
+          onClick={() => onSelectTab('search')}
+        >
+          <span className="nav-item-left">
+            <Search size={15} />
+            <span>Search</span>
+          </span>
+          <kbd className="nav-kbd">⌘K</kbd>
+        </button>
+
+        <button
           id="nav-ingest"
           className={`nav-item ${activeTab === 'ingest' ? 'active' : ''}`}
           onClick={() => onSelectTab('ingest')}
@@ -131,6 +150,20 @@ export function Sidebar({
             <span className={`nav-count ${conflictCount > 0 ? 'danger' : 'accent'}`}>
               {pendingCount}
             </span>
+          )}
+        </button>
+
+        <button
+          id="nav-storage"
+          className={`nav-item ${activeTab === 'storage' ? 'active' : ''}`}
+          onClick={() => onSelectTab('storage')}
+        >
+          <span className="nav-item-left">
+            <HardDrive size={15} />
+            <span>Storage</span>
+          </span>
+          {syncedReclaimableBytes > 0 && (
+            <span className="nav-count">{formatBytes(syncedReclaimableBytes)}</span>
           )}
         </button>
 
@@ -243,7 +276,13 @@ export function Sidebar({
             {config?.sandboxActive
               ? 'Sandbox Cloud Ready'
               : cloudReachable
-                ? `${cloudLabel} (${config?.cloudMode === 'ssh' ? 'SSH' : 'Folder'})`
+                ? `${cloudLabel} (${
+                    config?.cloudMode === 'ssh'
+                      ? 'SSH'
+                      : config?.cloudMode === 'rclone'
+                        ? 'rclone'
+                        : 'Folder'
+                  })`
                 : `${cloudLabel} Offline`}
           </span>
         </div>

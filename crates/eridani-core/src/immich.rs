@@ -354,6 +354,7 @@ mod tests {
             cloud_bytes: 10,
             raw_count: 0,
             jpeg_count: 1,
+            video_count: 0,
             edited_count: 0,
             latest_mtime_ms: 0.0,
             cover_thumbnails: Vec::new(),

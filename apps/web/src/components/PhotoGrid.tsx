@@ -2,15 +2,25 @@ import { RefObject, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowLeft,
+  CheckSquare,
   CloudDownload,
   CloudUpload,
   ExternalLink,
+  Film,
   FolderOpen,
   GitCompareArrows,
   HardDrive,
   Sparkles,
+  Square,
+  Tags,
+  X,
 } from 'lucide-react';
-import { AlbumDetail, PhotoRatingPatch, PhotoUnit } from '@eridani/shared';
+import {
+  AlbumDetail,
+  BatchMetadataPatch,
+  PhotoRatingPatch,
+  PhotoUnit,
+} from '@eridani/shared';
 import { resolveMediaUrl } from '../api/client';
 import { formatBytes, getFileManagerLabel } from '../utils/format';
 import { SyncBadge } from './AlbumGrid';
@@ -19,6 +29,8 @@ import { Lightbox } from './Lightbox';
 interface PhotoGridProps {
   album: AlbumDetail;
   scrollContainerRef?: RefObject<HTMLDivElement | null>;
+  initialPhotoId?: string;
+  onInitialPhotoConsumed?: () => void;
   onBack: () => void;
   onOpenEditor: (albumId: string, filename?: string) => void;
   onRevealFileManager: (albumId: string, filename?: string) => void;
@@ -27,12 +39,13 @@ interface PhotoGridProps {
   onOffloadAlbum: (albumId: string) => void;
   onCompareAlbum?: (albumId: string, albumTitle?: string) => void;
   onRatePhoto: (albumId: string, photo: PhotoUnit, patch: PhotoRatingPatch) => void;
+  onBatchUpdateMetadata?: (albumId: string, patch: BatchMetadataPatch) => Promise<void>;
   onRenderEditedPreviews?: (albumId: string) => void;
   onEditedPreviewCached?: (albumId: string, photoId: string) => void;
   busyAction: string | null;
 }
 
-type PhotoFilter = 'all' | 'edited' | 'picks' | 'raw';
+type PhotoFilter = 'all' | 'edited' | 'picks' | 'raw' | 'video';
 
 const GRID_GAP = 14;
 const MIN_TILE_WIDTH = 220;
@@ -41,6 +54,8 @@ const ESTIMATED_ROW_HEIGHT = 235;
 export function PhotoGrid({
   album,
   scrollContainerRef,
+  initialPhotoId,
+  onInitialPhotoConsumed,
   onBack,
   onOpenEditor,
   onRevealFileManager,
@@ -49,12 +64,24 @@ export function PhotoGrid({
   onOffloadAlbum,
   onCompareAlbum,
   onRatePhoto,
+  onBatchUpdateMetadata,
   onRenderEditedPreviews,
   onEditedPreviewCached,
   busyAction,
 }: PhotoGridProps) {
   const [filter, setFilter] = useState<PhotoFilter>('all');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [lastSelectedIdx, setLastSelectedIdx] = useState<number | null>(null);
+  const [batchRating, setBatchRating] = useState<string>('');
+  const [batchFlag, setBatchFlag] = useState<string>('');
+  const [batchLabel, setBatchLabel] = useState<string>('');
+  const [batchAddKeywords, setBatchAddKeywords] = useState('');
+  const [batchRemoveKeywords, setBatchRemoveKeywords] = useState<Set<string>>(new Set());
+  const [batchTitle, setBatchTitle] = useState('');
+  const [batchCaption, setBatchCaption] = useState('');
+  const [applyingBatch, setApplyingBatch] = useState(false);
   const gridContainerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(960);
   const editorName = album.editorCli?.editorName || 'Editor';
@@ -84,9 +111,95 @@ export function PhotoGrid({
       if (filter === 'edited') return p.hasEdits;
       if (filter === 'picks') return p.xmp?.pickFlag === 'pick' || (p.xmp?.rating ?? 0) >= 4;
       if (filter === 'raw') return Boolean(p.rawFile);
+      if (filter === 'video') return Boolean(p.videoFile);
       return true;
     });
   }, [album.photos, filter]);
+
+  useEffect(() => {
+    if (!initialPhotoId) return;
+    const found = visiblePhotos.findIndex((p) => p.id === initialPhotoId);
+    if (found >= 0) {
+      setLightboxIndex(found);
+      onInitialPhotoConsumed?.();
+    }
+  }, [initialPhotoId, visiblePhotos, onInitialPhotoConsumed]);
+
+  const commonKeywords = useMemo(() => {
+    if (selectedIds.size === 0) return [];
+    const counts = new Map<string, number>();
+    for (const p of album.photos) {
+      if (!selectedIds.has(p.id)) continue;
+      for (const kw of p.xmp?.keywords ?? []) {
+        counts.set(kw, (counts.get(kw) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.keys()).sort();
+  }, [album.photos, selectedIds]);
+
+  const togglePhotoSelection = (photoId: string, idx: number, shiftKey: boolean) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastSelectedIdx !== null) {
+        const [lo, hi] = [Math.min(lastSelectedIdx, idx), Math.max(lastSelectedIdx, idx)];
+        for (let i = lo; i <= hi; i += 1) {
+          const item = visiblePhotos[i];
+          if (item && item.location !== 'cloud') next.add(item.id);
+        }
+      } else if (next.has(photoId)) {
+        next.delete(photoId);
+      } else {
+        next.add(photoId);
+      }
+      return next;
+    });
+    setLastSelectedIdx(idx);
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+    setBatchRating('');
+    setBatchFlag('');
+    setBatchLabel('');
+    setBatchAddKeywords('');
+    setBatchRemoveKeywords(new Set());
+    setBatchTitle('');
+    setBatchCaption('');
+    setLastSelectedIdx(null);
+  };
+
+  const handleApplyBatch = async () => {
+    if (!onBatchUpdateMetadata || selectedIds.size === 0) return;
+    const addKeywords = batchAddKeywords
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const patch: BatchMetadataPatch = {
+      photoIds: Array.from(selectedIds),
+      ...(batchRating !== '' ? { rating: Number(batchRating) } : {}),
+      ...(batchFlag !== '' ? { pickFlag: batchFlag as 'pick' | 'reject' | 'none' } : {}),
+      ...(batchLabel !== '' ? { label: batchLabel === '__clear__' ? '' : batchLabel } : {}),
+      ...(addKeywords.length > 0 ? { addKeywords } : {}),
+      ...(batchRemoveKeywords.size > 0
+        ? { removeKeywords: Array.from(batchRemoveKeywords) }
+        : {}),
+      ...(batchTitle.trim() !== '' ? { title: batchTitle.trim() } : {}),
+      ...(batchCaption.trim() !== '' ? { caption: batchCaption.trim() } : {}),
+    };
+    setApplyingBatch(true);
+    try {
+      await onBatchUpdateMetadata(album.id, patch);
+      setBatchRating('');
+      setBatchFlag('');
+      setBatchLabel('');
+      setBatchAddKeywords('');
+      setBatchRemoveKeywords(new Set());
+      setBatchTitle('');
+      setBatchCaption('');
+    } finally {
+      setApplyingBatch(false);
+    }
+  };
 
   const colCount = Math.max(
     1,
@@ -102,10 +215,14 @@ export function PhotoGrid({
   });
 
   const formatLabel = (p: PhotoUnit): string => {
-    if (p.rawFile && p.jpegFile) return 'DNG + JPG';
-    if (p.rawFile) return p.rawFile.name.split('.').pop()?.toUpperCase() || 'RAW';
-    if (p.jpegFile) return 'JPG';
-    return p.otherImageFile?.name.split('.').pop()?.toUpperCase() || 'IMG';
+    const parts: string[] = [];
+    if (p.rawFile) parts.push(p.rawFile.name.split('.').pop()?.toUpperCase() || 'RAW');
+    if (p.jpegFile) parts.push('JPG');
+    if (!p.rawFile && !p.jpegFile && p.otherImageFile) {
+      parts.push(p.otherImageFile.name.split('.').pop()?.toUpperCase() || 'IMG');
+    }
+    if (p.videoFile) parts.push(p.videoFile.name.split('.').pop()?.toUpperCase() || 'VIDEO');
+    return parts.join(' + ') || 'IMG';
   };
 
   return (
@@ -237,6 +354,9 @@ export function PhotoGrid({
               ['edited', `Edited (${album.editedCount})`],
               ['picks', 'Picks / 4★+'],
               ['raw', `RAW (${album.rawCount})`],
+              ...((album.videoCount ?? 0) > 0
+                ? ([['video', `Video (${album.videoCount})`]] as [PhotoFilter, string][])
+                : []),
             ] as [PhotoFilter, string][]
           ).map(([key, label]) => (
             <button
@@ -249,10 +369,154 @@ export function PhotoGrid({
           ))}
         </div>
 
-        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-          RAW + JPEG + edit sidecars + <span className="mono">.xmp</span> grouped per shot
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          {album.hasLocal && onBatchUpdateMetadata && (
+            <button
+              type="button"
+              className={`btn btn-sm ${selectMode ? 'btn-primary' : ''}`}
+              onClick={() => {
+                setSelectMode((v) => {
+                  if (v) clearSelection();
+                  return !v;
+                });
+              }}
+            >
+              <CheckSquare size={13} />
+              {selectMode ? 'Done Selecting' : 'Select'}
+            </button>
+          )}
+          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            RAW + JPEG + Video + sidecars grouped per shot
+          </div>
         </div>
       </div>
+
+      {selectedIds.size > 0 && onBatchUpdateMetadata && (
+        <div className="batch-bar">
+          <div className="batch-bar-head">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <Tags size={15} style={{ color: 'var(--accent)' }} />
+              <strong>{selectedIds.size} selected</strong>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() =>
+                  setSelectedIds(
+                    new Set(visiblePhotos.filter((p) => p.location !== 'cloud').map((p) => p.id)),
+                  )
+                }
+              >
+                Select All Local
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={clearSelection}>
+                <X size={12} /> Clear
+              </button>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={applyingBatch}
+              onClick={handleApplyBatch}
+            >
+              {applyingBatch ? 'Applying…' : `Apply to ${selectedIds.size} Photos`}
+            </button>
+          </div>
+
+          <div className="batch-bar-controls">
+            <select
+              className="input batch-input"
+              value={batchRating}
+              onChange={(e) => setBatchRating(e.target.value)}
+              aria-label="Batch rating"
+            >
+              <option value="">Rating (keep)</option>
+              <option value="0">Clear (0★)</option>
+              <option value="1">1★</option>
+              <option value="2">2★</option>
+              <option value="3">3★</option>
+              <option value="4">4★</option>
+              <option value="5">5★</option>
+            </select>
+
+            <select
+              className="input batch-input"
+              value={batchFlag}
+              onChange={(e) => setBatchFlag(e.target.value)}
+              aria-label="Batch flag"
+            >
+              <option value="">Flag (keep)</option>
+              <option value="pick">Pick</option>
+              <option value="reject">Reject</option>
+              <option value="none">Unflagged</option>
+            </select>
+
+            <select
+              className="input batch-input"
+              value={batchLabel}
+              onChange={(e) => setBatchLabel(e.target.value)}
+              aria-label="Batch color label"
+            >
+              <option value="">Color (keep)</option>
+              <option value="Red">Red</option>
+              <option value="Yellow">Yellow</option>
+              <option value="Green">Green</option>
+              <option value="Blue">Blue</option>
+              <option value="Purple">Purple</option>
+              <option value="__clear__">Clear label</option>
+            </select>
+
+            <input
+              className="input batch-input"
+              style={{ minWidth: 180, flex: 1 }}
+              placeholder="Add keywords (comma-separated)..."
+              value={batchAddKeywords}
+              onChange={(e) => setBatchAddKeywords(e.target.value)}
+            />
+
+            <input
+              className="input batch-input"
+              style={{ minWidth: 140 }}
+              placeholder="Title (optional)..."
+              value={batchTitle}
+              onChange={(e) => setBatchTitle(e.target.value)}
+            />
+
+            <input
+              className="input batch-input"
+              style={{ minWidth: 160 }}
+              placeholder="Caption (optional)..."
+              value={batchCaption}
+              onChange={(e) => setBatchCaption(e.target.value)}
+            />
+          </div>
+
+          {commonKeywords.length > 0 && (
+            <div className="batch-remove-row">
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Remove keywords:</span>
+              {commonKeywords.map((kw) => {
+                const marked = batchRemoveKeywords.has(kw);
+                return (
+                  <button
+                    key={kw}
+                    type="button"
+                    className={`batch-kw-chip ${marked ? 'marked' : ''}`}
+                    onClick={() =>
+                      setBatchRemoveKeywords((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(kw)) next.delete(kw);
+                        else next.add(kw);
+                        return next;
+                      })
+                    }
+                  >
+                    {kw} {marked ? '✕' : ''}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       <div ref={gridContainerRef} style={{ width: '100%' }}>
         {visiblePhotos.length === 0 ? (
@@ -294,12 +558,22 @@ export function PhotoGrid({
                       photo.editedPreviewCached && photo.editedThumbnailUrl
                         ? resolveMediaUrl(`${photo.editedThumbnailUrl}&variant=grid`)
                         : resolveMediaUrl(photo.thumbnailUrl);
+                    const isSelected = selectedIds.has(photo.id);
                     return (
                       <div
                         key={photo.id}
-                        className={`photo-tile ${photo.xmp?.pickFlag === 'reject' ? 'rejected' : ''}`}
+                        className={`photo-tile ${photo.xmp?.pickFlag === 'reject' ? 'rejected' : ''} ${isSelected ? 'selected' : ''}`}
                       >
-                        <div className="photo-thumb-wrap" onClick={() => setLightboxIndex(idx)}>
+                        <div
+                          className="photo-thumb-wrap"
+                          onClick={(e) => {
+                            if ((selectMode || e.metaKey || e.ctrlKey || e.shiftKey) && photo.location !== 'cloud') {
+                              togglePhotoSelection(photo.id, idx, e.shiftKey);
+                            } else {
+                              setLightboxIndex(idx);
+                            }
+                          }}
+                        >
                           {thumbSrc ? (
                             <img src={thumbSrc} alt={photo.displayName} loading="lazy" />
                           ) : (
@@ -310,9 +584,29 @@ export function PhotoGrid({
                           )}
 
                           <div className="photo-overlay-top">
-                            <span className="format-pill">{formatLabel(photo)}</span>
+                            <span className="format-pill">
+                              {photo.videoFile && <Film size={10} style={{ marginRight: 3 }} />}
+                              {formatLabel(photo)}
+                            </span>
+                            {photo.proxyCached && photo.location === 'cloud' && (
+                              <span className="proxy-pill">Proxy</span>
+                            )}
                             {photo.hasEdits && <span className="edited-pill">Edited</span>}
                           </div>
+
+                          {(selectMode || isSelected) && photo.location !== 'cloud' && (
+                            <button
+                              type="button"
+                              className={`photo-select-check ${isSelected ? 'checked' : ''}`}
+                              aria-label={`Select ${photo.displayName}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                togglePhotoSelection(photo.id, idx, e.shiftKey);
+                              }}
+                            >
+                              {isSelected ? <CheckSquare size={15} /> : <Square size={15} />}
+                            </button>
+                          )}
                         </div>
 
                         <div className="photo-tile-foot">
@@ -373,6 +667,11 @@ export function PhotoGrid({
             onRevealFileManager(album.id, p.rawFile?.name ?? p.jpegFile?.name ?? p.otherImageFile?.name)
           }
           onRatePhoto={(p, patch) => onRatePhoto(album.id, p, patch)}
+          onBatchUpdateMetadata={
+            onBatchUpdateMetadata
+              ? (patch) => onBatchUpdateMetadata(album.id, patch)
+              : undefined
+          }
           onEditedPreviewCached={(photoId) => onEditedPreviewCached?.(album.id, photoId)}
         />
       )}

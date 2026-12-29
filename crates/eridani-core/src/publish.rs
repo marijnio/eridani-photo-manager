@@ -131,6 +131,13 @@ pub fn select_eligible_photos(
     photos
         .iter()
         .filter(|photo| {
+            // Standalone video-only units are skipped for JPEG publishing
+            if photo.jpeg_file.is_none()
+                && photo.other_image_file.is_none()
+                && photo.raw_file.is_none()
+            {
+                return false;
+            }
             let pick = photo
                 .xmp
                 .as_ref()
@@ -1713,6 +1720,7 @@ mod tests {
                 kind: crate::models::FileKind::Jpeg,
             }),
             other_image_file: None,
+            video_file: None,
             edit_sidecar_file: Some(FileEntryMeta {
                 name: format!("{}.DNG.rrdata", id),
                 size: 120,
@@ -1740,6 +1748,7 @@ mod tests {
             thumbnail_url: None,
             edited_thumbnail_url: None,
             edited_preview_cached: false,
+            proxy_cached: false,
         }
     }
 

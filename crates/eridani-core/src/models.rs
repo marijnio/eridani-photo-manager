@@ -345,6 +345,8 @@ pub struct PhotoUnit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub other_image_file: Option<FileEntryMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_file: Option<FileEntryMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_sidecar_file: Option<FileEntryMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_sidecar_editor: Option<EditorKind>,
@@ -366,6 +368,8 @@ pub struct PhotoUnit {
     pub edited_thumbnail_url: Option<String>,
     #[serde(default)]
     pub edited_preview_cached: bool,
+    #[serde(default)]
+    pub proxy_cached: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +395,8 @@ pub struct AlbumSummary {
     pub cloud_bytes: u64,
     pub raw_count: usize,
     pub jpeg_count: usize,
+    #[serde(default)]
+    pub video_count: usize,
     pub edited_count: usize,
     pub latest_mtime_ms: f64,
     pub cover_thumbnails: Vec<String>,
@@ -980,4 +986,189 @@ pub struct SyncFileDecision {
 pub struct SyncResolveRequest {
     pub album_id: String,
     pub decisions: Vec<SyncFileDecision>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflinePhotoMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xmp: Option<XmpMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exif: Option<ExifSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchMetadataPatch {
+    pub photo_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pick_flag: Option<PickFlag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub add_keywords: Vec<String>,
+    #[serde(default)]
+    pub remove_keywords: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchMetadataResult {
+    pub album_id: String,
+    pub updated_count: usize,
+    pub skipped_count: usize,
+    pub updated_xmp: HashMap<String, XmpMetadata>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageRootBreakdown {
+    pub root_id: String,
+    pub root_label: String,
+    pub album_count: usize,
+    pub local_bytes: u64,
+    pub cloud_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub offloaded_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimableAlbumEntry {
+    pub album_id: String,
+    pub title: String,
+    pub root_id: String,
+    pub root_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date_prefix: Option<String>,
+    pub local_bytes: u64,
+    pub photo_count: usize,
+    pub raw_count: usize,
+    pub video_count: usize,
+    pub latest_mtime_ms: f64,
+    pub age_days: u64,
+    pub sync_status: AlbumSyncStatus,
+    pub safe_to_offload: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_thumbnail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageOverview {
+    pub total_local_bytes: u64,
+    pub total_cloud_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub local_only_bytes: u64,
+    pub offloaded_bytes: u64,
+    pub cache_bytes: u64,
+    pub local_album_count: usize,
+    pub synced_local_album_count: usize,
+    pub offloaded_album_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_volume_free_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_volume_total_bytes: Option<u64>,
+    pub by_root: Vec<StorageRootBreakdown>,
+    pub reclaimable_albums: Vec<ReclaimableAlbumEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchOffloadResult {
+    pub results: Vec<SyncJobResult>,
+    pub total_reclaimed_bytes: u64,
+    pub succeeded_count: usize,
+    pub failed_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedPhotoDoc {
+    pub album_id: String,
+    pub album_title: String,
+    pub root_id: String,
+    pub root_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
+    pub photo_id: String,
+    pub display_name: String,
+    pub location: PhotoLocation,
+    pub has_raw: bool,
+    pub has_jpeg: bool,
+    pub has_video: bool,
+    pub has_edits: bool,
+    pub total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<i32>,
+    pub pick_flag: PickFlag,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lens_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub proxy_cached: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchQuery {
+    pub q: Option<String>,
+    pub root_id: Option<String>,
+    pub year: Option<String>,
+    pub min_rating: Option<i32>,
+    pub pick_flag: Option<PickFlag>,
+    pub has_edits: Option<bool>,
+    pub has_video: Option<bool>,
+    pub has_raw: Option<bool>,
+    pub camera: Option<String>,
+    pub keyword: Option<String>,
+    pub location: Option<PhotoLocation>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchIndexStats {
+    pub indexed_photos: usize,
+    pub indexed_albums: usize,
+    pub last_indexed_at: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub items: Vec<IndexedPhotoDoc>,
+    pub total_matched: usize,
+    pub indexed_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_indexed_at: Option<String>,
+    pub available_cameras: Vec<String>,
+    pub available_keywords: Vec<String>,
+    pub available_years: Vec<String>,
 }

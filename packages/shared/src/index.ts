@@ -180,6 +180,7 @@ export interface PhotoUnit {
   rawFile?: FileEntryMeta;
   jpegFile?: FileEntryMeta;
   otherImageFile?: FileEntryMeta;
+  videoFile?: FileEntryMeta;
   editSidecarFile?: FileEntryMeta;
   editSidecarEditor?: EditorKind;
   xmpFile?: FileEntryMeta;
@@ -197,6 +198,8 @@ export interface PhotoUnit {
   editedThumbnailUrl?: string;
   /** True when both Preview and Grid edited WebP variants are cached on disk */
   editedPreviewCached?: boolean;
+  /** True when an offline WebP photo proxy is cached in redb */
+  proxyCached?: boolean;
 }
 
 export interface AlbumSummary {
@@ -219,6 +222,7 @@ export interface AlbumSummary {
   cloudBytes: number;
   rawCount: number;
   jpegCount: number;
+  videoCount?: number;
   editedCount: number;
   latestMtimeMs: number;
   coverThumbnails: string[];
@@ -702,6 +706,136 @@ export interface SyncFileDecision {
 export interface SyncResolveRequest {
   albumId: string;
   decisions: SyncFileDecision[];
+}
+
+export interface BatchMetadataPatch {
+  photoIds: string[];
+  rating?: number;
+  pickFlag?: 'pick' | 'reject' | 'none';
+  label?: string;
+  addKeywords?: string[];
+  removeKeywords?: string[];
+  title?: string;
+  caption?: string;
+}
+
+export interface BatchMetadataResult {
+  albumId: string;
+  updatedCount: number;
+  skippedCount: number;
+  updatedXmp: Record<string, XmpMetadata>;
+  errors: string[];
+}
+
+export interface StorageRootBreakdown {
+  rootId: string;
+  rootLabel: string;
+  albumCount: number;
+  localBytes: number;
+  cloudBytes: number;
+  reclaimableBytes: number;
+  offloadedBytes: number;
+}
+
+export interface ReclaimableAlbumEntry {
+  albumId: string;
+  title: string;
+  rootId: string;
+  rootLabel: string;
+  year?: string;
+  datePrefix?: string;
+  localBytes: number;
+  photoCount: number;
+  rawCount: number;
+  videoCount: number;
+  latestMtimeMs: number;
+  ageDays: number;
+  syncStatus: AlbumSyncStatus;
+  safeToOffload: boolean;
+  coverThumbnail?: string;
+}
+
+export interface StorageOverview {
+  totalLocalBytes: number;
+  totalCloudBytes: number;
+  reclaimableBytes: number;
+  localOnlyBytes: number;
+  offloadedBytes: number;
+  cacheBytes: number;
+  localAlbumCount: number;
+  syncedLocalAlbumCount: number;
+  offloadedAlbumCount: number;
+  localVolumeFreeBytes?: number;
+  localVolumeTotalBytes?: number;
+  byRoot: StorageRootBreakdown[];
+  reclaimableAlbums: ReclaimableAlbumEntry[];
+}
+
+export interface BatchOffloadResult {
+  results: SyncJobResult[];
+  totalReclaimedBytes: number;
+  succeededCount: number;
+  failedCount: number;
+}
+
+export interface IndexedPhotoDoc {
+  albumId: string;
+  albumTitle: string;
+  rootId: string;
+  rootLabel: string;
+  year?: string;
+  photoId: string;
+  displayName: string;
+  location: 'local' | 'cloud' | 'both';
+  hasRaw: boolean;
+  hasJpeg: boolean;
+  hasVideo: boolean;
+  hasEdits: boolean;
+  totalBytes: number;
+  capturedAt?: string;
+  rating?: number;
+  pickFlag: 'pick' | 'reject' | 'none';
+  label?: string;
+  keywords: string[];
+  title?: string;
+  caption?: string;
+  cameraModel?: string;
+  lensModel?: string;
+  thumbnailUrl?: string;
+  proxyCached: boolean;
+}
+
+export interface SearchQuery {
+  q?: string;
+  rootId?: string;
+  year?: string;
+  minRating?: number;
+  pickFlag?: 'pick' | 'reject' | 'none';
+  hasEdits?: boolean;
+  hasVideo?: boolean;
+  hasRaw?: boolean;
+  camera?: string;
+  keyword?: string;
+  location?: 'local' | 'cloud' | 'both';
+  limit?: number;
+  offset?: number;
+}
+
+export interface SearchIndexStats {
+  indexedPhotos: number;
+  indexedAlbums: number;
+  lastIndexedAt: string;
+  durationMs: number;
+}
+
+export interface SearchResponse {
+  items: IndexedPhotoDoc[];
+  totalMatched: number;
+  indexedCount: number;
+  lastIndexedAt?: string;
+  availableCameras: string[];
+  availableKeywords: string[];
+  availableYears: string[];
 }
 
 

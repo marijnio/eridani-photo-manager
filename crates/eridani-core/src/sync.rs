@@ -15,7 +15,6 @@ use crate::sync_compare::{
     compare_album, diff_xmp_contents, fetch_cloud_file_to_staging, read_cloud_file_bytes,
 };
 use crate::sync_state::{delete_album_baseline, record_synced_album_baseline};
-use crate::thumbnails::warm_album_offline_covers;
 use crate::xmp::write_xmp_merged_metadata;
 use anyhow::Result;
 use chrono::Utc;
@@ -1522,18 +1521,19 @@ pub async fn offload_album_from_local(config: &AppConfig, album_id: &str) -> Syn
             current_file_bytes: None,
             current_file_total: None,
             current_file_percent: None,
-            message: "Caching offline cover previews...".to_string(),
+            message: "Caching offline photo proxies & covers...".to_string(),
             log_entry: Some(JobLogEntry::now(
                 "verify",
                 None,
-                "Checksum verification passed — caching offline cover previews",
+                "Checksum verification passed — caching offline photo proxies & covers",
                 None,
                 None,
                 "done",
             )),
         });
 
-        // Persist up to 3 WebP cover thumbnails in redb before removing the local copy
+        // Persist WebP covers, photo-level offline proxies, and EXIF/XMP metadata in redb
+        // before removing the local copy so offloaded albums remain browsable offline.
         if let Some(ref parsed) = parsed_opt {
             let local_dir_for_covers = local_dir.clone();
             let norm_id = parsed.normalized_id.clone();
@@ -1549,6 +1549,7 @@ pub async fn offload_album_from_local(config: &AppConfig, album_id: &str) -> Syn
             let year = parsed.year.clone();
             let folder = parsed.folder_name.clone();
             let custom_exts = config.editor.sidecar_extensions.clone();
+            let editor_kind = config.editor.kind;
             let _ = tokio::task::spawn_blocking(move || {
                 let scanned = crate::scanner::scan_directory_files_with_custom(
                     &local_dir_for_covers,
@@ -1565,18 +1566,39 @@ pub async fn offload_album_from_local(config: &AppConfig, album_id: &str) -> Syn
                     false,
                     &custom_exts,
                 );
-                let preview_names: Vec<String> = units
+                let hydrated =
+                    crate::scanner::hydrate_photo_units(&local_dir_for_covers, units, editor_kind);
+                let preview_entries: Vec<(String, Option<String>)> = hydrated
                     .iter()
                     .filter_map(|u| {
+                        if u.edited_preview_cached {
+                            if let (Some(src), Some(sc)) = (
+                                crate::editors::resolve_edit_source(u),
+                                u.edit_sidecar_file.as_ref(),
+                            ) {
+                                return Some((src.name.clone(), Some(sc.name.clone())));
+                            }
+                        }
                         u.jpeg_file
                             .as_ref()
                             .or(u.other_image_file.as_ref())
                             .or(u.raw_file.as_ref())
-                            .map(|f| f.name.clone())
+                            .map(|f| (f.name.clone(), None))
                     })
                     .take(3)
                     .collect();
-                warm_album_offline_covers(&norm_id, &local_dir_for_covers, &preview_names);
+                crate::thumbnails::warm_album_offline_covers_with_edits(
+                    editor_kind,
+                    &norm_id,
+                    &local_dir_for_covers,
+                    &preview_entries,
+                );
+                crate::thumbnails::warm_album_offline_proxies(
+                    editor_kind,
+                    &norm_id,
+                    &local_dir_for_covers,
+                    &hydrated,
+                );
             })
             .await;
         }
