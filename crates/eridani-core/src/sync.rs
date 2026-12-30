@@ -56,6 +56,12 @@ pub fn list_recent_sync_jobs() -> Vec<SyncJobResult> {
         .unwrap_or_default()
 }
 
+pub fn clear_recent_sync_jobs() {
+    if let Ok(mut list) = jobs_store().lock() {
+        list.clear();
+    }
+}
+
 pub fn shell_single_quote(input: &str) -> String {
     format!("'{}'", input.replace('\'', "'\\''"))
 }

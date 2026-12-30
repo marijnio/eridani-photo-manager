@@ -1,8 +1,11 @@
+import { useEffect, useRef, useState } from 'react';
 import {
   Aperture,
   BookOpen,
   Briefcase,
   Camera,
+  Check,
+  ChevronsUpDown,
   ExternalLink,
   Film,
   Folder,
@@ -18,7 +21,7 @@ import {
   Star,
   User,
 } from 'lucide-react';
-import { AlbumSummary, AppConfig, IngestDevice } from '@eridani/shared';
+import { AlbumSummary, AppConfig, ArchivesOverview, IngestDevice } from '@eridani/shared';
 import { docsUrl } from '../utils/docs';
 import { formatBytes } from '../utils/format';
 
@@ -37,6 +40,9 @@ interface SidebarProps {
   cloudReachable: boolean;
   cloudLabel: string;
   config: AppConfig | null;
+  archivesOverview: ArchivesOverview | null;
+  onSwitchArchive: (path: string) => void;
+  onOpenArchiveLauncher: () => void;
 }
 
 function getRootIcon(iconName: string) {
@@ -71,7 +77,31 @@ export function Sidebar({
   cloudReachable,
   cloudLabel,
   config,
+  archivesOverview,
+  onSwitchArchive,
+  onOpenArchiveLauncher,
 }: SidebarProps) {
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const switcherRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!switcherOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) {
+        setSwitcherOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSwitcherOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [switcherOpen]);
+
   const conflictCount = albums.filter((a) => a.syncStatus === 'conflict').length;
   const pendingCount = albums.filter(
     (a) =>
@@ -90,6 +120,12 @@ export function Sidebar({
   ).sort((a, b) => b.localeCompare(a));
   const roots = config?.roots ?? [];
 
+  const activeArchiveName = config?.sandboxActive
+    ? 'Safe Local Sandbox'
+    : config?.archiveName || archivesOverview?.activeArchive?.name || 'Eridani Archive';
+  const activeArchivePath = config?.localRoot || archivesOverview?.activeArchive?.path || '';
+  const recentList = archivesOverview?.recentArchives ?? [];
+
   return (
     <aside className="sidebar" aria-label="Primary navigation">
       <div className="brand">
@@ -100,6 +136,65 @@ export function Sidebar({
           <div className="brand-title">Eridani</div>
           <div className="brand-sub">Folder-First Archive</div>
         </div>
+      </div>
+
+      <div className="archive-switcher" ref={switcherRef}>
+        <button
+          id="btn-archive-switcher"
+          type="button"
+          className={`archive-switcher-btn ${switcherOpen ? 'open' : ''}`}
+          onClick={() => setSwitcherOpen((v) => !v)}
+          title={activeArchivePath}
+        >
+          <span className="archive-switcher-text">
+            <span className="archive-switcher-name">{activeArchiveName}</span>
+            {activeArchivePath && (
+              <span className="archive-switcher-path mono">{activeArchivePath}</span>
+            )}
+          </span>
+          <ChevronsUpDown size={14} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+        </button>
+
+        {switcherOpen && (
+          <div className="archive-switcher-popover" role="menu" aria-label="Switch archive">
+            {recentList.length > 0 && (
+              <div className="archive-switcher-list">
+                {recentList.map((item) => (
+                  <button
+                    key={item.archiveId}
+                    type="button"
+                    className={`archive-switcher-item ${item.isActive ? 'active' : ''}`}
+                    disabled={!item.exists}
+                    onClick={() => {
+                      setSwitcherOpen(false);
+                      if (!item.isActive) onSwitchArchive(item.path);
+                    }}
+                  >
+                    <span className={`dot ${item.exists ? 'online' : 'offline'}`} />
+                    <span className="archive-switcher-item-text">
+                      <span className="archive-switcher-item-name">{item.name}</span>
+                      <span className="archive-switcher-item-path mono">{item.path}</span>
+                    </span>
+                    {item.isActive && <Check size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="archive-switcher-divider" />
+            <button
+              id="btn-switcher-manage"
+              type="button"
+              className="archive-switcher-action"
+              onClick={() => {
+                setSwitcherOpen(false);
+                onOpenArchiveLauncher();
+              }}
+            >
+              <FolderOpen size={14} />
+              <span>Open or Manage Archives…</span>
+            </button>
+          </div>
+        )}
       </div>
 
       <nav className="nav-section">

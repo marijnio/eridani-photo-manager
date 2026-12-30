@@ -1,4 +1,5 @@
-use eridani_core::config::load_config;
+use eridani_core::config::{load_config, open_archive};
+use eridani_core::models::OpenArchiveRequest;
 use eridani_core::sandbox::initialize_sandbox;
 use eridani_core::watcher::start_background_watchers;
 use std::net::SocketAddr;
@@ -13,6 +14,7 @@ fn print_help() {
          OPTIONS:\n\
            --host <ADDR>     Bind address (default: $HOST or 127.0.0.1)\n\
            --port <PORT>     Port to listen on (default: $PORT or 3847)\n\
+           --archive <PATH>  Open a specific photo archive folder on startup\n\
            --open            Open the app automatically in your default browser\n\
            --sandbox         Initialize and activate the safe local sandbox on startup\n\
            -V, --version     Print version information\n\
@@ -47,6 +49,7 @@ async fn main() {
         .unwrap_or(3847);
     let mut auto_open = false;
     let mut use_sandbox = false;
+    let mut archive_path: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -61,6 +64,14 @@ async fn main() {
             }
             "--open" => auto_open = true,
             "--sandbox" => use_sandbox = true,
+            "--archive" => {
+                if let Some(val) = args.next() {
+                    archive_path = Some(val);
+                } else {
+                    eprintln!("Missing value for --archive");
+                    std::process::exit(2);
+                }
+            }
             "--host" => {
                 if let Some(val) = args.next() {
                     host = val;
@@ -90,7 +101,17 @@ async fn main() {
         }
     }
 
-    if use_sandbox && !load_config().sandbox_active {
+    if let Some(path) = archive_path {
+        if let Err(err) = open_archive(OpenArchiveRequest {
+            path,
+            name: None,
+            roots: None,
+            create_if_missing: Some(false),
+        }) {
+            eprintln!("Failed to open archive: {}", err);
+            std::process::exit(2);
+        }
+    } else if use_sandbox && !load_config().sandbox_active {
         if let Err(err) = initialize_sandbox().await {
             eprintln!("Warning: failed to initialize sandbox: {}", err);
         }

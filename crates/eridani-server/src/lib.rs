@@ -12,8 +12,10 @@ use axum::{
 use eridani_core::{
     cache_db,
     config::{
-        build_album_id_in_root, load_config, resolve_album_path, resolve_safe_album_file,
-        save_config, validate_album_id,
+        browse_directories, build_album_id_in_root, create_directory, inspect_archive_folder,
+        list_archives_overview, load_config, load_config_with_writability, open_archive,
+        resolve_album_path, resolve_safe_album_file, save_config, update_archive_preferences,
+        update_recent_archive, validate_album_id,
     },
     devices::list_ingest_devices,
     editors::{
@@ -21,27 +23,30 @@ use eridani_core::{
         reveal_in_file_manager,
     },
     events::{emit_library_changed, global_event_hub, ServerEvent},
+    exif::reset_exif_memory_cache,
     ingest::{run_ingest, scan_ingest_device},
     models::{
-        AppConfigPatch, BatchMetadataPatch, BatchMetadataResult, IngestRequest, PickFlag,
-        PublishRulePatch, SearchQuery, SyncDirection, SyncResolveRequest,
+        AppConfigPatch, BatchMetadataPatch, BatchMetadataResult, IngestRequest, OpenArchiveRequest,
+        PickFlag, PublishRulePatch, SearchQuery, SyncDirection, SyncResolveRequest,
     },
     publish::{
-        get_publish_overview, publish_album, publish_all_pending, test_publish_profile,
-        unpublish_album, update_album_publish_rule,
+        clear_recent_publish_jobs, get_publish_overview, publish_album, publish_all_pending,
+        test_publish_profile, unpublish_album, update_album_publish_rule,
     },
     rclone::list_rclone_remotes,
     sandbox::{get_sandbox_status, initialize_sandbox},
     scanner::{
         get_album_detail, invalidate_cloud_scan_cache, list_merged_albums_with_refresh,
     },
-    search::{query_search_index, rebuild_search_index, reindex_album_in_search},
+    search::{query_search_index, rebuild_search_index, reindex_album_in_search, reset_search_memory_cache},
     storage::{get_storage_overview, offload_albums_batch},
     sync::{
-        check_safe_one_way_sync, execute_sync_resolution, list_recent_sync_jobs,
-        offload_album_from_local, preview_album_sync, run_album_sync, test_cloud_connection,
+        check_safe_one_way_sync, clear_recent_sync_jobs, execute_sync_resolution,
+        list_recent_sync_jobs, offload_album_from_local, preview_album_sync, run_album_sync,
+        test_cloud_connection,
     },
     sync_compare::{compare_album, inspect_sync_conflict, render_compare_preview},
+    sync_state::reset_sync_state_handles,
     thumbnails::{
         compute_edited_thumbnail_etag, compute_thumbnail_etag,
         get_or_create_edited_thumbnail_dedup, get_or_create_thumbnail_dedup,
@@ -131,20 +136,158 @@ async fn cancel_job_handler(AxumPath(job_id): AxumPath<String>) -> impl IntoResp
     Json(json!({ "ok": ok, "jobId": job_id }))
 }
 
+fn reset_archive_runtime_caches() {
+    invalidate_cloud_scan_cache();
+    reset_search_memory_cache();
+    reset_exif_memory_cache();
+    cache_db::reset_cache_handles();
+    reset_sync_state_handles();
+    clear_recent_sync_jobs();
+    clear_recent_publish_jobs();
+}
+
 async fn get_config_handler() -> impl IntoResponse {
-    let config = load_config();
+    let config = load_config_with_writability();
     let sandbox = get_sandbox_status();
-    Json(json!({ "config": config, "sandbox": sandbox }))
+    let archives = list_archives_overview();
+    Json(json!({ "config": config, "sandbox": sandbox, "archives": archives }))
 }
 
 async fn put_config_handler(Json(patch): Json<AppConfigPatch>) -> Response {
+    let prev_root = load_config().local_root;
+    let switching_root = patch
+        .local_root
+        .as_deref()
+        .map(|p| p.trim() != prev_root.trim())
+        .unwrap_or(false);
     match save_config(patch) {
         Ok(config) => {
-            invalidate_cloud_scan_cache();
+            if switching_root {
+                reset_archive_runtime_caches();
+            } else {
+                invalidate_cloud_scan_cache();
+            }
             notify_config_reloaded();
-            emit_library_changed("config_updated", None);
-            Json(json!({ "config": config })).into_response()
+            emit_library_changed(
+                if switching_root {
+                    "archive_switched"
+                } else {
+                    "config_updated"
+                },
+                None,
+            );
+            let archives = list_archives_overview();
+            Json(json!({ "config": config, "archives": archives })).into_response()
         }
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn list_archives_handler() -> impl IntoResponse {
+    Json(list_archives_overview())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectArchiveBody {
+    path: String,
+}
+
+async fn inspect_archive_handler(Json(body): Json<InspectArchiveBody>) -> Response {
+    match inspect_archive_folder(&body.path) {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn open_archive_handler(Json(req): Json<OpenArchiveRequest>) -> Response {
+    let has_running_job = global_event_hub()
+        .active_job_snapshots()
+        .iter()
+        .any(|j| j.status == "running");
+    if has_running_job {
+        return err_json(
+            StatusCode::CONFLICT,
+            "Cannot switch archive while a background job is running. Wait for or cancel active jobs first.",
+        );
+    }
+    match open_archive(req) {
+        Ok((config, archives)) => {
+            reset_archive_runtime_caches();
+            notify_config_reloaded();
+            emit_library_changed("archive_switched", None);
+            let sandbox = get_sandbox_status();
+            Json(json!({
+                "config": config,
+                "archives": archives,
+                "sandbox": sandbox
+            }))
+            .into_response()
+        }
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchivePrefsBody {
+    auto_open_last_archive: bool,
+}
+
+async fn update_archive_prefs_handler(Json(body): Json<ArchivePrefsBody>) -> Response {
+    match update_archive_preferences(body.auto_open_last_archive) {
+        Ok(overview) => Json(overview).into_response(),
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PinArchiveBody {
+    pinned: bool,
+}
+
+async fn pin_archive_handler(
+    AxumPath(archive_id): AxumPath<String>,
+    Json(body): Json<PinArchiveBody>,
+) -> Response {
+    let decoded = decode_param(&archive_id);
+    match update_recent_archive(&decoded, Some(body.pinned), false) {
+        Ok(overview) => Json(overview).into_response(),
+        Err(err) => err_json(StatusCode::NOT_FOUND, err.to_string()),
+    }
+}
+
+async fn remove_recent_archive_handler(AxumPath(archive_id): AxumPath<String>) -> Response {
+    let decoded = decode_param(&archive_id);
+    match update_recent_archive(&decoded, None, true) {
+        Ok(overview) => Json(overview).into_response(),
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct FsBrowseQuery {
+    path: Option<String>,
+}
+
+async fn fs_browse_handler(Query(query): Query<FsBrowseQuery>) -> Response {
+    match browse_directories(query.path.as_deref()) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FsMkdirBody {
+    parent_path: String,
+    name: String,
+}
+
+async fn fs_mkdir_handler(Json(body): Json<FsMkdirBody>) -> Response {
+    match create_directory(&body.parent_path, &body.name) {
+        Ok(path) => Json(json!({ "path": path.to_string_lossy() })).into_response(),
         Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
@@ -180,7 +323,8 @@ async fn sandbox_init_handler() -> Response {
             invalidate_cloud_scan_cache();
             notify_config_reloaded();
             emit_library_changed("sandbox_initialized", None);
-            Json(json!({ "config": config, "status": status })).into_response()
+            let archives = list_archives_overview();
+            Json(json!({ "config": config, "status": status, "archives": archives })).into_response()
         }
         Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -1460,6 +1604,16 @@ pub fn build_router() -> Router {
         .route("/api/health", get(health))
         .route("/api/jobs/{jobId}/cancel", post(cancel_job_handler))
         .route("/api/config", get(get_config_handler).put(put_config_handler))
+        .route("/api/archives", get(list_archives_handler))
+        .route("/api/archives/inspect", post(inspect_archive_handler))
+        .route("/api/archives/open", post(open_archive_handler))
+        .route("/api/archives/preferences", put(update_archive_prefs_handler))
+        .route(
+            "/api/archives/{archiveId}",
+            put(pin_archive_handler).delete(remove_recent_archive_handler),
+        )
+        .route("/api/fs/browse", get(fs_browse_handler))
+        .route("/api/fs/mkdir", post(fs_mkdir_handler))
         .route("/api/editors/detect", get(detect_editors_handler))
         .route("/api/cloud/test", post(cloud_test_handler))
         .route("/api/cloud/rclone-remotes", get(rclone_remotes_handler))

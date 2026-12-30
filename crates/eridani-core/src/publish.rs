@@ -74,9 +74,14 @@ pub fn load_publish_state() -> PublishStateMap {
 }
 
 pub fn save_publish_state(state: &PublishStateMap) -> Result<()> {
-    std::fs::create_dir_all(get_eridani_home())?;
+    let path = get_publish_state_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    } else {
+        std::fs::create_dir_all(get_eridani_home())?;
+    }
     let json = serde_json::to_string_pretty(state)? + "\n";
-    std::fs::write(get_publish_state_path(), json)?;
+    std::fs::write(path, json)?;
     Ok(())
 }
 

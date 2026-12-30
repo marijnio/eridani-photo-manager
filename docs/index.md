@@ -4,7 +4,7 @@ layout: home
 hero:
   name: Eridani
   text: Your folders are the archive.
-  tagline: A folder-first tiered photo archive, RAW culling desk, cloud sync engine, and publishing control plane — no lock-in, no monolithic catalog.
+  tagline: A folder-first multi-archive manager, RAW culling desk, cloud sync engine, and publishing control plane — no lock-in, no monolithic catalog.
   image:
     src: /logo.svg
     alt: Eridani Photo Manager aperture emblem
@@ -20,6 +20,8 @@ hero:
       link: https://github.com/marijnio/eridani-photo-manager
 
 features:
+  - title: Multi-Archive & Portable Config
+    details: Switch between multiple archives from the startup Launcher or sidebar. Portable settings live in <archive>/.eridani/archive.json so they travel across devices, while secrets and caches stay local.
   - title: Flexible Folder Structures
     details: Keep your existing 1–6 level folder layout above each album. Role-based subfolder rules classify Raw, Exports, and Ignored folders inside albums cleanly.
   - title: Checksum-Verified Offload

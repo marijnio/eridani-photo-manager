@@ -45,11 +45,18 @@ async fn send_raw(app: &axum::Router, uri: &str) -> (StatusCode, Option<String>,
     (status, ct, bytes)
 }
 
+fn test_env_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[tokio::test]
 async fn end_to_end_phase1_and_phase2_workflows() {
+    let _env_guard = test_env_lock().lock().await;
     let tmp = tempfile::TempDir::new().unwrap();
     let prev = std::env::var("ERIDANI_HOME").ok();
     std::env::set_var("ERIDANI_HOME", tmp.path());
+    eridani_core::config::mark_session_archive_confirmed(false);
 
     let app = eridani_server::build_router();
 
@@ -2003,6 +2010,211 @@ elif cmd == "copy":
         assert_eq!(scan2["groups"][0]["photos"][0]["alreadyImported"], true);
     }
 
+    if let Some(p) = prev {
+        std::env::set_var("ERIDANI_HOME", p);
+    } else {
+        std::env::remove_var("ERIDANI_HOME");
+    }
+}
+
+#[tokio::test]
+async fn multi_archive_lifecycle_and_isolation() {
+    let _env_guard = test_env_lock().lock().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let parent = tmp.path().join("libraries");
+    let arch1 = parent.join("PersonalArchive");
+    let arch2 = parent.join("ClientArchive");
+    std::fs::create_dir_all(arch1.join("2026")).unwrap();
+    std::fs::create_dir_all(arch2.join("Clients")).unwrap();
+    std::fs::create_dir_all(arch2.join("Studio")).unwrap();
+
+    let prev = std::env::var("ERIDANI_HOME").ok();
+    std::env::set_var("ERIDANI_HOME", &home);
+    eridani_core::config::mark_session_archive_confirmed(false);
+
+    let app = eridani_server::build_router();
+
+    // 1. Fresh home prompts on startup
+    let (st, overview) = send_json(&app, Method::GET, "/api/archives", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(overview["shouldPromptOnStartup"], true);
+    assert!(overview["recentArchives"].as_array().unwrap().is_empty());
+
+    // 2. Inspect both archives
+    let (st, insp1) = send_json(
+        &app,
+        Method::POST,
+        "/api/archives/inspect",
+        Some(json!({ "path": arch1.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(insp1["hasArchiveConfig"], false);
+    assert_eq!(insp1["suggestedSingleRoot"], true);
+
+    let (st, insp2) = send_json(
+        &app,
+        Method::POST,
+        "/api/archives/inspect",
+        Some(json!({ "path": arch2.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(insp2["hasArchiveConfig"], false);
+    assert_eq!(insp2["suggestedSingleRoot"], false);
+
+    // 3. Open Archive 1, save portable + secret config, and create an album
+    let (st, open1) = send_json(
+        &app,
+        Method::POST,
+        "/api/archives/open",
+        Some(json!({
+            "path": arch1.to_string_lossy(),
+            "name": "Personal Photos",
+            "roots": insp1["suggestedRoots"],
+            "createIfMissing": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(open1["config"]["archiveName"], "Personal Photos");
+    assert_eq!(open1["archives"]["shouldPromptOnStartup"], false);
+    let arch1_id = open1["config"]["archiveId"].as_str().unwrap().to_string();
+
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(json!({
+            "publishProfiles": [{
+                "id": "immich-pers",
+                "name": "Personal Immich",
+                "kind": "immich",
+                "localPath": "",
+                "sshHost": "",
+                "sshPort": 22,
+                "sshUser": "",
+                "sshKeyPath": "",
+                "remotePath": "",
+                "immichUrl": "https://immich.personal.test",
+                "immichApiKey": "arch1-secret-token",
+                "immichAlbumNameTemplate": "{title}",
+                "maxEdgePx": 2048,
+                "jpegQuality": 85,
+                "defaultSelectionMode": "all_non_rejected",
+                "defaultMinRating": 3,
+                "includedRootIds": [],
+                "sourceMode": "auto",
+                "preferredExportSubfolder": ""
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let arch1_file = std::fs::read_to_string(arch1.join(".eridani/archive.json")).unwrap();
+    assert!(!arch1_file.contains("arch1-secret-token"));
+    assert!(arch1_file.contains("immich.personal.test"));
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/albums",
+        Some(json!({
+            "rootId": "default",
+            "relativePath": "2026/20260501 Alps Trip"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Open Archive 2 and verify complete isolation from Archive 1
+    let (st, open2) = send_json(
+        &app,
+        Method::POST,
+        "/api/archives/open",
+        Some(json!({
+            "path": arch2.to_string_lossy(),
+            "name": "Client Shoots",
+            "roots": insp2["suggestedRoots"],
+            "createIfMissing": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(open2["config"]["archiveName"], "Client Shoots");
+    assert_ne!(open2["config"]["archiveId"], arch1_id);
+    assert_eq!(open2["archives"]["recentArchives"].as_array().unwrap().len(), 2);
+
+    let (st, albs2) = send_json(&app, Method::GET, "/api/albums", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(albs2["albums"].as_array().unwrap().len(), 0);
+
+    let (st, search2) = send_json(&app, Method::GET, "/api/search?q=Alps", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(search2["totalMatched"], 0);
+
+    // 5. Browse directories detects hasArchiveConfig on both archives
+    let (st, browse) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/fs/browse?path={}", urlencoding::encode(&parent.to_string_lossy())),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let entries = browse["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| e["hasArchiveConfig"] == true));
+
+    // 6. Toggle startup preference
+    let (st, prefs) = send_json(
+        &app,
+        Method::PUT,
+        "/api/archives/preferences",
+        Some(json!({ "autoOpenLastArchive": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prefs["autoOpenLastArchive"], true);
+
+    // 7. Pin Archive 1 and confirm pin order
+    let (st, pinned) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/archives/{}", urlencoding::encode(&arch1_id)),
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pinned["recentArchives"][0]["archiveId"], arch1_id);
+    assert_eq!(pinned["recentArchives"][0]["pinned"], true);
+
+    // 8. Launch Sandbox and confirm Archive 1's state & secret stay completely untouched
+    let (st, _) = send_json(&app, Method::POST, "/api/sandbox/init", None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, back1) = send_json(
+        &app,
+        Method::POST,
+        "/api/archives/open",
+        Some(json!({ "path": arch1.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(back1["config"]["archiveId"], arch1_id);
+    assert_eq!(back1["config"]["sandboxActive"], false);
+    assert_eq!(
+        back1["config"]["publishProfiles"][0]["immichApiKey"],
+        "arch1-secret-token"
+    );
+
+    let (st, albs1_after) = send_json(&app, Method::GET, "/api/albums", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(albs1_after["albums"].as_array().unwrap().len(), 1);
+    assert_eq!(albs1_after["albums"][0]["id"], "2026/20260501 Alps Trip");
+
+    eridani_core::config::mark_session_archive_confirmed(false);
     if let Some(p) = prev {
         std::env::set_var("ERIDANI_HOME", p);
     } else {

@@ -21,7 +21,8 @@ pub fn notify_config_reloaded() {
 fn should_ignore_path(path: &Path) -> bool {
     for comp in path.components() {
         let name = comp.as_os_str().to_string_lossy();
-        if name == "@eaDir"
+        if name == ".eridani"
+            || name == "@eaDir"
             || name == ".DS_Store"
             || name == "Thumbs.db"
             || name == "desktop.ini"

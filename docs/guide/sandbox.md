@@ -17,11 +17,15 @@ While active, Eridani displays a **Sandbox Mode** badge next to the page title a
 
 You can launch it either from the UI or from the terminal:
 
-- **From the UI:** On first launch (or anytime in **Settings → Safe Local Sandbox**), click **Launch Safe Local Sandbox**.
+- **From the UI:** In the startup **Archive Launcher** (or anytime in **Settings → Safe Local Sandbox**), click **Launch Safe Local Sandbox**.
 - **From the CLI:**
   ```bash
   ./target/release/eridani-server --sandbox --open
   ```
+
+::: tip Completely isolated from real archives
+The sandbox uses its own archive ID (`sandbox`) with state and caches stored strictly under `~/.eridani/archives/sandbox/`. Launching or resetting the sandbox never touches your recent archive list, sync baselines, or publish state.
+:::
 
 ## A 5-Minute Guided Tour
 
@@ -37,11 +41,11 @@ Try these five actions in order to see the entire Eridani workflow:
 
 When you are ready to work with real photos:
 
-1. Open **Settings → Local Workspace**.
-2. Replace **Local Archive Root Path** with your real folder (editing the path automatically turns off `sandboxActive`).
-3. Configure your real **Library Roots**, **Cloud Storage Destination**, and **RAW Editor**.
-4. Click **Save Settings**, then press **Rescan** in the top bar.
+1. Open the **Archive Switcher** dropdown in the top-left sidebar (or click **Settings → Switch Archive…**) to open the **Archive Launcher**.
+2. Pick your real photo folder (or click **Browse…** to select/create one). Eridani suggests Single-Root or Multi-Root automatically and initializes `<archive>/.eridani/archive.json`.
+3. Configure your real **Cloud Storage Destination** and **RAW Editor** in **Settings**.
+4. Click **Save Settings**.
 
 ::: tip Safe cleanup
-After switching to your real archive, you can safely delete `~/.eridani/sandbox` anytime to free up the sample files.
+After switching to your real archive, you can safely delete `~/.eridani/sandbox` and `~/.eridani/archives/sandbox` anytime to free up the sample files.
 :::

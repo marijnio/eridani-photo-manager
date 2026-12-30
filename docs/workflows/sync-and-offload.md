@@ -31,7 +31,7 @@ Choose local, cloud, or merged sidecar state per item before syncing.
 When an album is **Synced**, click **Verify & Offload** to free up local SSD space. Eridani enforces four safety checks in order:
 
 1. **Checksum verification:** Runs `rsync --checksum` or `rclone check` to confirm zero differences between local and cold storage.
-2. **Offline proxy warming:** Ensures the album's WebP cover thumbnail and photo-level offline proxies (with preserved EXIF/XMP) are saved in `~/.eridani/cache/eridani-cache.redb`.
+2. **Offline proxy warming:** Ensures the album's WebP cover thumbnail and photo-level offline proxies (with preserved EXIF/XMP) are saved in `~/.eridani/archives/<archive-id>/cache/eridani-cache.redb`.
 3. **Export exclusion guard:** If **Exclude Export Subfolders from Cloud Sync** is enabled and local files remain inside an export subfolder, offload is **refused** so unbacked-up exports are never deleted.
 4. **Child-album protection:** Eridani deletes only the album's verified owned files and prunes empty owned subdirectories bottom-up with `remove_dir` (never `remove_dir_all`). Separate child albums inside the same folder remain completely untouched.
 
@@ -43,7 +43,7 @@ Open the **Storage** tab to monitor:
 
 - Local SSD footprint per library root
 - Cold master archive totals
-- Local cache size (`~/.eridani/cache`)
+- Local cache size (`~/.eridani/archives/<archive-id>/cache`)
 
 Filter safely reclaimable **Synced** albums by size or age and run checksum-verified batch offloads in one click while keeping offline previews intact.
 

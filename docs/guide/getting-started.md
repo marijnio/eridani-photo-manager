@@ -77,7 +77,7 @@ npm run build
 ./target/release/eridani-server --open
 ```
 
-By default, the server listens on `http://127.0.0.1:3847` and `--open` launches it automatically in your default browser. See [CLI Flags, Config & Cache](/reference/cli-and-config) for `--host`, `--port`, and `--sandbox`.
+By default, the server listens on `http://127.0.0.1:3847` and `--open` launches it automatically in your default browser. See [CLI Flags, Config & Cache](/reference/cli-and-config) for `--host`, `--port`, `--archive`, and `--sandbox`.
 
 ### Option 2: Development Mode
 
@@ -91,7 +91,7 @@ Open **http://127.0.0.1:5173** in your browser.
 
 ### Option 3: Native Desktop App (Tauri v2)
 
-Eridani includes an optional Tauri v2 desktop wrapper (`apps/desktop/src-tauri`) with an embedded `eridani-server`, system tray icon (**Open / Rescan / Quit**), and native OS folder/file pickers in **Settings**.
+Eridani includes an optional Tauri v2 desktop wrapper (`apps/desktop/src-tauri`) with an embedded `eridani-server`, system tray icon (**Open / Rescan / Quit**), and native OS folder/file pickers in **Settings** and the **Archive Launcher**.
 
 ```bash
 # On Linux, install WebKit/GTK build dependencies first:
@@ -104,12 +104,21 @@ npm run desktop:check
 cd apps/desktop/src-tauri && cargo tauri build
 ```
 
+## Choosing & Switching Archives
+
+On startup, Eridani opens the **Archive Launcher** so you can manage more than one archive without overwriting global settings:
+
+- **Open an existing archive:** Pick any folder containing `.eridani/archive.json` (via the native OS picker in Tauri, the built-in Folder Browser in Web mode, or a direct path) and Eridani loads its portable settings automatically — even on a new device.
+- **Initialize a new folder:** Pick any photo folder without `.eridani/archive.json`; Eridani inspects top-level subfolders to suggest **Single-Root** or **Multi-Root** mode and saves portable settings cleanly inside `<archive>/.eridani/archive.json`.
+- **Switch anytime:** Use the **Archive Switcher** dropdown directly below the Eridani logo in the sidebar (or **Settings → Switch Archive…**) to jump between pinned/recent archives or open a new folder.
+- **Optional auto-open:** Check **Automatically open my last archive on startup** in the Archive Launcher (or **Settings → Local Workspace**) to skip the launcher when your last folder is mounted. You can also bypass the launcher for a single session with `--archive <PATH>`.
+
 ## Five-Step First-Launch Checklist
 
 Follow this order the first time you open Eridani to keep setup calm and predictable:
 
-1. **Test in Sandbox first** — Click **Launch Safe Local Sandbox** (or start with `--sandbox`) so you can click around sample albums without touching real photos. See [Safe Local Sandbox](/guide/sandbox).
-2. **Point at your Local Workspace & Folder Rules** — Open **Settings → Local Workspace**, choose Multi-Root or Single-Root, and verify your subfolder rules match how you organize `Raw/` and `Exports/`. See [Folder Layouts & Multi-Exports](/setup/folder-structure).
+1. **Test in Sandbox first** — Click **Launch Safe Local Sandbox** in the Archive Launcher (or start with `--sandbox`) so you can click around sample albums without touching real photos or other archives. See [Safe Local Sandbox](/guide/sandbox).
+2. **Pick or initialize your Archive Folder** — Use the **Archive Launcher** (or **Settings → Switch Archive…**) to open your photo folder, choose Multi-Root or Single-Root, and verify your subfolder rules match how you organize `Raw/` and `Exports/`. See [Folder Layouts & Multi-Exports](/setup/folder-structure).
 3. **Connect Cloud / Cold Storage** — Choose Sync Folder, External Drive, SSH + `rsync`, or `rclone`, then click **Test Cloud Connection**. See [Cloud & Cold Storage](/setup/cloud-storage).
 4. **Detect your RAW Editor** — Click **Detect Installed** in **Settings → RAW Editor & Sidecars** and enable `.xmp` sidecar files in your editor. See [RAW Editors & Sidecars](/setup/raw-editors).
 5. **Add a Publish Profile (Optional)** — Configure a local folder, remote SSH gallery, or Immich API target under **Settings → Publish Profiles**. See [Publish Profiles & Immich](/setup/publish-profiles).

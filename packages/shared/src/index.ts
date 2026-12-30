@@ -121,7 +121,74 @@ export interface RcloneRemotesResponse {
   error?: string;
 }
 
+export interface RecentArchiveSummary {
+  archiveId: string;
+  path: string;
+  name: string;
+  lastOpenedAt: string;
+  pinned: boolean;
+  exists: boolean;
+  hasArchiveConfig: boolean;
+  isActive: boolean;
+  isSandbox: boolean;
+}
+
+export interface ArchivesOverview {
+  activeArchive: RecentArchiveSummary | null;
+  recentArchives: RecentArchiveSummary[];
+  autoOpenLastArchive: boolean;
+  shouldPromptOnStartup: boolean;
+  sandbox: SandboxStatus;
+}
+
+export interface ArchiveInspectResult {
+  path: string;
+  exists: boolean;
+  isDir: boolean;
+  writable: boolean;
+  hasArchiveConfig: boolean;
+  existingArchiveId?: string;
+  existingName?: string;
+  existingRoots?: LibraryRoot[];
+  suggestedName: string;
+  suggestedSingleRoot: boolean;
+  suggestedRoots: LibraryRoot[];
+  detectedSubfolders: string[];
+}
+
+export interface OpenArchiveRequest {
+  path: string;
+  name?: string;
+  roots?: LibraryRoot[];
+  createIfMissing?: boolean;
+}
+
+export interface FsShortcut {
+  label: string;
+  path: string;
+  kind: string;
+}
+
+export interface FsBrowseEntry {
+  name: string;
+  path: string;
+  hasArchiveConfig: boolean;
+  writable: boolean;
+}
+
+export interface FsBrowseResponse {
+  currentPath: string;
+  parentPath?: string;
+  entries: FsBrowseEntry[];
+  shortcuts: FsShortcut[];
+}
+
 export interface AppConfig {
+  archiveId?: string;
+  archiveName?: string;
+  archiveConfigPath?: string;
+  archiveConfigWritable?: boolean;
+  autoOpenLastArchive?: boolean;
   localRoot: string;
   cloudMode: CloudMode;
   /** User-customizable display name for the cloud storage destination */

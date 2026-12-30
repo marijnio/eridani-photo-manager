@@ -4,15 +4,19 @@ import {
   AlbumSummary,
   AlbumSyncComparison,
   AppConfig,
+  ArchiveInspectResult,
+  ArchivesOverview,
   BatchMetadataPatch,
   BatchMetadataResult,
   BatchOffloadResult,
   CloudConnectionStatus,
   DetectedEditor,
+  FsBrowseResponse,
   IngestDevice,
   IngestRequest,
   IngestResult,
   IngestScanResult,
+  OpenArchiveRequest,
   PhotoRatingPatch,
   PublishJobResult,
   PublishOverview,
@@ -76,19 +80,62 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getConfig: () => apiJson<{ config: AppConfig; sandbox: SandboxStatus }>('/api/config'),
+  getConfig: () =>
+    apiJson<{ config: AppConfig; sandbox: SandboxStatus; archives?: ArchivesOverview }>(
+      '/api/config',
+    ),
   updateConfig: (patch: Partial<AppConfig>) =>
-    apiJson<{ config: AppConfig }>('/api/config', {
+    apiJson<{ config: AppConfig; archives?: ArchivesOverview }>('/api/config', {
       method: 'PUT',
       body: JSON.stringify(patch),
+    }),
+  listArchives: () => apiJson<ArchivesOverview>('/api/archives'),
+  inspectArchive: (path: string) =>
+    apiJson<ArchiveInspectResult>('/api/archives/inspect', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  openArchive: (payload: OpenArchiveRequest) =>
+    apiJson<{ config: AppConfig; archives: ArchivesOverview; sandbox: SandboxStatus }>(
+      '/api/archives/open',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  updateArchivePrefs: (patch: { autoOpenLastArchive: boolean }) =>
+    apiJson<ArchivesOverview>('/api/archives/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  pinArchive: (archiveId: string, pinned: boolean) =>
+    apiJson<ArchivesOverview>(`/api/archives/${encodeURIComponent(archiveId)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ pinned }),
+    }),
+  removeRecentArchive: (archiveId: string) =>
+    apiJson<ArchivesOverview>(`/api/archives/${encodeURIComponent(archiveId)}`, {
+      method: 'DELETE',
+    }),
+  browseDirectories: (path?: string) =>
+    apiJson<FsBrowseResponse>(
+      path && path.trim() ? `/api/fs/browse?path=${encodeURIComponent(path.trim())}` : '/api/fs/browse',
+    ),
+  createDirectory: (parentPath: string, name: string) =>
+    apiJson<{ path: string }>('/api/fs/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ parentPath, name }),
     }),
   testCloud: () => apiJson<CloudConnectionStatus>('/api/cloud/test', { method: 'POST' }),
   listRcloneRemotes: () => apiJson<RcloneRemotesResponse>('/api/cloud/rclone-remotes'),
   detectEditors: () => apiJson<{ editors: DetectedEditor[] }>('/api/editors/detect'),
   initSandbox: () =>
-    apiJson<{ config: AppConfig; status: SandboxStatus }>('/api/sandbox/init', {
-      method: 'POST',
-    }),
+    apiJson<{ config: AppConfig; status: SandboxStatus; archives?: ArchivesOverview }>(
+      '/api/sandbox/init',
+      {
+        method: 'POST',
+      },
+    ),
 
   listAlbums: (forceRefresh = false) =>
     apiJson<{ albums: AlbumSummary[]; cloudReachable: boolean; cloudError?: string }>(

@@ -489,6 +489,9 @@ mod tests {
 
     #[tokio::test]
     async fn rebuilds_queries_and_reindexes_single_album() {
+        let _env_guard = crate::config::tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("ERIDANI_HOME");
         std::env::set_var("ERIDANI_HOME", tmp.path().join("home"));

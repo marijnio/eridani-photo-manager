@@ -11,7 +11,7 @@ Most photographers want recent shoots fast on their laptop SSD without keeping t
 - **Verify & Offload** removes an album's files from your local SSD *only after* `rsync --checksum` or `rclone check` confirms an identical copy exists in your archive.
 - **Pull Back Locally** restores any *Cloud only* album whenever you want to revisit or re-edit it.
 
-Even after offloading, Eridani keeps lightweight offline cover thumbnails and photo proxies cached in `~/.eridani/cache/eridani-cache.redb`, so your entire archive stays browsable and searchable.
+Even after offloading, Eridani keeps lightweight offline cover thumbnails and photo proxies cached in `~/.eridani/archives/<archive-id>/cache/eridani-cache.redb`, so your entire archive stays browsable and searchable.
 
 ## 2. Master Archive vs. Derived Published Galleries
 
@@ -48,4 +48,5 @@ Unmatched export files (such as stitched panoramas or composites that have no ma
 Eridani does **not** lock your library inside a proprietary database:
 
 - All albums, photo metadata, ratings, flags, keywords, and edits live on disk as real folders and standard sidecar files.
-- Everything inside `~/.eridani/cache/` (WebP thumbnails, EXIF summaries, offline proxies, and the cross-album search index) is purely a performance cache — you can delete it at any time and Eridani rebuilds it automatically from your folders.
+- Lightweight portable archive settings (roots, folder rules, ingest templates, and non-secret cloud/publish definitions) live in `<archive>/.eridani/archive.json`, so an archive keeps its setup when moved across devices.
+- Everything inside `~/.eridani/archives/<archive-id>/cache/` (WebP thumbnails, EXIF summaries, offline proxies, and the cross-album search index) is purely a performance cache — you can delete it at any time and Eridani rebuilds it automatically from your folders.

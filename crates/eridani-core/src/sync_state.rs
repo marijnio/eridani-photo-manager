@@ -229,6 +229,9 @@ mod tests {
 
     #[test]
     fn isolates_baselines_by_cloud_endpoint_and_updates_incrementally() {
+        let _env_guard = crate::config::tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let prev = std::env::var("ERIDANI_HOME").ok();
         std::env::set_var("ERIDANI_HOME", tmp.path());

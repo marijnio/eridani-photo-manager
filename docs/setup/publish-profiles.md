@@ -55,7 +55,7 @@ Publishes directly to an [Immich](https://immich.app/) server over HTTP with aut
 
 ## Incremental Stale Detection & Pruning
 
-Eridani records a deterministic fingerprint for every published photo in `~/.eridani/publish-state.json`. On the **Publish** tab:
+Eridani records a deterministic fingerprint for every published photo in `~/.eridani/archives/<archive-id>/publish-state.json`. Portable profile definitions (target kind, resize edge, JPEG quality, filters, remote URLs/hosts) are saved in `<archive>/.eridani/archive.json`, while API keys, SSH key paths, and local publish folder paths stay machine-local in `~/.eridani/archives/<archive-id>/local-overrides.json`. On the **Publish** tab:
 
 - Changing a photo's rating, edit sidecar, or matched export marks only that album as **Stale**.
 - Re-publishing re-renders **only changed photos** in parallel and skips unchanged ones.

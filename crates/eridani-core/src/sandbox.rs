@@ -1,18 +1,24 @@
+use crate::cache_db::reset_cache_handles;
 use crate::config::{
-    get_compare_staging_dir, get_publish_staging_dir, get_publish_state_path, get_sandbox_root,
-    get_sync_state_db_path, load_config, save_config,
+    get_archive_state_dir, get_sandbox_root, load_config, load_global_config,
+    mark_session_archive_confirmed, save_archive_config_file, save_archive_overrides,
+    save_global_config, SANDBOX_ARCHIVE_ID,
 };
 use crate::exif::reset_exif_memory_cache;
 use crate::models::{
-    AppConfig, AppConfigPatch, CloudMode, EditorConfig, EditorKind, FileEntryMeta, LibraryRoot,
-    PublishProfile, PublishRulePatch, PublishSelectionMode, PublishTargetKind, SandboxStatus,
-    SyncBaselineFile,
+    AppConfig, ArchiveConfigFile, ArchiveLocalOverrides, CloudMode, EditorConfig, EditorKind,
+    FileEntryMeta, FolderRulesConfig, LibraryRoot, PortableCloudConfig, PortablePublishProfile,
+    PublishProfileLocalOverride, PublishRulePatch, PublishSelectionMode, PublishTargetKind,
+    SandboxStatus, SyncBaselineFile,
 };
 use crate::publish::{clear_recent_publish_jobs, publish_album, update_album_publish_rule};
 use crate::scanner::classify_file_kind;
+use crate::search::reset_search_memory_cache;
+use crate::sync::clear_recent_sync_jobs;
 use crate::sync_state::{reset_sync_state_handles, save_album_baseline};
 use anyhow::Result;
 use chrono::DateTime;
+use std::collections::HashMap;
 use image::codecs::jpeg::JpegEncoder;
 use image::RgbImage;
 use std::path::Path;
@@ -248,10 +254,10 @@ fn write_with_time(path: &Path, data: &[u8], iso_date: &str) -> Result<()> {
 }
 
 pub fn get_sandbox_status() -> SandboxStatus {
-    let config = load_config();
+    let global = load_global_config();
     let sandbox_root = get_sandbox_root();
     SandboxStatus {
-        active: config.sandbox_active,
+        active: global.sandbox_active,
         exists: sandbox_root.exists(),
         sandbox_root: sandbox_root.to_string_lossy().into_owned(),
     }
@@ -465,13 +471,13 @@ pub async fn initialize_sandbox() -> Result<(AppConfig, SandboxStatus)> {
         write_with_time(&sd_root.join("DCIM/100LEICA").join(format!("{}.JPG", stem)), &jpg, date)?;
     }
 
-    let _ = std::fs::remove_file(get_publish_state_path());
-    let _ = std::fs::remove_dir_all(get_publish_staging_dir());
-    let _ = std::fs::remove_file(get_sync_state_db_path());
-    let _ = std::fs::remove_dir_all(get_compare_staging_dir());
+    reset_cache_handles();
     reset_sync_state_handles();
-    clear_recent_publish_jobs();
+    reset_search_memory_cache();
     reset_exif_memory_cache();
+    clear_recent_publish_jobs();
+    clear_recent_sync_jobs();
+    let _ = std::fs::remove_dir_all(get_archive_state_dir(SANDBOX_ARCHIVE_ID));
 
     let sandbox_roots = vec![
         LibraryRoot {
@@ -510,18 +516,15 @@ pub async fn initialize_sandbox() -> Result<(AppConfig, SandboxStatus)> {
         export_command_template: None,
     };
 
-    let sandbox_profiles = vec![PublishProfile {
+    let sandbox_portable_profiles = vec![PortablePublishProfile {
         id: "sandbox-gallery".to_string(),
         name: "Sandbox Gallery".to_string(),
         kind: PublishTargetKind::FolderLocal,
-        local_path: photos_root.to_string_lossy().into_owned(),
         ssh_host: String::new(),
         ssh_port: 22,
         ssh_user: String::new(),
-        ssh_key_path: String::new(),
         remote_path: String::new(),
         immich_url: String::new(),
-        immich_api_key: String::new(),
         immich_album_name_template: "{title}".to_string(),
         max_edge_px: 2560,
         jpeg_quality: 85,
@@ -532,19 +535,53 @@ pub async fn initialize_sandbox() -> Result<(AppConfig, SandboxStatus)> {
         preferred_export_subfolder: String::new(),
     }];
 
-    let updated = save_config(AppConfigPatch {
-        local_root: Some(local_root.to_string_lossy().into_owned()),
-        cloud_mode: Some(CloudMode::Local),
-        cloud_label: Some("Sandbox Cloud".to_string()),
-        cloud_local_path: Some(cloud_root.to_string_lossy().into_owned()),
-        publish_profiles: Some(sandbox_profiles),
-        extra_device_paths: Some(vec![sd_root.to_string_lossy().into_owned()]),
-        roots: Some(sandbox_roots),
-        editor: Some(sandbox_editor),
-        ingest_folder_template: Some("{year}/{dateCompact} {title}".to_string()),
-        sandbox_active: Some(true),
-        ..Default::default()
-    })?;
+    let sandbox_archive_cfg = ArchiveConfigFile {
+        schema_version: 1,
+        archive_id: SANDBOX_ARCHIVE_ID.to_string(),
+        name: "Safe Local Sandbox".to_string(),
+        roots: sandbox_roots,
+        ingest_folder_template: "{year}/{dateCompact} {title}".to_string(),
+        ingest_raw_subfolder: String::new(),
+        folder_rules: FolderRulesConfig::default(),
+        cloud: PortableCloudConfig {
+            mode: CloudMode::Local,
+            label: "Sandbox Cloud".to_string(),
+            ssh_host: String::new(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            remote_path: String::new(),
+            rclone_remote: String::new(),
+        },
+        publish_profiles: sandbox_portable_profiles,
+    };
+    save_archive_config_file(&local_root, &sandbox_archive_cfg)?;
+
+    let mut pub_overrides = HashMap::new();
+    pub_overrides.insert(
+        "sandbox-gallery".to_string(),
+        PublishProfileLocalOverride {
+            local_path: photos_root.to_string_lossy().into_owned(),
+            ssh_key_path: String::new(),
+            immich_api_key: String::new(),
+        },
+    );
+    let sandbox_overrides = ArchiveLocalOverrides {
+        cloud_local_path: cloud_root.to_string_lossy().into_owned(),
+        cloud_ssh_key_path: String::new(),
+        cloud_rclone_bin: "rclone".to_string(),
+        publish_profiles: pub_overrides,
+    };
+    save_archive_overrides(SANDBOX_ARCHIVE_ID, &sandbox_overrides)?;
+
+    let mut global = load_global_config();
+    global.active_archive_path = Some(local_root.to_string_lossy().into_owned());
+    global.sandbox_active = true;
+    global.editor = sandbox_editor;
+    global.extra_device_paths = vec![sd_root.to_string_lossy().into_owned()];
+    save_global_config(&global)?;
+    mark_session_archive_confirmed(true);
+
+    let updated = load_config();
 
     // Seed 3-way baselines for synced, local_ahead, and conflict albums
     let collect_meta = |dir: &Path| -> Vec<FileEntryMeta> {

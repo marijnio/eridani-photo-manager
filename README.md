@@ -2,9 +2,9 @@
 
 An open-source, folder-first **tiered archive & publishing control plane** with a **cross-platform Rust backend** (macOS, Linux, Windows) and a **React darkroom UI**.
 
-No monolithic catalog database and no editor lock-in — your real folders (single-root or multi-root, any layout up to 6 levels deep) are the single source of truth across **Camera Ingest → Local SSD Working Set → Cold Master Archive → Derived Published Galleries**, with pluggable adapters for **RapidRAW**, **Darktable**, **RawTherapee**, **ART**, and custom CLI editors.
+No monolithic catalog database and no editor lock-in — manage **multiple independent photo archives** where each folder carries its own lightweight portable config (`<archive>/.eridani/archive.json`) across devices, while your real folders (single-root or multi-root, any layout up to 6 levels deep) stay the single source of truth across **Camera Ingest → Local SSD Working Set → Cold Master Archive → Derived Published Galleries**, with pluggable adapters for **RapidRAW**, **Darktable**, **RawTherapee**, **ART**, and custom CLI editors.
 
-**[📖 Read the User Manual](https://marijnio.github.io/eridani-photo-manager/)** — Step-by-step setup guides for folder structures, multi-exports, cloud storage (Sync Folder / Drive / SSH+NAS / `rclone`), RAW editors, Publish Profiles (including Immich), and troubleshooting.
+**[📖 Read the User Manual](https://marijnio.github.io/eridani-photo-manager/)** — Step-by-step setup guides for multi-archive management, folder structures, multi-exports, cloud storage (Sync Folder / Drive / SSH+NAS / `rclone`), RAW editors, Publish Profiles (including Immich), and troubleshooting.
 
 ---
 
@@ -51,7 +51,7 @@ Keep private roots excluded by default (`publishByDefault: false`) and publish s
 ![Publish Gallery](docs/screenshots/publish.png)
 
 ### Flexible Configuration: Roots, Editors, `rclone` & Publish Profiles
-Configure single-root or multi-root libraries, auto-detect installed RAW editors, connect `rsync`/SSH or `rclone` remotes, and manage named publish profiles (Local Folder, SSH, or Immich API) with live target connection testing.
+Configure single-root or multi-root libraries, auto-detect installed RAW editors, connect `rsync`/SSH or `rclone` remotes, and manage named publish profiles (Local Folder, SSH, or Immich API) with live target connection testing. Scope badges clearly separate **Saved in Archive** settings (portable inside `<archive>/.eridani/archive.json`) from **This Device Only** overrides and secrets.
 
 ![Settings and Publish Profiles](docs/screenshots/settings.png)
 
@@ -59,10 +59,11 @@ Configure single-root or multi-root libraries, auto-detect installed RAW editors
 
 ## Core Design Principles
 
-1. **Filesystem as Source of Truth:** Your folders are your albums. All caches (WebP thumbnails and EXIF summaries in `~/.eridani/cache`) are disposable and rebuildable from disk at any time.
-2. **One Logical Photo Unit:** RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, editor sidecars (`.rrdata`, `.pp3`, `.arp`), and `.xmp` metadata travel and display together.
-3. **Master Archive vs. Gallery Separation:** Keep one canonical master archive outside gallery app indexing so private shoots and heavy RAWs stay safe and duplicate-free, while independent named **Publish Profiles** maintain derived one-way mirrors on local folders, SSH targets, or Immich.
-4. **Native Performance, Safe by Default:** Built on Rust (`axum`, `tokio`, `rayon`, SIMD `fast_image_resize`, static C `libwebp`, `kamadak-exif`, and `img-parts` EXIF/ICC metadata preservation). Every `rsync` and `rclone` operation supports dry-run inspection, and offloading an album is blocked unless `rsync --checksum` or `rclone check` confirms an identical copy exists in your archive.
+1. **Filesystem as Source of Truth:** Your folders are your albums. All per-archive caches (WebP thumbnails and EXIF summaries in `~/.eridani/archives/<archive-id>/cache/`) are disposable and rebuildable from disk at any time.
+2. **Multi-Archive & Portable Across Devices:** Switch between multiple independent archives from the startup **Archive Launcher** or sidebar **Archive Switcher**. Portable archive settings (`roots`, `folderRules`, ingest templates, and non-secret cloud/publish definitions) live in `<archive>/.eridani/archive.json`, while API keys, local paths, sync baselines, and caches stay isolated per archive in `~/.eridani/archives/<archive-id>/`.
+3. **One Logical Photo Unit:** RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, editor sidecars (`.rrdata`, `.pp3`, `.arp`), and `.xmp` metadata travel and display together.
+4. **Master Archive vs. Gallery Separation:** Keep one canonical master archive outside gallery app indexing so private shoots and heavy RAWs stay safe and duplicate-free, while independent named **Publish Profiles** maintain derived one-way mirrors on local folders, SSH targets, or Immich.
+5. **Native Performance, Safe by Default:** Built on Rust (`axum`, `tokio`, `rayon`, SIMD `fast_image_resize`, static C `libwebp`, `kamadak-exif`, and `img-parts` EXIF/ICC metadata preservation). Every `rsync` and `rclone` operation supports dry-run inspection, and offloading an album is blocked unless `rsync --checksum` or `rclone check` confirms an identical copy exists in your archive.
 
 ---
 
@@ -90,10 +91,10 @@ For a standalone single-binary release (embeds the React UI inside `target/relea
 npm run build
 ./target/release/eridani-server --open
 ```
-CLI flags: `--host <ADDR>`, `--port <PORT>` (default `3847`), `--open` (auto-launch browser), `--sandbox` (seed and activate the safe local sandbox on startup), `--version`, `--help`.
+CLI flags: `--host <ADDR>`, `--port <PORT>` (default `3847`), `--archive <PATH>` (open a specific archive folder directly on startup), `--open` (auto-launch browser), `--sandbox` (seed and activate the safe local sandbox on startup), `--version`, `--help`.
 
 ### Native Desktop App (Tauri v2)
-Eridani also includes an optional **Tauri v2** native desktop wrapper (`apps/desktop/src-tauri`) for macOS, Windows, and Linux with an embedded `eridani-server` on an ephemeral localhost port, system tray icon (Open / Rescan / Quit), and native OS folder/file pickers in **Settings**:
+Eridani also includes an optional **Tauri v2** native desktop wrapper (`apps/desktop/src-tauri`) for macOS, Windows, and Linux with an embedded `eridani-server` on an ephemeral localhost port, system tray icon (Open / Rescan / Quit), and native OS folder/file pickers in **Settings** and the **Archive Launcher**:
 ```bash
 npm run build
 npm run desktop:check
@@ -102,17 +103,19 @@ cd apps/desktop/src-tauri && cargo tauri build
 ```
 *(Linux build deps: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf`.)*
 
-On first launch, you can either:
-- Click **Launch Safe Local Sandbox** to test every feature against an isolated sample local workspace, simulated cloud archive, published gallery target, and mock SD card in `~/.eridani/sandbox` with zero risk to your real files, or
-- Open **Settings** to point Eridani at your real local workspace and cloud storage destination.
+On startup, the **Archive Launcher** lets you:
+- Open or initialize any photo archive folder (saving portable settings in `<archive>/.eridani/archive.json` so you can manage the same archive across multiple devices),
+- Switch between pinned/recent archives (or enable **Automatically open my last archive on startup**), or
+- Click **Launch Safe Local Sandbox** to test every feature against an isolated sample archive inside `~/.eridani/sandbox` with zero risk to your real files or other archives.
 
 ---
 
 ## Key Features & Optimizations
 
+- **Multi-Archive Management & Portable Settings:** Manage multiple independent photo archives from the startup **Archive Launcher** or sidebar **Archive Switcher** (with `--archive <PATH>` CLI support). Portable archive definitions travel in `<archive>/.eridani/archive.json` while API keys, local paths, sync baselines, and caches stay isolated per archive in `~/.eridani/archives/<archive-id>/`.
 - **Singleflight Cloud Scan Cache:** Coalesces concurrent SSH `rsync --list-only` and `rclone lsjson` requests (30s TTL, auto-invalidated on mutations and manual Rescan) and reuses one snapshot in parallel with `rayon` for Publish status — eliminating N+1 round-trips.
 - **Fast RAW Previews & Thumbnail Pipeline:** Direct TIFF/DNG IFD/SubIFD seek-based preview extraction (with linear byte-scan fallback), single-pass SIMD `fast_image_resize` for all pixel formats, bounded-concurrency singleflight WebP encoding, and HTTP `ETag` / `304 Not Modified` caching.
-- **Durable Embedded Cache (`redb`):** Crash-safe pure-Rust key-value cache in `~/.eridani/cache/eridani-cache.redb` storing EXIF summaries, persistent offline WebP cover thumbnails, photo-level offline proxies (with preserved EXIF/XMP metadata), and a rebuildable cross-album search index.
+- **Durable Embedded Cache (`redb`):** Crash-safe pure-Rust key-value cache in `~/.eridani/archives/<archive-id>/cache/eridani-cache.redb` storing EXIF summaries, persistent offline WebP cover thumbnails, photo-level offline proxies (with preserved EXIF/XMP metadata), and a rebuildable cross-album search index.
 - **Cross-Album Search & Disk Reclamation:** Instant faceted search (`⌘K` / **Search** tab) across filenames, keywords, titles, captions, cameras, ratings, flags, and media types; plus a **Storage** dashboard showing per-root disk usage, reclaimable synced albums, and checksum-verified batch offload.
 - **Live Filesystem & Device Watching (`notify` + SSE):** Automatically detects sidecar/photo changes and mounted SD cards over `GET /api/events` (unbuffered outside Brotli/Gzip `CompressionLayer`), with real-time progress and cancellation for sync, ingest, and publish jobs.
 - **Keyboard-First Culling, Compare, Loupe & Batch Editing:** Rate (`1`–`5`, `0` clear), Pick (`P`), Reject (`X`), toggle 100% loupe zoom & pan (`Z` / wheel / drag / `R`), compare shots side-by-side (`C`, `S` to swap, synced zoom/pan), play companion/standalone videos via HTTP `Range` streaming, edit inline keywords, and batch-update metadata across multi-selected shots in the virtualized grid.
@@ -226,3 +229,4 @@ eridani-photo-manager/
 - **Phase 5 (Done):** **Open-Source Core Generalization** — user-configurable `LibraryRoot`s (single-root or multi-root, 1–6 level folder discovery, per-root `publishByDefault`), pluggable `EditorConfig` adapters (**RapidRAW**, **Darktable**, **RawTherapee**, **ART**, **Generic**, **Custom CLI**) with auto-detection (`GET /api/editors/detect`), generalized JSON/INI/Darktable-XMP sidecar conflict diffing, customizable ingest folder templates, and removal of all legacy NAS/Synology aliases.
 - **Phase 6 (Done):** **Ecosystem Connectors** — **`rclone` Archive Backend** (`CloudMode::Rclone` for S3/B2/R2/WebDAV/Google Drive/OneDrive and native Windows sync with checksum-verified offload via `rclone check`), **Named Publish Profiles** with independent presets and root filtering, and direct **Immich API** publishing (album sync, incremental asset replacement, filter pruning, and unpublish cleanup).
 - **Phase 7 (Done):** **Tiered Archive UX & Power-User Tools** — offline photo-level WebP proxies & preserved EXIF/XMP metadata in `redb`, disk reclamation dashboard (**Storage** tab + batch checksum-verified offload), rebuildable cross-album search index (**Search** tab, `⌘K`), Lightbox side-by-side compare (`C`) & 100% loupe zoom/pan (`Z`), batch metadata/keyword editing, and video companion/standalone playback with HTTP `Range` streaming.
+- **Phase 8 (Done):** **Multi-Archive & Portable Per-Archive Configuration** — startup **Archive Launcher** (with pinned/recent archives, native/web folder browser, auto-detected root suggestions, and optional auto-open), sidebar **Archive Switcher**, `--archive <PATH>` CLI flag, portable `<archive>/.eridani/archive.json` for cross-device workflows, isolated per-archive secrets/state/caches under `~/.eridani/archives/<archive-id>/`, and automatic v1 → v2 config migration.

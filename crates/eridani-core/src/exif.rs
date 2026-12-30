@@ -209,6 +209,9 @@ mod tests {
 
     #[test]
     fn persists_exif_cache_in_redb_across_memory_reset() {
+        let _env_guard = crate::config::tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let prev = std::env::var("ERIDANI_HOME").ok();
         std::env::set_var("ERIDANI_HOME", tmp.path());

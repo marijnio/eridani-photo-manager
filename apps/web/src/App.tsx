@@ -4,9 +4,11 @@ import {
   AlbumDetail,
   AlbumSummary,
   AppConfig,
+  ArchivesOverview,
   BatchMetadataPatch,
   IngestDevice,
   LiveJobState,
+  OpenArchiveRequest,
   PhotoRatingPatch,
   PhotoUnit,
   PublishOverview,
@@ -16,6 +18,7 @@ import {
 import { api, resolveMediaUrl } from './api/client';
 import { docsUrl } from './utils/docs';
 import { ActiveTab, Sidebar } from './components/Sidebar';
+import { ArchiveLauncher } from './components/ArchiveLauncher';
 import { AlbumGrid } from './components/AlbumGrid';
 import { PhotoGrid } from './components/PhotoGrid';
 import { SearchView } from './components/SearchView';
@@ -40,6 +43,8 @@ export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('albums');
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [sandbox, setSandbox] = useState<SandboxStatus | null>(null);
+  const [archivesOverview, setArchivesOverview] = useState<ArchivesOverview | null>(null);
+  const [showArchiveLauncher, setShowArchiveLauncher] = useState(false);
   const [albums, setAlbums] = useState<AlbumSummary[]>([]);
   const [cloudReachable, setCloudReachable] = useState(false);
   const [cloudError, setCloudError] = useState<string | undefined>();
@@ -96,6 +101,9 @@ export function App() {
         ]);
         setConfig(cfgRes.config);
         setSandbox(cfgRes.sandbox);
+        if (cfgRes.archives) {
+          setArchivesOverview(cfgRes.archives);
+        }
         setAlbums(albRes.albums);
         setCloudReachable(albRes.cloudReachable);
         setCloudError(albRes.cloudError);
@@ -114,7 +122,28 @@ export function App() {
   );
 
   useEffect(() => {
-    refreshAll(false);
+    let cancelled = false;
+    (async () => {
+      try {
+        const overview = await api.listArchives();
+        if (cancelled) return;
+        setArchivesOverview(overview);
+        setSandbox(overview.sandbox);
+        if (overview.shouldPromptOnStartup) {
+          setShowArchiveLauncher(true);
+          setLoading(false);
+          return;
+        }
+      } catch {
+        // Fallback cleanly to standard startup load if archive listing fails.
+      }
+      if (!cancelled) {
+        await refreshAll(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [refreshAll]);
 
   // Global Cmd/Ctrl+K shortcut opens Search tab
@@ -175,7 +204,16 @@ export function App() {
           return;
         }
         if (ev.type === 'library_changed') {
-          scheduleRefresh(ev.albumId);
+          if (ev.reason === 'archive_switched') {
+            setActiveAlbum(null);
+            setSelectedRootId('all');
+            setSelectedYear('all');
+            setSelectedPublishProfileId(undefined);
+            setCompareTarget(null);
+            refreshAll(true);
+          } else {
+            scheduleRefresh(ev.albumId);
+          }
         } else if (ev.type === 'devices_changed') {
           setDevices(ev.devices);
         } else if (ev.type === 'job_snapshot') {
@@ -420,11 +458,34 @@ export function App() {
     [activeAlbum, notify],
   );
 
+  const handleOpenArchive = async (req: OpenArchiveRequest) => {
+    const res = await api.openArchive(req);
+    setConfig(res.config);
+    setArchivesOverview(res.archives);
+    setSandbox(res.sandbox);
+    setActiveAlbum(null);
+    setSelectedRootId('all');
+    setSelectedYear('all');
+    setSelectedPublishProfileId(undefined);
+    setCompareTarget(null);
+    setActiveTab('albums');
+    setShowArchiveLauncher(false);
+    setLoading(true);
+    await refreshAll(true);
+    notify(`Opened archive "${res.config.archiveName || res.config.localRoot}".`, 'success');
+  };
+
   const handleLaunchSandbox = async () => {
     setLaunchingSandbox(true);
     try {
-      await api.initSandbox();
+      const res = await api.initSandbox();
+      if (res.archives) setArchivesOverview(res.archives);
       setActiveAlbum(null);
+      setSelectedRootId('all');
+      setSelectedYear('all');
+      setSelectedPublishProfileId(undefined);
+      setCompareTarget(null);
+      setShowArchiveLauncher(false);
       await refreshAll(true);
       setActiveTab('albums');
       notify('Local Sandbox initialized with sample roots, multi-editor sidecars, and SD card.', 'success');
@@ -654,6 +715,16 @@ export function App() {
         cloudReachable={cloudReachable}
         cloudLabel={cloudLabel}
         config={config}
+        archivesOverview={archivesOverview}
+        onSwitchArchive={(path) => {
+          handleOpenArchive({ path }).catch((err) => {
+            notify(err instanceof Error ? err.message : 'Failed to switch archive', 'error');
+          });
+        }}
+        onOpenArchiveLauncher={() => {
+          api.listArchives().then(setArchivesOverview).catch(() => {});
+          setShowArchiveLauncher(true);
+        }}
       />
 
       <main className="main-content">
@@ -799,6 +870,10 @@ export function App() {
                 setConfig(saved);
                 await refreshAll(true);
               }}
+              onOpenArchiveLauncher={() => {
+                api.listArchives().then(setArchivesOverview).catch(() => {});
+                setShowArchiveLauncher(true);
+              }}
               onLaunchSandbox={handleLaunchSandbox}
               launchingSandbox={launchingSandbox}
               onNotify={notify}
@@ -821,6 +896,19 @@ export function App() {
             }
           }}
           onNotify={notify}
+        />
+      )}
+
+      {showArchiveLauncher && archivesOverview && (
+        <ArchiveLauncher
+          overview={archivesOverview}
+          canDismiss={Boolean(config)}
+          onClose={() => setShowArchiveLauncher(false)}
+          onOpenArchive={handleOpenArchive}
+          onLaunchSandbox={handleLaunchSandbox}
+          onOverviewChanged={setArchivesOverview}
+          onNotify={notify}
+          launchingSandbox={launchingSandbox}
         />
       )}
 

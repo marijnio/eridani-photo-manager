@@ -49,5 +49,5 @@ There are two intentional safety guards:
 
 Yes. Your photos, ratings, flags, keywords, and edits live on disk — never exclusively in Eridani's cache.
 
-- To rebuild thumbnails, EXIF summaries, or the search index: stop `eridani-server`, delete `~/.eridani/cache/`, and restart Eridani.
-- Do **not** delete `config.json`, `publish-state.json`, or `sync-state.redb` unless you intentionally want to reset configuration and sync/publish baselines.
+- To rebuild thumbnails, EXIF summaries, or the search index: stop `eridani-server`, delete `~/.eridani/archives/<archive-id>/cache/`, and restart Eridani.
+- Do **not** delete `<archive>/.eridani/archive.json`, `~/.eridani/config.json`, or an archive's `local-overrides.json`, `publish-state.json`, or `sync-state.redb` unless you intentionally want to reset configuration and sync/publish baselines.

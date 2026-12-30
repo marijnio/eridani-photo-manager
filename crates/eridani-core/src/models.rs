@@ -257,6 +257,16 @@ pub struct PublishTargetTestResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    #[serde(default)]
+    pub archive_id: String,
+    #[serde(default)]
+    pub archive_name: String,
+    #[serde(default)]
+    pub archive_config_path: String,
+    #[serde(default = "default_true")]
+    pub archive_config_writable: bool,
+    #[serde(default)]
+    pub auto_open_last_archive: bool,
     pub local_root: String,
     pub cloud_mode: CloudMode,
     #[serde(default = "default_cloud_label")]
@@ -322,9 +332,246 @@ fn default_ingest_folder_template() -> String {
     "{year}/{dateCompact} {title}".to_string()
 }
 
+fn default_archive_schema_version() -> u32 {
+    1
+}
+
+fn default_global_schema_version() -> u32 {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableCloudConfig {
+    #[serde(default = "default_cloud_mode")]
+    pub mode: CloudMode,
+    #[serde(default = "default_cloud_label")]
+    pub label: String,
+    #[serde(default)]
+    pub ssh_host: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    #[serde(default)]
+    pub ssh_user: String,
+    #[serde(default)]
+    pub remote_path: String,
+    #[serde(default)]
+    pub rclone_remote: String,
+}
+
+fn default_cloud_mode() -> CloudMode {
+    CloudMode::Ssh
+}
+
+impl Default for PortableCloudConfig {
+    fn default() -> Self {
+        Self {
+            mode: CloudMode::Ssh,
+            label: default_cloud_label(),
+            ssh_host: String::new(),
+            ssh_port: default_ssh_port(),
+            ssh_user: String::new(),
+            remote_path: String::new(),
+            rclone_remote: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortablePublishProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: PublishTargetKind,
+    #[serde(default)]
+    pub ssh_host: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    #[serde(default)]
+    pub ssh_user: String,
+    #[serde(default)]
+    pub remote_path: String,
+    #[serde(default)]
+    pub immich_url: String,
+    #[serde(default = "default_immich_album_template")]
+    pub immich_album_name_template: String,
+    #[serde(default = "default_max_edge")]
+    pub max_edge_px: u32,
+    #[serde(default = "default_jpeg_quality")]
+    pub jpeg_quality: u8,
+    #[serde(default = "default_publish_selection_mode")]
+    pub default_selection_mode: PublishSelectionMode,
+    #[serde(default = "default_publish_min_rating")]
+    pub default_min_rating: i32,
+    #[serde(default)]
+    pub included_root_ids: Vec<String>,
+    #[serde(default)]
+    pub source_mode: PublishSourceMode,
+    #[serde(default)]
+    pub preferred_export_subfolder: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveConfigFile {
+    #[serde(default = "default_archive_schema_version")]
+    pub schema_version: u32,
+    pub archive_id: String,
+    pub name: String,
+    pub roots: Vec<LibraryRoot>,
+    #[serde(default = "default_ingest_folder_template")]
+    pub ingest_folder_template: String,
+    #[serde(default)]
+    pub ingest_raw_subfolder: String,
+    #[serde(default)]
+    pub folder_rules: FolderRulesConfig,
+    #[serde(default)]
+    pub cloud: PortableCloudConfig,
+    #[serde(default)]
+    pub publish_profiles: Vec<PortablePublishProfile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishProfileLocalOverride {
+    #[serde(default)]
+    pub local_path: String,
+    #[serde(default)]
+    pub ssh_key_path: String,
+    #[serde(default)]
+    pub immich_api_key: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveLocalOverrides {
+    #[serde(default)]
+    pub cloud_local_path: String,
+    #[serde(default)]
+    pub cloud_ssh_key_path: String,
+    #[serde(default)]
+    pub cloud_rclone_bin: String,
+    #[serde(default)]
+    pub publish_profiles: HashMap<String, PublishProfileLocalOverride>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentArchiveEntry {
+    pub archive_id: String,
+    pub path: String,
+    pub name: String,
+    pub last_opened_at: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalMachineConfig {
+    #[serde(default = "default_global_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub auto_open_last_archive: bool,
+    #[serde(default)]
+    pub active_archive_path: Option<String>,
+    #[serde(default)]
+    pub recent_archives: Vec<RecentArchiveEntry>,
+    pub editor: EditorConfig,
+    #[serde(default)]
+    pub extra_device_paths: Vec<String>,
+    #[serde(default)]
+    pub sandbox_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentArchiveSummary {
+    pub archive_id: String,
+    pub path: String,
+    pub name: String,
+    pub last_opened_at: String,
+    pub pinned: bool,
+    pub exists: bool,
+    pub has_archive_config: bool,
+    pub is_active: bool,
+    pub is_sandbox: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivesOverview {
+    pub active_archive: Option<RecentArchiveSummary>,
+    pub recent_archives: Vec<RecentArchiveSummary>,
+    pub auto_open_last_archive: bool,
+    pub should_prompt_on_startup: bool,
+    pub sandbox: SandboxStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveInspectResult {
+    pub path: String,
+    pub exists: bool,
+    pub is_dir: bool,
+    pub writable: bool,
+    pub has_archive_config: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_archive_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_roots: Option<Vec<LibraryRoot>>,
+    pub suggested_name: String,
+    pub suggested_single_root: bool,
+    pub suggested_roots: Vec<LibraryRoot>,
+    pub detected_subfolders: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenArchiveRequest {
+    pub path: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub roots: Option<Vec<LibraryRoot>>,
+    #[serde(default)]
+    pub create_if_missing: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsShortcut {
+    pub label: String,
+    pub path: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsBrowseEntry {
+    pub name: String,
+    pub path: String,
+    pub has_archive_config: bool,
+    pub writable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsBrowseResponse {
+    pub current_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_path: Option<String>,
+    pub entries: Vec<FsBrowseEntry>,
+    pub shortcuts: Vec<FsShortcut>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfigPatch {
+    pub archive_name: Option<String>,
+    pub auto_open_last_archive: Option<bool>,
     pub local_root: Option<String>,
     pub cloud_mode: Option<CloudMode>,
     pub cloud_label: Option<String>,

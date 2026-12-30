@@ -4,10 +4,10 @@ Eridani uses a **"flexible above the album, role-based inside"** policy. You do 
 
 ## Flexible Outer Hierarchies
 
-Configure your roots in **Settings → Local Workspace**. Eridani supports both modes:
+Configure your roots in **Settings → Local Workspace** (or use **Switch Archive…** to open another archive folder). Eridani saves your **Archive Name**, **Library Roots**, **Ingest Templates**, and **Folder Rules** inside `<archive>/.eridani/archive.json` so they travel with the folder across devices. Eridani supports both modes:
 
 - **Multi-Root (Default):** Separate top-level folders such as `Library/` (`publishByDefault: true`) and `Private/` (`publishByDefault: false`), each with its own label, icon, and sidebar filter.
-- **Single-Root:** Treat your entire **Local Archive Root Path** as one unified library root.
+- **Single-Root:** Treat your entire **Archive Folder** as one unified library root.
 
 All of these folder layouts work out of the box (up to **6 folders deep**):
 

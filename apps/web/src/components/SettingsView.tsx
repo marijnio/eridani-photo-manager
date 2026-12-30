@@ -101,10 +101,19 @@ function slugifyRootId(raw: string): string {
   return s || 'root';
 }
 
+function ScopePill({ scope }: { scope: 'archive' | 'device' }) {
+  return (
+    <span className={`scope-pill ${scope === 'archive' ? 'scope-pill-archive' : 'scope-pill-device'}`}>
+      {scope === 'archive' ? 'Saved in Archive' : 'This Device Only'}
+    </span>
+  );
+}
+
 interface SettingsViewProps {
   config: AppConfig | null;
   sandbox: SandboxStatus | null;
   onConfigSaved: (next: AppConfig) => void;
+  onOpenArchiveLauncher: () => void;
   onLaunchSandbox: () => Promise<void>;
   launchingSandbox: boolean;
   onNotify: (msg: string, kind?: 'success' | 'error') => void;
@@ -114,6 +123,7 @@ export function SettingsView({
   config,
   sandbox,
   onConfigSaved,
+  onOpenArchiveLauncher,
   onLaunchSandbox,
   launchingSandbox,
   onNotify,
@@ -429,38 +439,82 @@ export function SettingsView({
     <div className="settings-grid">
       <section className="panel-card">
         <div className="card-header-row">
-          <h2>Local Workspace</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <h2 style={{ margin: 0 }}>Local Workspace</h2>
+            <ScopePill scope="archive" />
+          </div>
           <DocGuideLink path="/setup/folder-structure" label="Setup guide" />
         </div>
+
+        {form.archiveConfigWritable === false && (
+          <div className="archive-readonly-banner">
+            This archive folder is read-only. Portable archive settings (<span className="mono">.eridani/archive.json</span>)
+            cannot be modified here, though device-local settings (editor, keys, local paths) still save to{' '}
+            <span className="mono">~/.eridani/</span>.
+          </div>
+        )}
+
         <div className="field">
-          <label htmlFor="cfg-local-root">Local Archive Root Path</label>
+          <label htmlFor="cfg-archive-name">Archive Name</label>
+          <input
+            id="cfg-archive-name"
+            className="input"
+            value={form.archiveName ?? ''}
+            placeholder="My Photo Archive"
+            onChange={(e) => setForm({ ...form, archiveName: e.target.value })}
+          />
+          <span className="field-hint">
+            Stored in <span className="mono">.eridani/archive.json</span> so it follows this archive across devices.
+          </span>
+        </div>
+
+        <div className="field">
+          <label htmlFor="cfg-local-root">Archive Folder</label>
           <div style={{ display: 'flex', gap: 8 }}>
             <input
               id="cfg-local-root"
               className="input mono"
-              style={{ flex: 1 }}
+              style={{ flex: 1, opacity: 0.85 }}
               value={form.localRoot}
-              onChange={(e) => setForm({ ...form, localRoot: e.target.value, sandboxActive: false })}
+              readOnly
             />
-            {isDesktopApp() && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={async () => {
-                  const chosen = await pickNativeDirectory(form.localRoot);
-                  if (chosen) setForm({ ...form, localRoot: chosen, sandboxActive: false });
-                }}
-              >
-                <FolderOpen size={14} />
-                Browse…
-              </button>
-            )}
+            <button
+              id="btn-settings-switch-archive"
+              type="button"
+              className="btn btn-sm"
+              onClick={onOpenArchiveLauncher}
+            >
+              <FolderOpen size={14} />
+              Switch Archive…
+            </button>
           </div>
           <span className="field-hint">
-            Eridani discovers albums automatically at any depth (1–6 folders) inside your configured
-            library roots.
+            Portable config file:{' '}
+            <span className="mono">
+              {form.archiveConfigPath || `${form.localRoot}/.eridani/archive.json`}
+            </span>
           </span>
         </div>
+
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 12.5,
+            color: 'var(--text-secondary)',
+            cursor: 'pointer',
+          }}
+        >
+          <input
+            id="cfg-auto-open-last"
+            type="checkbox"
+            checked={Boolean(form.autoOpenLastArchive)}
+            onChange={(e) => setForm({ ...form, autoOpenLastArchive: e.target.checked })}
+          />
+          <span>Automatically open my last archive on startup</span>
+          <ScopePill scope="device" />
+        </label>
 
         <div className="field">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
@@ -618,8 +672,9 @@ export function SettingsView({
 
       <section className="panel-card">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <h2 style={{ margin: 0 }}>Folder Structure &amp; Subfolder Roles</h2>
+            <ScopePill scope="archive" />
             <DocGuideLink path="/setup/folder-structure#subfolder-roles-inside-albums" />
           </div>
           <button
@@ -730,8 +785,9 @@ export function SettingsView({
 
       <section className="panel-card">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <h2 style={{ margin: 0 }}>RAW Editor &amp; Sidecars</h2>
+            <ScopePill scope="device" />
             <DocGuideLink path="/setup/raw-editors" />
           </div>
           <button
@@ -892,7 +948,10 @@ export function SettingsView({
 
       <section className="panel-card">
         <div className="card-header-row">
-          <h2>Cloud Storage Destination</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <h2 style={{ margin: 0 }}>Cloud Storage Destination</h2>
+            <ScopePill scope="archive" />
+          </div>
           <DocGuideLink path="/setup/cloud-storage" label="Setup guide" />
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -991,7 +1050,10 @@ export function SettingsView({
             </div>
 
             <div className="field">
-              <label htmlFor="cfg-rclone-bin">rclone Binary Path (optional)</label>
+              <label htmlFor="cfg-rclone-bin" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span>rclone Binary Path (optional)</span>
+                <ScopePill scope="device" />
+              </label>
               <input
                 id="cfg-rclone-bin"
                 className="input mono"
@@ -1038,7 +1100,10 @@ export function SettingsView({
                 />
               </div>
               <div className="field">
-                <label htmlFor="cfg-ssh-key">SSH Private Key Path</label>
+                <label htmlFor="cfg-ssh-key" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>SSH Private Key Path</span>
+                  <ScopePill scope="device" />
+                </label>
                 <input
                   id="cfg-ssh-key"
                   className="input mono"
@@ -1061,7 +1126,10 @@ export function SettingsView({
           </>
         ) : (
           <div className="field">
-            <label htmlFor="cfg-cloud-local">Synced Folder, External Drive, or Mounted Share Path</label>
+            <label htmlFor="cfg-cloud-local" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span>Synced Folder, External Drive, or Mounted Share Path</span>
+              <ScopePill scope="device" />
+            </label>
             <div style={{ display: 'flex', gap: 8 }}>
               <input
                 id="cfg-cloud-local"
@@ -1125,8 +1193,9 @@ export function SettingsView({
             flexWrap: 'wrap',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <h2 style={{ margin: 0 }}>Publish Profiles</h2>
+            <ScopePill scope="archive" />
             <DocGuideLink path="/setup/publish-profiles" />
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -1209,7 +1278,10 @@ export function SettingsView({
 
                 {profile.kind === 'folder_local' && (
                   <div className="field">
-                    <label>Published Folder Path</label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span>Published Folder Path</span>
+                      <ScopePill scope="device" />
+                    </label>
                     <div style={{ display: 'flex', gap: 8 }}>
                       <input
                         className="input mono"
@@ -1284,7 +1356,10 @@ export function SettingsView({
                         />
                       </div>
                       <div className="field">
-                        <label>API Key</label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span>API Key</span>
+                          <ScopePill scope="device" />
+                        </label>
                         <input
                           type="password"
                           className="input mono"
@@ -1428,7 +1503,10 @@ export function SettingsView({
       </section>
 
       <section className="panel-card">
-        <h2>Custom Ingest Folders</h2>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <h2 style={{ margin: 0 }}>Custom Ingest Folders</h2>
+          <ScopePill scope="device" />
+        </div>
         <div className="field">
           <label htmlFor="cfg-extra-devices">Additional Device Paths (one per line)</label>
           <textarea
