@@ -11,7 +11,7 @@ export default defineConfig({
 
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/eridani-photo-manager/favicon.svg' }],
-    ['meta', { name: 'theme-color', content: '#0b0c0f' }],
+    ['meta', { name: 'theme-color', content: '#090b10' }],
   ],
 
   themeConfig: {

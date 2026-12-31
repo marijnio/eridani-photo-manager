@@ -8,7 +8,7 @@ hero:
   image:
     light: /logo-light.svg
     dark: /logo.svg
-    alt: Eridani Photo Manager celestial viewfinder emblem
+    alt: Eridani Photo Manager constellation monogram
   actions:
     - theme: brand
       text: Get Started
