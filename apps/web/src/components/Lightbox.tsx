@@ -2,27 +2,36 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   BookmarkPlus,
+  CalendarClock,
   ChevronLeft,
   ChevronRight,
   Columns2,
+  Crosshair,
   ExternalLink,
   FastForward,
   Film,
   Flag,
   FolderOpen,
   GalleryHorizontalEnd,
+  Grid2x2,
   HardDrive,
   Image as ImageIcon,
   Loader2,
+  Pause,
+  Pin,
+  PinOff,
+  Play,
   Plus,
   RotateCcw,
   Save,
+  Sparkles,
   Trash2,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import {
+  AfPointsResponse,
   BatchMetadataPatch,
   CollectionSummary,
   EditorCliInfo,
@@ -31,9 +40,14 @@ import {
   PhotoRatingPatch,
   PhotoUnit,
 } from '@eridani/shared';
-import { albumMediaUrl, resolveMediaUrl } from '../api/client';
+import { albumMediaUrl, api, resolveMediaUrl } from '../api/client';
 import { COLOR_LABEL_KEY_MAP, COLOR_LABELS } from '../utils/culling';
 import { formatBytes, formatShortDate, getFileManagerLabel } from '../utils/format';
+import {
+  FocusPeakingColor,
+  FocusPeakingOverlay,
+  FocusPeakingSensitivity,
+} from './FocusPeakingOverlay';
 import { Histogram } from './Histogram';
 
 function readAutoAdvance(): boolean {
@@ -89,9 +103,50 @@ interface LightboxProps {
   onSetAlbumCover?: (photo: PhotoUnit) => Promise<void>;
   onAddToCollection?: (collectionId: string, items: ExportPhotoItem[]) => Promise<void>;
   onEditedPreviewCached?: (photoId: string) => void;
+  onMovePhotoToDatedAlbum?: (photo: PhotoUnit, targetDateCompact: string) => Promise<void>;
 }
 
 type LightboxViewMode = 'edited' | 'original' | `export:${number}`;
+
+function readPeakingColor(): FocusPeakingColor {
+  try {
+    const v = window.localStorage.getItem('eridani.peaking.color');
+    if (v === 'red' || v === 'green' || v === 'cyan' || v === 'amber') return v;
+  } catch {
+    // ignore
+  }
+  return 'red';
+}
+
+function readPeakingSensitivity(): FocusPeakingSensitivity {
+  try {
+    const v = window.localStorage.getItem('eridani.peaking.sensitivity');
+    if (v === 'low' || v === 'medium' || v === 'high') return v;
+  } catch {
+    // ignore
+  }
+  return 'medium';
+}
+
+function extractAlbumDatePrefix(albumId: string): string | null {
+  const leaf = albumId.split('/').pop() ?? '';
+  const m = leaf.match(/^(\d{4})-?(\d{2})-?(\d{2})/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
+}
+
+function extractIsoDate(iso?: string): string | null {
+  if (!iso) return null;
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
+}
+
+function toLocalDatetimeInputValue(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 export function Lightbox({
   photos,
@@ -110,6 +165,7 @@ export function Lightbox({
   onSetAlbumCover,
   onAddToCollection,
   onEditedPreviewCached,
+  onMovePhotoToDatedAlbum,
 }: LightboxProps) {
   const [compareMode, setCompareMode] = useState<boolean>(() =>
     Boolean(
@@ -118,6 +174,8 @@ export function Lightbox({
         photos[initialCompareIndex],
     ),
   );
+  const [compareLayout, setCompareLayout] = useState<'2up' | '2x2'>('2up');
+  const [comparePinA, setComparePinA] = useState<boolean>(false);
   const [compareIndex, setCompareIndex] = useState<number>(() =>
     initialCompareIndex !== undefined &&
     initialCompareIndex !== index &&
@@ -127,7 +185,13 @@ export function Lightbox({
         ? index + 1
         : Math.max(0, index - 1),
   );
-  const [focusedPane, setFocusedPane] = useState<'primary' | 'secondary'>('primary');
+  const [compareIndexC, setCompareIndexC] = useState<number>(() =>
+    Math.min(photos.length - 1, index + 2),
+  );
+  const [compareIndexD, setCompareIndexD] = useState<number>(() =>
+    Math.min(photos.length - 1, index + 3),
+  );
+  const [focusedPaneSlot, setFocusedPaneSlot] = useState<0 | 1 | 2 | 3>(0);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const dragStateRef = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
@@ -136,9 +200,29 @@ export function Lightbox({
   const [newKeyword, setNewKeyword] = useState('');
   const [titleDraft, setTitleDraft] = useState('');
   const [captionDraft, setCaptionDraft] = useState('');
+  const [creatorDraft, setCreatorDraft] = useState('');
+  const [copyrightDraft, setCopyrightDraft] = useState('');
+  const [usageTermsDraft, setUsageTermsDraft] = useState('');
   const [savingMeta, setSavingMeta] = useState(false);
+  const [dateEditorOpen, setDateEditorOpen] = useState(false);
+  const [dateInput, setDateInput] = useState('');
+  const [shiftMinutes, setShiftMinutes] = useState(60);
+  const [movingDateAlbum, setMovingDateAlbum] = useState(false);
   const [autoAdvance, setAutoAdvance] = useState<boolean>(() => readAutoAdvance());
   const [showFilmstrip, setShowFilmstrip] = useState<boolean>(() => readShowFilmstrip());
+  const [focusPeaking, setFocusPeaking] = useState<boolean>(false);
+  const [peakingColor, setPeakingColor] = useState<FocusPeakingColor>(() => readPeakingColor());
+  const [peakingSensitivity, setPeakingSensitivity] = useState<FocusPeakingSensitivity>(() =>
+    readPeakingSensitivity(),
+  );
+  const [showAfOverlay, setShowAfOverlay] = useState<boolean>(false);
+  const [afCache, setAfCache] = useState<Record<string, AfPointsResponse>>({});
+  const [slideshowActive, setSlideshowActive] = useState<boolean>(false);
+  const [slideshowPaused, setSlideshowPaused] = useState<boolean>(false);
+  const [slideshowIntervalSec, setSlideshowIntervalSec] = useState<number>(3);
+  const [slideshowLoop, setSlideshowLoop] = useState<boolean>(true);
+  const [slideshowHudVisible, setSlideshowHudVisible] = useState<boolean>(true);
+  const slideshowHudTimerRef = useRef<number | null>(null);
   const [confirmTrash, setConfirmTrash] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [loadedFullUrl, setLoadedFullUrl] = useState<string | null>(null);
@@ -165,11 +249,21 @@ export function Lightbox({
     }
   }, [showFilmstrip]);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('eridani.peaking.color', peakingColor);
+      window.localStorage.setItem('eridani.peaking.sensitivity', peakingSensitivity);
+    } catch {
+      // ignore storage errors
+    }
+  }, [peakingColor, peakingSensitivity]);
+
+  const compareIndices = [index, compareIndex, compareIndexC, compareIndexD];
   const activePhotoIndex =
-    compareMode && focusedPane === 'secondary' && photos[compareIndex] ? compareIndex : index;
+    compareMode && photos[compareIndices[focusedPaneSlot]]
+      ? compareIndices[focusedPaneSlot]
+      : index;
   const photo = photos[activePhotoIndex];
-  const primaryPhoto = photos[index];
-  const secondaryPhoto = photos[compareIndex];
 
   const editorName = editorCli?.editorName || 'Editor';
   const canRenderEdits = Boolean(editorCli?.available && editorCli?.supportsHeadlessRender);
@@ -220,19 +314,146 @@ export function Lightbox({
     setShowVideo(false);
     setNewKeyword('');
     setConfirmTrash(false);
+    setDateEditorOpen(false);
   }, [photo?.id, canRenderEdits]);
 
   useEffect(() => {
     setTitleDraft(photo?.xmp?.title ?? '');
     setCaptionDraft(photo?.xmp?.caption ?? '');
-  }, [photo?.id, photo?.xmp?.title, photo?.xmp?.caption]);
+    setCreatorDraft(photo?.xmp?.creator ?? '');
+    setCopyrightDraft(photo?.xmp?.copyright ?? '');
+    setUsageTermsDraft(photo?.xmp?.usageTerms ?? '');
+    setDateInput(toLocalDatetimeInputValue(photo?.capturedAt));
+  }, [
+    photo?.id,
+    photo?.xmp?.title,
+    photo?.xmp?.caption,
+    photo?.xmp?.creator,
+    photo?.xmp?.copyright,
+    photo?.xmp?.usageTerms,
+    photo?.capturedAt,
+  ]);
+
+  // Fetch AF points lazily when Shift+A overlay is enabled (all visible compare panes or active photo)
+  useEffect(() => {
+    if (!showAfOverlay) return;
+    const targets: PhotoUnit[] = compareMode
+      ? (compareLayout === '2x2'
+          ? [photos[index], photos[compareIndex], photos[compareIndexC], photos[compareIndexD]]
+          : [photos[index], photos[compareIndex]]
+        ).filter((p): p is PhotoUnit => Boolean(p && p.location !== 'cloud'))
+      : photo && photo.location !== 'cloud'
+        ? [photo]
+        : [];
+    const missing = targets.filter((t) => !afCache[`${t.albumId}#${t.id}`]);
+    if (missing.length === 0) return;
+
+    let cancelled = false;
+    const seen = new Set<string>();
+    for (const target of missing) {
+      const key = `${target.albumId}#${target.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      api
+        .getPhotoAfPoints(target.albumId, target.id)
+        .then((res) => {
+          if (!cancelled) {
+            setAfCache((prev) => ({ ...prev, [key]: res }));
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setAfCache((prev) => ({ ...prev, [key]: { available: false, regions: [] } }));
+          }
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    showAfOverlay,
+    compareMode,
+    compareLayout,
+    index,
+    compareIndex,
+    compareIndexC,
+    compareIndexD,
+    photos,
+    photo?.albumId,
+    photo?.id,
+    photo?.location,
+    afCache,
+  ]);
 
   useEffect(() => {
-    if (compareMode && (compareIndex === index || !photos[compareIndex])) {
+    return () => {
+      if (slideshowHudTimerRef.current !== null) {
+        window.clearTimeout(slideshowHudTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Fullscreen slideshow timer
+  useEffect(() => {
+    if (!slideshowActive || slideshowPaused || photos.length <= 1) return;
+    const id = window.setInterval(() => {
+      if (index + 1 < photos.length) {
+        onChangeIndex(index + 1);
+      } else if (slideshowLoop) {
+        onChangeIndex(0);
+      } else {
+        setSlideshowPaused(true);
+      }
+    }, slideshowIntervalSec * 1000);
+    return () => window.clearInterval(id);
+  }, [slideshowActive, slideshowPaused, slideshowIntervalSec, slideshowLoop, index, photos.length, onChangeIndex]);
+
+  useEffect(() => {
+    if (!compareMode) return;
+    if (compareIndex === index || !photos[compareIndex]) {
       const next = index + 1 < photos.length ? index + 1 : Math.max(0, index - 1);
       setCompareIndex(next);
     }
-  }, [compareMode, index, compareIndex, photos.length]);
+    if (compareLayout === '2x2') {
+      if (!photos[compareIndexC]) {
+        setCompareIndexC(Math.min(photos.length - 1, index + 2));
+      }
+      if (!photos[compareIndexD]) {
+        setCompareIndexD(Math.min(photos.length - 1, index + 3));
+      }
+    }
+  }, [compareMode, compareLayout, index, compareIndex, compareIndexC, compareIndexD, photos.length]);
+
+  const setPaneSlotIndex = (slot: 0 | 1 | 2 | 3, nextIdx: number) => {
+    const clamped = Math.max(0, Math.min(photos.length - 1, nextIdx));
+    if (slot === 0) {
+      if (comparePinA) return;
+      onChangeIndex(clamped);
+    } else if (slot === 1) {
+      setCompareIndex(clamped);
+    } else if (slot === 2) {
+      setCompareIndexC(clamped);
+    } else {
+      setCompareIndexD(clamped);
+    }
+  };
+
+  const getPaneSlotIndex = (slot: 0 | 1 | 2 | 3): number => {
+    if (slot === 0) return index;
+    if (slot === 1) return compareIndex;
+    if (slot === 2) return compareIndexC;
+    return compareIndexD;
+  };
+
+  const markSlideshowActivity = () => {
+    setSlideshowHudVisible(true);
+    if (slideshowHudTimerRef.current !== null) {
+      window.clearTimeout(slideshowHudTimerRef.current);
+    }
+    slideshowHudTimerRef.current = window.setTimeout(() => {
+      setSlideshowHudVisible(false);
+    }, 2200);
+  };
 
   const resetZoom = () => {
     setZoom(1);
@@ -296,9 +517,15 @@ export function Lightbox({
 
   const swapCompare = () => {
     if (!compareMode || photos.length < 2) return;
+    if (comparePinA && focusedPaneSlot === 0) return;
+    const otherSlot: 1 | 2 | 3 = focusedPaneSlot === 0 ? 1 : focusedPaneSlot;
+    if (comparePinA) return;
     const prevPrimary = index;
-    onChangeIndex(compareIndex);
-    setCompareIndex(prevPrimary);
+    const otherIdx = getPaneSlotIndex(otherSlot);
+    onChangeIndex(otherIdx);
+    if (otherSlot === 1) setCompareIndex(prevPrimary);
+    else if (otherSlot === 2) setCompareIndexC(prevPrimary);
+    else setCompareIndexD(prevPrimary);
   };
 
   const applyCull = (targetPhoto: PhotoUnit, patch: PhotoRatingPatch) => {
@@ -397,14 +624,21 @@ export function Lightbox({
       if (isTyping) return;
 
       if (e.key === 'Escape') {
-        if (compareMode) {
+        if (slideshowActive) {
+          setSlideshowActive(false);
+          setSlideshowPaused(false);
+        } else if (compareMode) {
           setCompareMode(false);
-          setFocusedPane('primary');
+          setFocusedPaneSlot(0);
         } else if (zoom > 1.05) {
           resetZoom();
         } else {
           onClose();
         }
+      } else if (e.key === ' ' && slideshowActive) {
+        e.preventDefault();
+        setSlideshowPaused((p) => !p);
+        markSlideshowActivity();
       } else if (e.key === 'z' || e.key === 'Z') {
         e.preventDefault();
         toggleLoupe();
@@ -415,24 +649,44 @@ export function Lightbox({
         e.preventDefault();
         setCompareMode((curr) => {
           const next = !curr;
-          if (!next) setFocusedPane('primary');
+          if (!next) setFocusedPaneSlot(0);
           else if (compareIndex === index) {
             setCompareIndex(index + 1 < photos.length ? index + 1 : Math.max(0, index - 1));
           }
           return next;
         });
-      } else if ((e.key === 's' || e.key === 'S') && compareMode && photos.length >= 2) {
+      } else if (e.shiftKey && (e.key === 's' || e.key === 'S')) {
+        e.preventDefault();
+        setSlideshowActive((curr) => {
+          const next = !curr;
+          if (next) {
+            setSlideshowPaused(false);
+            setCompareMode(false);
+            resetZoom();
+            markSlideshowActivity();
+          }
+          return next;
+        });
+      } else if ((e.key === 's' || e.key === 'S') && !e.shiftKey && compareMode && photos.length >= 2) {
         e.preventDefault();
         swapCompare();
       } else if (e.key === 'ArrowLeft') {
-        if (compareMode && focusedPane === 'secondary') {
-          if (compareIndex > 0) setCompareIndex(compareIndex - 1);
+        if (compareMode && focusedPaneSlot > 0) {
+          const cur = getPaneSlotIndex(focusedPaneSlot);
+          if (cur > 0) setPaneSlotIndex(focusedPaneSlot, cur - 1);
+        } else if (compareMode && focusedPaneSlot === 0 && comparePinA) {
+          const cur = getPaneSlotIndex(1);
+          if (cur > 0) setPaneSlotIndex(1, cur - 1);
         } else if (index > 0) {
           onChangeIndex(index - 1);
         }
       } else if (e.key === 'ArrowRight') {
-        if (compareMode && focusedPane === 'secondary') {
-          if (compareIndex < photos.length - 1) setCompareIndex(compareIndex + 1);
+        if (compareMode && focusedPaneSlot > 0) {
+          const cur = getPaneSlotIndex(focusedPaneSlot);
+          if (cur < photos.length - 1) setPaneSlotIndex(focusedPaneSlot, cur + 1);
+        } else if (compareMode && focusedPaneSlot === 0 && comparePinA) {
+          const cur = getPaneSlotIndex(1);
+          if (cur < photos.length - 1) setPaneSlotIndex(1, cur + 1);
         } else if (index < photos.length - 1) {
           onChangeIndex(index + 1);
         }
@@ -450,10 +704,16 @@ export function Lightbox({
             return modes[(idxNow + 1) % modes.length];
           });
         }
-      } else if (e.key === 'a' || e.key === 'A') {
+      } else if (e.shiftKey && (e.key === 'a' || e.key === 'A')) {
+        e.preventDefault();
+        setShowAfOverlay((v) => !v);
+      } else if (!e.shiftKey && (e.key === 'a' || e.key === 'A')) {
         e.preventDefault();
         setAutoAdvance((v) => !v);
-      } else if (e.key === 'f' || e.key === 'F') {
+      } else if (e.shiftKey && (e.key === 'f' || e.key === 'F')) {
+        e.preventDefault();
+        setFocusPeaking((v) => !v);
+      } else if (!e.shiftKey && (e.key === 'f' || e.key === 'F')) {
         e.preventDefault();
         setShowFilmstrip((v) => !v);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
@@ -498,8 +758,12 @@ export function Lightbox({
   }, [
     index,
     compareIndex,
+    compareIndexC,
+    compareIndexD,
     compareMode,
-    focusedPane,
+    comparePinA,
+    focusedPaneSlot,
+    slideshowActive,
     zoom,
     photos.length,
     photo,
@@ -567,21 +831,24 @@ export function Lightbox({
     };
   }, [targetPreviewUrlPre, loadedPreviewUrl, isStandaloneVideo, showVideo]);
 
-  // Debounced adjacent prefetch ([+1, +2, -1] previews + next edited preview) at low priority.
+  // Debounced adjacent prefetch ([+1, +2, +3, -1, -2, -3] previews + next edited preview) at low priority.
   useEffect(() => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      const candidates = [index + 1, index + 2, index - 1]
+      const candidates = [index + 1, index + 2, index + 3, index - 1, index - 2, index - 3]
         .filter((i) => i >= 0 && i < photos.length)
         .map((i) => photos[i]);
 
       const queueUrl = (url: string | undefined) => {
         if (!url) return;
         if (prefetchedUrlsRef.current.has(url)) return;
-        if (prefetchedUrlsRef.current.size >= 200) {
+        if (prefetchedUrlsRef.current.size >= 240) {
           prefetchedUrlsRef.current.clear();
         }
         prefetchedUrlsRef.current.add(url);
+        const warmImg = new Image();
+        warmImg.crossOrigin = 'anonymous';
+        warmImg.src = url;
         fetch(url, { signal: controller.signal }).catch(() => {});
       };
 
@@ -761,7 +1028,10 @@ export function Lightbox({
 
   const metaDirty =
     titleDraft.trim() !== (photo.xmp?.title ?? '') ||
-    captionDraft.trim() !== (photo.xmp?.caption ?? '');
+    captionDraft.trim() !== (photo.xmp?.caption ?? '') ||
+    creatorDraft.trim() !== (photo.xmp?.creator ?? '') ||
+    copyrightDraft.trim() !== (photo.xmp?.copyright ?? '') ||
+    usageTermsDraft.trim() !== (photo.xmp?.usageTerms ?? '');
 
   const handleSaveTitleCaption = async () => {
     if (!onBatchUpdateMetadata || !canCull || !photo || !metaDirty || savingMeta) return;
@@ -771,9 +1041,63 @@ export function Lightbox({
         photoIds: [photo.id],
         title: titleDraft.trim(),
         caption: captionDraft.trim(),
+        creator: creatorDraft.trim(),
+        copyright: copyrightDraft.trim(),
+        usageTerms: usageTermsDraft.trim(),
       });
     } finally {
       setSavingMeta(false);
+    }
+  };
+
+  const handleSaveDate = async () => {
+    if (!onBatchUpdateMetadata || !canCull || !photo || !dateInput || savingMeta) return;
+    const parsed = new Date(dateInput);
+    if (Number.isNaN(parsed.getTime())) return;
+    setSavingMeta(true);
+    try {
+      await onBatchUpdateMetadata({
+        photoIds: [photo.id],
+        dateCreated: parsed.toISOString(),
+      });
+      setDateEditorOpen(false);
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const handleShiftDate = async (minutesDelta: number) => {
+    if (!onBatchUpdateMetadata || !canCull || !photo || !minutesDelta || savingMeta) return;
+    setSavingMeta(true);
+    try {
+      await onBatchUpdateMetadata({
+        photoIds: [photo.id],
+        dateShiftSeconds: Math.round(minutesDelta * 60),
+      });
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const photoIsoDate = extractIsoDate(photo.capturedAt);
+  const albumDatePrefix = extractAlbumDatePrefix(photo.albumId);
+  const hasDatedAlbumMismatch = Boolean(
+    onMovePhotoToDatedAlbum &&
+      photo.location !== 'cloud' &&
+      photoIsoDate &&
+      albumDatePrefix &&
+      photoIsoDate !== albumDatePrefix,
+  );
+
+  const handleMoveDatedAlbum = async () => {
+    if (!onMovePhotoToDatedAlbum || !photoIsoDate || !hasDatedAlbumMismatch || movingDateAlbum) {
+      return;
+    }
+    setMovingDateAlbum(true);
+    try {
+      await onMovePhotoToDatedAlbum(photo, photoIsoDate);
+    } finally {
+      setMovingDateAlbum(false);
     }
   };
 
@@ -810,9 +1134,90 @@ export function Lightbox({
     });
   };
 
+  const renderAfSvg = (targetPhoto: PhotoUnit | undefined) => {
+    if (!showAfOverlay || !targetPhoto) return null;
+    const af = afCache[`${targetPhoto.albumId}#${targetPhoto.id}`];
+    if (!af?.available || !af.regions.length) return null;
+    return (
+      <svg
+        className="af-overlay-svg"
+        viewBox="0 0 1 1"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        {af.regions.map((r, i) => {
+          const stroke = r.selected
+            ? '#38f08a'
+            : r.kind === 'face' || r.kind === 'eye'
+              ? '#facc15'
+              : '#38bdf8';
+          const cx = r.x + r.width * 0.5;
+          const cy = r.y + r.height * 0.5;
+          return (
+            <g key={i}>
+              <rect
+                x={r.x}
+                y={r.y}
+                width={Math.max(0.012, r.width)}
+                height={Math.max(0.012, r.height)}
+                fill="none"
+                stroke={stroke}
+                strokeWidth={r.selected ? 2.5 : 1.75}
+                vectorEffect="non-scaling-stroke"
+              />
+              {r.kind === 'af_point' && (
+                <>
+                  <line
+                    x1={cx - 0.012}
+                    y1={cy}
+                    x2={cx + 0.012}
+                    y2={cy}
+                    stroke={stroke}
+                    strokeWidth={1.5}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  <line
+                    x1={cx}
+                    y1={cy - 0.012}
+                    x2={cx}
+                    y2={cy + 0.012}
+                    stroke={stroke}
+                    strokeWidth={1.5}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                </>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    );
+  };
+
+  const compareSlots: Array<{ slot: 0 | 1 | 2 | 3; label: string; color: string; photoIdx: number }> =
+    compareLayout === '2x2'
+      ? [
+          { slot: 0, label: 'A', color: 'var(--accent)', photoIdx: index },
+          { slot: 1, label: 'B', color: '#5a9ee0', photoIdx: compareIndex },
+          { slot: 2, label: 'C', color: '#34d399', photoIdx: compareIndexC },
+          { slot: 3, label: 'D', color: '#f59e0b', photoIdx: compareIndexD },
+        ]
+      : [
+          { slot: 0, label: 'A', color: 'var(--accent)', photoIdx: index },
+          { slot: 1, label: 'B', color: '#5a9ee0', photoIdx: compareIndex },
+        ];
+
   return (
-    <div className="lightbox-backdrop" role="dialog" aria-modal="true" aria-label={photo.displayName}>
-      <div className="lightbox-stage" onClick={onClose}>
+    <div
+      className={`lightbox-backdrop ${slideshowActive ? 'slideshow-active' : ''}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label={photo.displayName}
+      onMouseMove={() => {
+        if (slideshowActive) markSlideshowActivity();
+      }}
+    >
+      <div className="lightbox-stage" onClick={slideshowActive ? undefined : onClose}>
         <div className="lightbox-stage-main" onWheel={handleWheelZoom}>
         {!compareMode && index > 0 && (
           <button
@@ -829,127 +1234,88 @@ export function Lightbox({
 
         {compareMode && photos.length >= 2 ? (
           <div
-            className="lightbox-compare-grid"
+            className={`lightbox-compare-grid ${compareLayout === '2x2' ? 'grid-2x2' : ''}`}
             onClick={(e) => e.stopPropagation()}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerLeave={handlePointerUp}
           >
-            <div
-              className={`lightbox-compare-pane ${focusedPane === 'primary' ? 'focused' : ''}`}
-              onClick={() => setFocusedPane('primary')}
-              onPointerDown={handlePointerDown}
-            >
-              {paneUrl(primaryPhoto) ? (
-                <img
-                  src={paneUrl(primaryPhoto)}
-                  alt={primaryPhoto?.displayName}
-                  crossOrigin="anonymous"
-                  style={imgTransformStyle}
-                  onDoubleClick={handleDoubleClickZoom}
-                  onError={() => {
-                    if (viewMode !== 'original' && primaryPhoto?.hasEdits) {
-                      markCompareEditFailed(primaryPhoto.id);
-                    }
-                  }}
-                  draggable={false}
-                />
-              ) : (
-                <div style={{ color: 'var(--text-secondary)' }}>Preview unavailable</div>
-              )}
-              <div className="lightbox-pane-hud">
-                <span className="filmstrip-badge" style={{ position: 'static' }}>A</span>
-                <span className="mono">{primaryPhoto?.displayName}</span>
-                {primaryPhoto?.xmp?.rating ? (
-                  <span className="stars">{'★'.repeat(primaryPhoto.xmp.rating)}</span>
-                ) : null}
-                {primaryPhoto?.xmp?.pickFlag === 'pick' && (
-                  <span style={{ color: 'var(--status-synced)' }}>Pick</span>
-                )}
-              </div>
-              {index > 0 && (
-                <button
-                  className="lightbox-pane-nav prev"
-                  aria-label="Previous primary photo"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onChangeIndex(index - 1);
-                  }}
+            {compareSlots.map(({ slot, label, color, photoIdx }) => {
+              const p = photos[photoIdx];
+              const pUrl = paneUrl(p);
+              const isPinned = slot === 0 && comparePinA;
+              return (
+                <div
+                  key={slot}
+                  className={`lightbox-compare-pane ${focusedPaneSlot === slot ? 'focused' : ''} ${isPinned ? 'pinned' : ''}`}
+                  onClick={() => setFocusedPaneSlot(slot)}
+                  onPointerDown={handlePointerDown}
                 >
-                  <ChevronLeft size={16} />
-                </button>
-              )}
-              {index < photos.length - 1 && (
-                <button
-                  className="lightbox-pane-nav next"
-                  aria-label="Next primary photo"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onChangeIndex(index + 1);
-                  }}
-                >
-                  <ChevronRight size={16} />
-                </button>
-              )}
-            </div>
-
-            <div
-              className={`lightbox-compare-pane ${focusedPane === 'secondary' ? 'focused' : ''}`}
-              onClick={() => setFocusedPane('secondary')}
-              onPointerDown={handlePointerDown}
-            >
-              {paneUrl(secondaryPhoto) ? (
-                <img
-                  src={paneUrl(secondaryPhoto)}
-                  alt={secondaryPhoto?.displayName}
-                  crossOrigin="anonymous"
-                  style={imgTransformStyle}
-                  onDoubleClick={handleDoubleClickZoom}
-                  onError={() => {
-                    if (viewMode !== 'original' && secondaryPhoto?.hasEdits) {
-                      markCompareEditFailed(secondaryPhoto.id);
-                    }
-                  }}
-                  draggable={false}
-                />
-              ) : (
-                <div style={{ color: 'var(--text-secondary)' }}>Preview unavailable</div>
-              )}
-              <div className="lightbox-pane-hud">
-                <span className="filmstrip-badge" style={{ position: 'static', color: '#5a9ee0' }}>B</span>
-                <span className="mono">{secondaryPhoto?.displayName}</span>
-                {secondaryPhoto?.xmp?.rating ? (
-                  <span className="stars">{'★'.repeat(secondaryPhoto.xmp.rating)}</span>
-                ) : null}
-                {secondaryPhoto?.xmp?.pickFlag === 'pick' && (
-                  <span style={{ color: 'var(--status-synced)' }}>Pick</span>
-                )}
-              </div>
-              {compareIndex > 0 && (
-                <button
-                  className="lightbox-pane-nav prev"
-                  aria-label="Previous candidate photo"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setCompareIndex(compareIndex - 1);
-                  }}
-                >
-                  <ChevronLeft size={16} />
-                </button>
-              )}
-              {compareIndex < photos.length - 1 && (
-                <button
-                  className="lightbox-pane-nav next"
-                  aria-label="Next candidate photo"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setCompareIndex(compareIndex + 1);
-                  }}
-                >
-                  <ChevronRight size={16} />
-                </button>
-              )}
-            </div>
+                  {pUrl ? (
+                    <div className="lightbox-img-stage-wrap" style={imgTransformStyle}>
+                      <img
+                        src={pUrl}
+                        alt={p?.displayName}
+                        crossOrigin="anonymous"
+                        onDoubleClick={handleDoubleClickZoom}
+                        onError={() => {
+                          if (viewMode !== 'original' && p?.hasEdits) {
+                            markCompareEditFailed(p.id);
+                          }
+                        }}
+                        draggable={false}
+                      />
+                      <FocusPeakingOverlay
+                        imageUrl={pUrl}
+                        enabled={focusPeaking}
+                        color={peakingColor}
+                        sensitivity={peakingSensitivity}
+                      />
+                      {renderAfSvg(p)}
+                    </div>
+                  ) : (
+                    <div style={{ color: 'var(--text-secondary)' }}>Preview unavailable</div>
+                  )}
+                  <div className="lightbox-pane-hud">
+                    <span className="filmstrip-badge" style={{ position: 'static', color }}>
+                      {label}
+                      {isPinned ? ' 📌' : ''}
+                    </span>
+                    <span className="mono">{p?.displayName}</span>
+                    {p?.xmp?.rating ? (
+                      <span className="stars">{'★'.repeat(p.xmp.rating)}</span>
+                    ) : null}
+                    {p?.xmp?.pickFlag === 'pick' && (
+                      <span style={{ color: 'var(--status-synced)' }}>Pick</span>
+                    )}
+                  </div>
+                  {!isPinned && photoIdx > 0 && (
+                    <button
+                      className="lightbox-pane-nav prev"
+                      aria-label={`Previous ${label} photo`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPaneSlotIndex(slot, photoIdx - 1);
+                      }}
+                    >
+                      <ChevronLeft size={16} />
+                    </button>
+                  )}
+                  {!isPinned && photoIdx < photos.length - 1 && (
+                    <button
+                      className="lightbox-pane-nav next"
+                      aria-label={`Next ${label} photo`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPaneSlotIndex(slot, photoIdx + 1);
+                      }}
+                    >
+                      <ChevronRight size={16} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
         ) : (isStandaloneVideo || showVideo) && videoStreamUrl ? (
           <video
@@ -969,17 +1335,77 @@ export function Lightbox({
             onPointerUp={handlePointerUp}
             onPointerLeave={handlePointerUp}
           >
-            <img
-              src={displayUrl}
-              alt={photo.displayName}
-              crossOrigin="anonymous"
-              style={imgTransformStyle}
-              onDoubleClick={handleDoubleClickZoom}
-              draggable={false}
-            />
+            <div className="lightbox-img-stage-wrap" style={imgTransformStyle}>
+              <img
+                key={slideshowActive ? photo.id : 'single'}
+                className={slideshowActive ? 'slideshow-fade-in' : undefined}
+                src={displayUrl}
+                alt={photo.displayName}
+                crossOrigin="anonymous"
+                onDoubleClick={handleDoubleClickZoom}
+                draggable={false}
+              />
+              <FocusPeakingOverlay
+                imageUrl={displayUrl}
+                enabled={focusPeaking}
+                color={peakingColor}
+                sensitivity={peakingSensitivity}
+              />
+              {renderAfSvg(photo)}
+            </div>
           </div>
         ) : (
           <div style={{ color: 'var(--text-secondary)' }}>Preview unavailable (cloud-only file)</div>
+        )}
+
+        {slideshowActive && (
+          <div
+            className={`slideshow-hud ${slideshowHudVisible ? 'visible' : 'hidden'}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => setSlideshowPaused((p) => !p)}
+              title="Play / Pause slideshow (Space)"
+            >
+              {slideshowPaused ? <Play size={13} /> : <Pause size={13} />}
+              {slideshowPaused ? 'Resume' : 'Pause'}
+            </button>
+            <div className="segmented" role="group" aria-label="Slideshow interval">
+              {[2, 3, 5, 10].map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  className={slideshowIntervalSec === sec ? 'active' : ''}
+                  onClick={() => setSlideshowIntervalSec(sec)}
+                >
+                  {sec}s
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className={`btn btn-sm ${slideshowLoop ? 'btn-primary' : ''}`}
+              onClick={() => setSlideshowLoop((v) => !v)}
+            >
+              Loop
+            </button>
+            <span className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+              {index + 1} / {photos.length}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setSlideshowActive(false);
+                setSlideshowPaused(false);
+              }}
+            >
+              <X size={13} />
+              Exit
+            </button>
+          </div>
         )}
 
         <div className="lightbox-mode-bar" onClick={(e) => e.stopPropagation()}>
@@ -1089,7 +1515,7 @@ export function Lightbox({
               onClick={() => {
                 setCompareMode((curr) => {
                   const next = !curr;
-                  if (!next) setFocusedPane('primary');
+                  if (!next) setFocusedPaneSlot(0);
                   else if (compareIndex === index) {
                     setCompareIndex(index + 1 < photos.length ? index + 1 : Math.max(0, index - 1));
                   }
@@ -1104,14 +1530,104 @@ export function Lightbox({
           )}
 
           {compareMode && (
+            <>
+              <button
+                type="button"
+                className={`btn btn-sm ${compareLayout === '2x2' ? 'btn-primary' : ''}`}
+                onClick={() => setCompareLayout((v) => (v === '2x2' ? '2up' : '2x2'))}
+                title="Toggle 2-up / 2×2 compare grid"
+              >
+                <Grid2x2 size={13} />
+                {compareLayout === '2x2' ? '2×2' : '2-up'}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${comparePinA ? 'btn-primary' : ''}`}
+                onClick={() => setComparePinA((v) => !v)}
+                title="Pin reference photo A while stepping candidates"
+              >
+                {comparePinA ? <Pin size={13} /> : <PinOff size={13} />}
+                Pin A
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={comparePinA}
+                onClick={swapCompare}
+                title="Swap focused photo with A (key S)"
+              >
+                <ArrowLeftRight size={13} />
+                Swap
+              </button>
+            </>
+          )}
+
+          {!isStandaloneVideo && !showVideo && (
+            <>
+              <button
+                type="button"
+                className={`btn btn-sm ${focusPeaking ? 'btn-primary' : ''}`}
+                onClick={() => setFocusPeaking((v) => !v)}
+                title="Toggle focus peaking overlay (Shift+F)"
+              >
+                <Sparkles size={13} />
+                Peaking
+              </button>
+              {focusPeaking && (
+                <div className="peaking-popover" role="group" aria-label="Focus peaking options">
+                  {(['red', 'green', 'cyan', 'amber'] as FocusPeakingColor[]).map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className={`peaking-swatch ${c} ${peakingColor === c ? 'active' : ''}`}
+                      title={`Peaking color: ${c}`}
+                      onClick={() => setPeakingColor(c)}
+                    />
+                  ))}
+                  <select
+                    className="select peaking-sens-select"
+                    aria-label="Focus peaking sensitivity"
+                    value={peakingSensitivity}
+                    onChange={(e) => setPeakingSensitivity(e.target.value as FocusPeakingSensitivity)}
+                  >
+                    <option value="low">Low</option>
+                    <option value="medium">Med</option>
+                    <option value="high">High</option>
+                  </select>
+                </div>
+              )}
+              <button
+                type="button"
+                className={`btn btn-sm ${showAfOverlay ? 'btn-primary' : ''}`}
+                disabled={photo.location === 'cloud'}
+                onClick={() => setShowAfOverlay((v) => !v)}
+                title="Toggle AF points & face/eye boxes (Shift+A)"
+              >
+                <Crosshair size={13} />
+                AF
+              </button>
+            </>
+          )}
+
+          {photos.length > 1 && !compareMode && (
             <button
               type="button"
-              className="btn btn-sm"
-              onClick={swapCompare}
-              title="Swap left and right photos (key S)"
+              className={`btn btn-sm ${slideshowActive ? 'btn-primary' : ''}`}
+              onClick={() => {
+                setSlideshowActive((v) => {
+                  const next = !v;
+                  if (next) {
+                    setSlideshowPaused(false);
+                    resetZoom();
+                    markSlideshowActivity();
+                  }
+                  return next;
+                });
+              }}
+              title="Fullscreen slideshow (Shift+S)"
             >
-              <ArrowLeftRight size={13} />
-              Swap
+              <Play size={13} />
+              Show
             </button>
           )}
 
@@ -1206,23 +1722,39 @@ export function Lightbox({
             {photos.map((item, idx) => {
               const isPrimary = idx === index;
               const isSecondary = compareMode && idx === compareIndex;
+              const isSlotC = compareMode && compareLayout === '2x2' && idx === compareIndexC;
+              const isSlotD = compareMode && compareLayout === '2x2' && idx === compareIndexD;
+              const isAnyCompare = isPrimary || isSecondary || isSlotC || isSlotD;
               const isActiveScroll = idx === activePhotoIndex;
               const thumb = item.editedPreviewCached && item.editedThumbnailUrl
                 ? resolveMediaUrl(`${item.editedThumbnailUrl}&variant=grid`)
                 : resolveMediaUrl(item.thumbnailUrl);
               const colorLbl = item.xmp?.label?.toLowerCase();
+              const badgeLabel = compareMode
+                ? isPrimary
+                  ? 'A'
+                  : isSecondary
+                    ? 'B'
+                    : isSlotC
+                      ? 'C'
+                      : isSlotD
+                        ? 'D'
+                        : null
+                : null;
               return (
                 <button
                   key={item.id}
                   ref={isActiveScroll ? activeFilmstripRef : null}
                   type="button"
                   role="option"
-                  aria-selected={isPrimary || isSecondary}
-                  className={`filmstrip-item ${isPrimary ? 'active' : ''} ${isSecondary ? 'compare-secondary' : ''} ${item.xmp?.pickFlag === 'reject' ? 'rejected' : ''}`}
+                  aria-selected={isAnyCompare}
+                  className={`filmstrip-item ${isPrimary ? 'active' : ''} ${isSecondary || isSlotC || isSlotD ? 'compare-secondary' : ''} ${item.xmp?.pickFlag === 'reject' ? 'rejected' : ''}`}
                   title={item.displayName}
                   onClick={() => {
-                    if (compareMode && focusedPane === 'secondary' && idx !== index) {
-                      setCompareIndex(idx);
+                    if (compareMode) {
+                      const targetSlot: 0 | 1 | 2 | 3 =
+                        focusedPaneSlot === 0 && comparePinA ? 1 : focusedPaneSlot;
+                      setPaneSlotIndex(targetSlot, idx);
                     } else {
                       onChangeIndex(idx);
                     }
@@ -1233,8 +1765,7 @@ export function Lightbox({
                   ) : (
                     <HardDrive size={14} style={{ opacity: 0.45 }} />
                   )}
-                  {compareMode && isPrimary && <span className="filmstrip-badge">A</span>}
-                  {isSecondary && <span className="filmstrip-badge">B</span>}
+                  {badgeLabel && <span className="filmstrip-badge">{badgeLabel}</span>}
                   {(item.xmp?.rating || item.xmp?.pickFlag === 'pick' || colorLbl) && (
                     <span className="filmstrip-meta">
                       {colorLbl && ['red', 'yellow', 'green', 'blue', 'purple'].includes(colorLbl) && (
@@ -1468,7 +1999,9 @@ export function Lightbox({
               <kbd className="keycap">P</kbd>/<kbd className="keycap">X</kbd> flag ·{' '}
               <kbd className="keycap">A</kbd> auto · <kbd className="keycap">⌘Z</kbd> undo ·{' '}
               <kbd className="keycap">Z</kbd> loupe · <kbd className="keycap">C</kbd> compare ·{' '}
-              <kbd className="keycap">F</kbd> strip · <kbd className="keycap">O</kbd> edit
+              <kbd className="keycap">F</kbd> strip · <kbd className="keycap">O</kbd> edit ·{' '}
+              <kbd className="keycap">⇧F</kbd> peak · <kbd className="keycap">⇧A</kbd> AF ·{' '}
+              <kbd className="keycap">⇧S</kbd> show
             </div>
           </div>
         </div>
@@ -1484,8 +2017,97 @@ export function Lightbox({
           <div className="inspector-label">Exposure &amp; Capture</div>
           <div className="kv-row">
             <span className="kv-key">Captured</span>
-            <span className="kv-val mono">{formatShortDate(photo.capturedAt)}</span>
+            <span className="kv-val mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+              {formatShortDate(photo.capturedAt)}
+              {photo.dateOverridden && (
+                <span className="manual-date-badge" title="Capture date overridden via XMP">
+                  Manual date
+                </span>
+              )}
+              {canCull && onBatchUpdateMetadata && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ padding: '1px 5px', height: 'auto' }}
+                  title="Edit or shift capture date"
+                  onClick={() => setDateEditorOpen((v) => !v)}
+                >
+                  <CalendarClock size={12} />
+                </button>
+              )}
+            </span>
           </div>
+          {dateEditorOpen && canCull && onBatchUpdateMetadata && (
+            <div className="date-editor-box">
+              <input
+                type="datetime-local"
+                className="input"
+                style={{ fontSize: 12, padding: '4px 6px' }}
+                value={dateInput}
+                disabled={savingMeta}
+                onChange={(e) => setDateInput(e.target.value)}
+              />
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={savingMeta || !dateInput}
+                  onClick={() => void handleSaveDate()}
+                >
+                  Save Date
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setDateEditorOpen(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 4 }}>
+                <input
+                  type="number"
+                  className="input"
+                  style={{ width: 68, fontSize: 12, padding: '3px 6px' }}
+                  value={shiftMinutes}
+                  min={1}
+                  onChange={(e) => setShiftMinutes(Math.max(1, Number(e.target.value) || 0))}
+                  aria-label="Shift minutes"
+                />
+                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>min</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={savingMeta}
+                  onClick={() => void handleShiftDate(-shiftMinutes)}
+                >
+                  − Shift
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={savingMeta}
+                  onClick={() => void handleShiftDate(shiftMinutes)}
+                >
+                  + Shift
+                </button>
+              </div>
+            </div>
+          )}
+          {hasDatedAlbumMismatch && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ marginTop: 4, width: '100%' }}
+              disabled={movingDateAlbum}
+              onClick={() => void handleMoveDatedAlbum()}
+            >
+              <CalendarClock size={12} />
+              {movingDateAlbum
+                ? 'Moving…'
+                : `Move to matching dated album (${photoIsoDate})?`}
+            </button>
+          )}
           {photo.exif?.width && photo.exif?.height && (
             <div className="kv-row">
               <span className="kv-key">Dimensions</span>
@@ -1522,16 +2144,46 @@ export function Lightbox({
               </span>
             </div>
           )}
+          {photo.exif?.focalLength35mm && (
+            <div className="kv-row">
+              <span className="kv-key">35mm Eq.</span>
+              <span className="kv-val mono">{photo.exif.focalLength35mm}</span>
+            </div>
+          )}
           {photo.exif?.exposureBias && (
             <div className="kv-row">
               <span className="kv-key">Exp. Bias</span>
               <span className="kv-val mono">{photo.exif.exposureBias}</span>
             </div>
           )}
+          {photo.exif?.exposureProgram && (
+            <div className="kv-row">
+              <span className="kv-key">Program</span>
+              <span className="kv-val">{photo.exif.exposureProgram}</span>
+            </div>
+          )}
           {photo.exif?.meteringMode && (
             <div className="kv-row">
               <span className="kv-key">Metering</span>
               <span className="kv-val">{photo.exif.meteringMode}</span>
+            </div>
+          )}
+          {photo.exif?.whiteBalance && (
+            <div className="kv-row">
+              <span className="kv-key">White Bal.</span>
+              <span className="kv-val">{photo.exif.whiteBalance}</span>
+            </div>
+          )}
+          {photo.exif?.flash && (
+            <div className="kv-row">
+              <span className="kv-key">Flash</span>
+              <span className="kv-val">{photo.exif.flash}</span>
+            </div>
+          )}
+          {photo.exif?.colorSpace && (
+            <div className="kv-row">
+              <span className="kv-key">Color Space</span>
+              <span className="kv-val">{photo.exif.colorSpace}</span>
             </div>
           )}
           <div className="kv-row">
@@ -1608,6 +2260,30 @@ export function Lightbox({
                 value={captionDraft}
                 disabled={savingMeta}
                 onChange={(e) => setCaptionDraft(e.target.value)}
+              />
+              <input
+                className="input keyword-add-input"
+                placeholder="Creator / Photographer"
+                aria-label="Photo creator"
+                value={creatorDraft}
+                disabled={savingMeta}
+                onChange={(e) => setCreatorDraft(e.target.value)}
+              />
+              <input
+                className="input keyword-add-input"
+                placeholder="Copyright notice"
+                aria-label="Photo copyright"
+                value={copyrightDraft}
+                disabled={savingMeta}
+                onChange={(e) => setCopyrightDraft(e.target.value)}
+              />
+              <input
+                className="input keyword-add-input"
+                placeholder="Usage terms / license"
+                aria-label="Photo usage terms"
+                value={usageTermsDraft}
+                disabled={savingMeta}
+                onChange={(e) => setUsageTermsDraft(e.target.value)}
               />
               {metaDirty && (
                 <button

@@ -274,6 +274,7 @@ pub fn default_editor_config() -> EditorConfig {
             app_path: first.app_path,
             cli_path: first.cli_path,
             export_command_template: None,
+            sidecar_sync_mode: crate::models::SidecarSyncMode::StandardXmp,
         };
     }
     EditorConfig {
@@ -283,6 +284,7 @@ pub fn default_editor_config() -> EditorConfig {
         cli_path: None,
         sidecar_extensions: default_sidecar_extensions(EditorKind::Generic),
         export_command_template: None,
+        sidecar_sync_mode: crate::models::SidecarSyncMode::StandardXmp,
     }
 }
 

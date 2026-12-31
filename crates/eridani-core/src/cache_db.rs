@@ -11,6 +11,8 @@ const PHOTO_PROXIES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("
 const OFFLINE_PHOTO_META_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("offline_photo_meta");
 const SEARCH_INDEX_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("search_index");
+const CONTENT_HASHES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("content_hashes");
+const AF_POINTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("af_points");
 const SEARCH_META_KEY: &str = "__meta__";
 
 fn db_handles() -> &'static Mutex<HashMap<PathBuf, Arc<Database>>> {
@@ -48,6 +50,8 @@ fn open_cache_db() -> Option<Arc<Database>> {
             let _ = write_txn.open_table(PHOTO_PROXIES_TABLE);
             let _ = write_txn.open_table(OFFLINE_PHOTO_META_TABLE);
             let _ = write_txn.open_table(SEARCH_INDEX_TABLE);
+            let _ = write_txn.open_table(CONTENT_HASHES_TABLE);
+            let _ = write_txn.open_table(AF_POINTS_TABLE);
         }
         let _ = write_txn.commit();
     }
@@ -274,4 +278,71 @@ pub fn load_all_search_index() -> (Option<Vec<u8>>, Vec<Vec<u8>>) {
         }
     }
     (meta, docs)
+}
+
+pub fn get_content_hash_album(sig_key: &str) -> Option<String> {
+    let db = open_cache_db()?;
+    let read_txn = db.begin_read().ok()?;
+    let table = read_txn.open_table(CONTENT_HASHES_TABLE).ok()?;
+    let guard = table.get(sig_key).ok()??;
+    String::from_utf8(guard.value().to_vec()).ok()
+}
+
+pub fn put_content_hashes_batch(entries: &[(String, String)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let Some(db) = open_cache_db() else {
+        return;
+    };
+    if let Ok(write_txn) = db.begin_write() {
+        if let Ok(mut table) = write_txn.open_table(CONTENT_HASHES_TABLE) {
+            for (k, v) in entries {
+                let _ = table.insert(k.as_str(), v.as_bytes());
+            }
+        }
+        let _ = write_txn.commit();
+    }
+}
+
+pub fn load_all_content_hashes() -> Vec<(String, String)> {
+    let Some(db) = open_cache_db() else {
+        return Vec::new();
+    };
+    let Ok(read_txn) = db.begin_read() else {
+        return Vec::new();
+    };
+    let Ok(table) = read_txn.open_table(CONTENT_HASHES_TABLE) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Ok(iter) = table.iter() {
+        for item in iter.flatten() {
+            let (k, v) = item;
+            if let Ok(val) = std::str::from_utf8(v.value()) {
+                out.push((k.value().to_string(), val.to_string()));
+            }
+        }
+    }
+    out
+}
+
+pub fn get_af_points_entry(path_key: &str) -> Option<Vec<u8>> {
+    let db = open_cache_db()?;
+    let read_txn = db.begin_read().ok()?;
+    let table = read_txn.open_table(AF_POINTS_TABLE).ok()?;
+    let guard = table.get(path_key).ok()??;
+    Some(guard.value().to_vec())
+}
+
+pub fn put_af_points_entry(path_key: &str, value: &[u8]) {
+    let Some(db) = open_cache_db() else {
+        return;
+    };
+    if let Ok(write_txn) = db.begin_write() {
+        if let Ok(mut table) = write_txn.open_table(AF_POINTS_TABLE) {
+            let _ = table.insert(path_key, value);
+        }
+        let _ = write_txn.commit();
+    }
 }

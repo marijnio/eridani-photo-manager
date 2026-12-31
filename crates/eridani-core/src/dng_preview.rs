@@ -41,6 +41,15 @@ pub fn extract_embedded_jpeg_for_width(
         return None;
     }
 
+    if let Some(jpeg) = extract_embedded_jpeg_via_raf_header(&mut file, file_len) {
+        return Some(jpeg);
+    }
+
+    if let Some(jpeg) = extract_embedded_jpeg_via_cr3_boxes(&mut file, file_len, min_preferred_width)
+    {
+        return Some(jpeg);
+    }
+
     if let Some(jpeg) = extract_embedded_jpeg_via_tiff_ifd(&mut file, file_len, min_preferred_width)
     {
         return Some(jpeg);
@@ -897,4 +906,344 @@ mod tests {
             .expect("should concatenate multi-strip JPEG preview");
         assert_eq!(extracted, full_jpeg);
     }
+
+    #[test]
+    fn extracts_raf_header_embedded_jpeg() {
+        let fake_jpeg = make_fake_jpeg_with_sof(0xc0, 1600, 1067, 2048);
+        let offset: u32 = 128;
+        let len: u32 = fake_jpeg.len() as u32;
+        let mut data = vec![0u8; offset as usize];
+        data[0..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        data[84..88].copy_from_slice(&offset.to_be_bytes());
+        data[88..92].copy_from_slice(&len.to_be_bytes());
+        data.extend_from_slice(&fake_jpeg);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&data).unwrap();
+        tmp.flush().unwrap();
+
+        let extracted = extract_embedded_jpeg_for_width(tmp.path(), 1200, 64)
+            .expect("should extract RAF preview via header offset without linear scan");
+        assert_eq!(extracted, fake_jpeg);
+    }
+
+    #[test]
+    fn extracts_cr3_prvw_jpeg_and_cmt1_cmt3() {
+        fn make_box(btype: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let total = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(&total.to_be_bytes());
+            out.extend_from_slice(btype);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        let fake_jpeg = make_fake_jpeg_with_sof(0xc0, 1620, 1080, 2048);
+        let mut prvw_payload = vec![0u8; 16];
+        prvw_payload.extend_from_slice(&fake_jpeg);
+        let prvw_box = make_box(b"PRVW", &prvw_payload);
+
+        let fake_cmt1 = b"II*\0\x08\0\0\0\x00\x00\x00\x00\x00\x00";
+        let cmt1_box = make_box(b"CMT1", fake_cmt1);
+        let fake_cmt3 = b"II*\0\x08\0\0\0\x01\x00\x26\x00\x03\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let cmt3_box = make_box(b"CMT3", fake_cmt3);
+
+        let mut uuid_payload = Vec::new();
+        uuid_payload.extend_from_slice(&CANON_CR3_UUID);
+        uuid_payload.extend_from_slice(&cmt1_box);
+        uuid_payload.extend_from_slice(&cmt3_box);
+        let uuid_box = make_box(b"uuid", &uuid_payload);
+        let moov_box = make_box(b"moov", &uuid_box);
+
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"crx ");
+        ftyp_payload.extend_from_slice(&1u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"crx isom");
+        let ftyp_box = make_box(b"ftyp", &ftyp_payload);
+
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&ftyp_box);
+        file_bytes.extend_from_slice(&moov_box);
+        file_bytes.extend_from_slice(&prvw_box);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&file_bytes).unwrap();
+        tmp.flush().unwrap();
+
+        let extracted = extract_embedded_jpeg_for_width(tmp.path(), 1200, 64)
+            .expect("should extract CR3 PRVW JPEG");
+        assert_eq!(extracted, fake_jpeg);
+
+        assert_eq!(
+            extract_cr3_exif_tiff_bytes(tmp.path()).as_deref(),
+            Some(fake_cmt1.as_slice())
+        );
+        assert_eq!(
+            extract_cr3_makernote_bytes(tmp.path()).as_deref(),
+            Some(fake_cmt3.as_slice())
+        );
+    }
+}
+
+const CANON_CR3_UUID: [u8; 16] = [
+    0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48,
+];
+
+fn extract_embedded_jpeg_via_raf_header(file: &mut File, file_len: u64) -> Option<Vec<u8>> {
+    if file_len < 96 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut header = [0u8; 96];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..16] != b"FUJIFILMCCD-RAW " {
+        return None;
+    }
+    let offset = u32::from_be_bytes([header[84], header[85], header[86], header[87]]) as u64;
+    let length = u32::from_be_bytes([header[88], header[89], header[90], header[91]]) as u64;
+    if length < 1024 || length > MAX_PREVIEW_BYTES || offset.checked_add(length)? > file_len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; length as usize];
+    file.read_exact(&mut buf).ok()?;
+    if buf.len() >= 4 && buf[0] == 0xff && buf[1] == 0xd8 {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn is_cr3_header(file: &mut File, file_len: u64) -> bool {
+    if file_len < 16 {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let mut hdr = [0u8; 12];
+    if file.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    &hdr[4..8] == b"ftyp" && &hdr[8..12] == b"crx "
+}
+
+fn read_box_header(file: &mut File, pos: u64, end: u64) -> Option<([u8; 4], u64, u64)> {
+    if pos.checked_add(8)? > end {
+        return None;
+    }
+    file.seek(SeekFrom::Start(pos)).ok()?;
+    let mut hdr = [0u8; 8];
+    file.read_exact(&mut hdr).ok()?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+    let btype = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    if size32 == 1 {
+        if pos.checked_add(16)? > end {
+            return None;
+        }
+        let mut ext = [0u8; 8];
+        file.read_exact(&mut ext).ok()?;
+        let size64 = u64::from_be_bytes(ext);
+        if size64 < 16 {
+            return None;
+        }
+        let box_end = pos.checked_add(size64)?;
+        if box_end > end {
+            return None;
+        }
+        Some((btype, pos + 16, box_end))
+    } else if size32 == 0 {
+        Some((btype, pos + 8, end))
+    } else {
+        if size32 < 8 {
+            return None;
+        }
+        let box_end = pos.checked_add(size32)?;
+        if box_end > end {
+            return None;
+        }
+        Some((btype, pos + 8, box_end))
+    }
+}
+
+fn collect_cr3_jpeg_candidates(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    depth: u8,
+    out: &mut Vec<(u64, u64, u32, u32)>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let mut pos = start;
+    while pos + 8 <= end {
+        let Some((btype, payload_start, box_end)) = read_box_header(file, pos, end) else {
+            break;
+        };
+        if &btype == b"moov" {
+            collect_cr3_jpeg_candidates(file, payload_start, box_end, depth + 1, out);
+        } else if &btype == b"uuid" && payload_start + 16 <= box_end {
+            if file.seek(SeekFrom::Start(payload_start)).is_ok() {
+                let mut uuid = [0u8; 16];
+                if file.read_exact(&mut uuid).is_ok() && uuid == CANON_CR3_UUID {
+                    collect_cr3_jpeg_candidates(file, payload_start + 16, box_end, depth + 1, out);
+                }
+            }
+        } else if &btype == b"PRVW" || &btype == b"THMB" {
+            let payload_len = box_end.saturating_sub(payload_start);
+            if payload_len >= 1024 && payload_len <= MAX_PREVIEW_BYTES {
+                let peek_len = payload_len.min(SOF_PEEK_BYTES as u64) as usize;
+                if file.seek(SeekFrom::Start(payload_start)).is_ok() {
+                    let mut peek = vec![0u8; peek_len];
+                    if file.read_exact(&mut peek).is_ok() {
+                        let scan_lim = peek.len().min(64);
+                        for off in 0..scan_lim.saturating_sub(1) {
+                            if peek[off] == 0xff && peek[off + 1] == 0xd8 {
+                                if let Some((w, h, ok)) = inspect_jpeg_sof(&peek[off..]) {
+                                    if ok {
+                                        let jpeg_start = payload_start + off as u64;
+                                        let jpeg_len = box_end.saturating_sub(jpeg_start);
+                                        out.push((jpeg_start, jpeg_len, w, h));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+}
+
+fn extract_embedded_jpeg_via_cr3_boxes(
+    file: &mut File,
+    file_len: u64,
+    min_preferred_width: u32,
+) -> Option<Vec<u8>> {
+    if !is_cr3_header(file, file_len) {
+        return None;
+    }
+    let mut cands = Vec::new();
+    collect_cr3_jpeg_candidates(file, 0, file_len, 0, &mut cands);
+    if cands.is_empty() {
+        return None;
+    }
+    let chosen = cands
+        .iter()
+        .filter(|c| c.2 >= min_preferred_width)
+        .min_by_key(|c| (c.2 as u64).saturating_mul(c.3 as u64))
+        .or_else(|| {
+            cands
+                .iter()
+                .max_by_key(|c| (c.2 as u64).saturating_mul(c.3 as u64))
+        })?;
+    let (start, len, _, _) = *chosen;
+    if len > MAX_PREVIEW_BYTES || start.checked_add(len)? > file_len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn find_cr3_canon_box(file: &mut File, start: u64, end: u64, target: &[u8; 4], depth: u8) -> Option<Vec<u8>> {
+    if depth > 4 {
+        return None;
+    }
+    let mut pos = start;
+    while pos + 8 <= end {
+        let (btype, payload_start, box_end) = read_box_header(file, pos, end)?;
+        if &btype == target {
+            let len = box_end.saturating_sub(payload_start);
+            if len == 0 || len > 4 * 1024 * 1024 {
+                return None;
+            }
+            file.seek(SeekFrom::Start(payload_start)).ok()?;
+            let mut buf = vec![0u8; len as usize];
+            file.read_exact(&mut buf).ok()?;
+            return Some(buf);
+        }
+        if &btype == b"moov" {
+            if let Some(found) = find_cr3_canon_box(file, payload_start, box_end, target, depth + 1) {
+                return Some(found);
+            }
+        } else if &btype == b"uuid" && payload_start + 16 <= box_end {
+            file.seek(SeekFrom::Start(payload_start)).ok()?;
+            let mut uuid = [0u8; 16];
+            if file.read_exact(&mut uuid).is_ok() && uuid == CANON_CR3_UUID {
+                if let Some(found) =
+                    find_cr3_canon_box(file, payload_start + 16, box_end, target, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    None
+}
+
+/// Extracts Canon CR3 EXIF TIFF payload (`CMT1`, falling back to `CMT2`) inside `moov/uuid`.
+pub fn extract_cr3_exif_tiff_bytes(path: &Path) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if !is_cr3_header(&mut file, file_len) {
+        return None;
+    }
+    find_cr3_canon_box(&mut file, 0, file_len, b"CMT1", 0)
+        .or_else(|| find_cr3_canon_box(&mut file, 0, file_len, b"CMT2", 0))
+}
+
+/// Extracts Canon CR3 MakerNote TIFF payload (`CMT3`) inside `moov/uuid`.
+pub fn extract_cr3_makernote_bytes(path: &Path) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if !is_cr3_header(&mut file, file_len) {
+        return None;
+    }
+    find_cr3_canon_box(&mut file, 0, file_len, b"CMT3", 0)
+}
+
+/// Extracts Adobe XMP UUID box bytes from a Canon CR3 file if present.
+pub fn extract_cr3_xmp_bytes(path: &Path) -> Option<Vec<u8>> {
+    const XMP_UUID: [u8; 16] = [
+        0xbe, 0x7a, 0xcf, 0xcb, 0x97, 0xa9, 0x42, 0xe8, 0x9c, 0x71, 0x99, 0x94, 0x91, 0xe3, 0xaf,
+        0xac,
+    ];
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if !is_cr3_header(&mut file, file_len) {
+        return None;
+    }
+    let mut pos = 0u64;
+    while pos + 8 <= file_len {
+        let (btype, payload_start, box_end) = read_box_header(&mut file, pos, file_len)?;
+        if &btype == b"uuid" && payload_start + 16 <= box_end {
+            file.seek(SeekFrom::Start(payload_start)).ok()?;
+            let mut uuid = [0u8; 16];
+            if file.read_exact(&mut uuid).is_ok() && uuid == XMP_UUID {
+                let len = box_end.saturating_sub(payload_start + 16);
+                if len > 0 && len <= 2 * 1024 * 1024 {
+                    let mut buf = vec![0u8; len as usize];
+                    file.read_exact(&mut buf).ok()?;
+                    return Some(buf);
+                }
+            }
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    None
 }

@@ -34,12 +34,26 @@ Eridani is built for fast, mouse-optional culling and search.
 | <kbd>P</kbd> | Toggle **Pick** flag |
 | <kbd>X</kbd> | Toggle **Reject** flag |
 | <kbd>A</kbd> | Toggle **Auto-Advance** after rating/flagging |
+| <kbd>Shift+A</kbd> | Toggle **AF Points & Face/Eye Overlay** |
 | <kbd>F</kbd> | Toggle bottom **Filmstrip** |
+| <kbd>Shift+F</kbd> | Toggle **Focus Peaking** edge overlay |
+| <kbd>Shift+S</kbd> | Start / exit **Fullscreen Slideshow** |
+| <kbd>Space</kbd> | Play / pause while **Fullscreen Slideshow** is active |
 | <kbd>⌘Z</kbd> / <kbd>Ctrl+Z</kbd> | Undo last rating, flag, or label change |
 | <kbd>Delete</kbd> / <kbd>Backspace</kbd> | Prompt to move current photo unit to `.eridani/trash/` |
 | <kbd>Z</kbd> | Toggle full-res 1:1 loupe zoom (scroll/double-click zooms to cursor) |
 | <kbd>R</kbd> | Reset zoom and pan |
-| <kbd>C</kbd> | Toggle side-by-side **Compare** mode (requires 2+ photos in album) |
-| <kbd>S</kbd> | Swap left and right frames in **Compare** mode |
+| <kbd>C</kbd> | Toggle side-by-side / 2×2 **Compare** mode (requires 2+ photos in album) |
+| <kbd>S</kbd> | Swap focused frame with **A** in **Compare** mode (unless **Pin A** is enabled) |
 | <kbd>O</kbd> | Cycle through **Edited**, **Original**, and attached **Export** versions |
-| <kbd>Esc</kbd> | Exit Lightbox / Compare mode / Sync modal |
+| <kbd>Esc</kbd> | Exit Slideshow / Compare mode / Zoom / Lightbox / Sync modal |
+
+## Ingest Pre-Import Preview Modal
+
+| Shortcut | Action |
+| --- | --- |
+| <kbd>Space</kbd> | Open pre-import quick-preview modal for the hovered/active candidate |
+| <kbd>←</kbd> / <kbd>→</kbd> | Step to previous / next candidate |
+| <kbd>P</kbd> | Toggle candidate selection (include in import) |
+| <kbd>X</kbd> | Deselect candidate (skip import) |
+| <kbd>Esc</kbd> | Close pre-import preview modal |

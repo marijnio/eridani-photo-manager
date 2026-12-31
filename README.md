@@ -16,12 +16,12 @@ Browse your configurable library roots (single-root or multi-root) across your l
 ![Photo Archive Overview](docs/screenshots/albums.png)
 
 ### Grouped RAW + JPEG + Sidecar Lightbox
-RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, editor sidecars (`.rrdata`, `.pp3`, `.arp`), and `.xmp` ratings/flags/labels/keywords are grouped into one clean logical shot — with keyboard-first `.xmp` culling (`1`–`5`, `0`, `6`–`9` color labels, `P`, `X`, `A` Auto-Advance, `⌘Z` undo, `Delete` to safe trash), a live RGB + Luminance **Histogram** with clipping alerts, a toggleable bottom **Filmstrip** (`F`), seamless full-resolution **1:1 HD loupe** zoom/pan (`Z` / cursor-zoom), editable **Title & Caption**, **Set as Album Cover**, **Add to collection…**, one-click editor launch, and OS-adaptive **Reveal in Finder / Explorer / Files**.
+RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.NRW`, `.RAF`, `.3FR`, `.X3F`, etc., with direct `.RAF` header and `.CR3` `PRVW`/`CMT1`–`CMT3` fast paths), modern formats (`.HEIF`/`.HIF`/`.AVIF`), companion JPEGs, editor sidecars (`.rrdata`, `.pp3`, `.arp`), and `.xmp` ratings/flags/labels/editorial metadata are grouped into one clean logical shot — with keyboard-first `.xmp` culling (`1`–`5`, `0`, `6`–`9` color labels, `P`, `X`, `A` Auto-Advance, `⌘Z` undo, `Delete` to safe trash), read-only embedded XMP fallback + optional dual `.xmp`/`.rrdata` sync, a live **Lin/Log** RGB + Luminance **Histogram** with clipping alerts, **Focus Peaking** (`Shift+F`, WebGL2 Sobel shader), **AF / Face / Eye Overlay** (`Shift+A`), **Fullscreen Slideshow** (`Shift+S`), speculative `±3` neighbor preloading, a toggleable bottom **Filmstrip** (`F`), seamless full-resolution **1:1 HD loupe** zoom/pan (`Z`), expanded EXIF, **Capture Date override/time-shift** (with dated album move prompt), **Title / Caption / Creator / Copyright / Usage Terms**, **Set as Album Cover**, **Add to collection…**, one-click editor launch, and OS-adaptive **Reveal in Finder / Explorer / Files**.
 
 ![Lightbox and Grouped Sidecars](docs/screenshots/lightbox.png)
 
-### Side-by-Side Lightbox Compare & Loupe
-Compare two shots side-by-side (`C`, `S` to swap) with `A`/`B` HUD badges, synchronized zoom and pan, automatic edited-preview fallback, and the bottom filmstrip to pick the sharpest frame across bursts.
+### Side-by-Side & 2×2 Lightbox Compare & Loupe
+Compare 2 or 4 shots (**2-up** / **2×2**) (`C`, `S` to swap) with **`A`/`B`/`C`/`D`** HUD badges, **Pin A** reference locking, synchronized zoom and pan, Focus Peaking & AF overlays, automatic edited-preview fallback, and the bottom filmstrip to pick the sharpest frame across bursts.
 
 ![Side-by-Side Lightbox Compare](docs/screenshots/compare.png)
 
@@ -40,8 +40,8 @@ Search instantaneously across filenames, albums, keywords, titles, captions, cam
 
 ![Cross-Album Faceted Search](docs/screenshots/search.png)
 
-### Camera & SD Card Ingest
-Detects connected SD cards (`/Volumes` on macOS, `/media` on Linux, drive letters `D:`–`Z:` on Windows) plus camera video folders (`PRIVATE/M4ROOT/CLIP`, `AVCHD`, `MP_ROOT`, etc.), splits multi-day cards into separate dated albums automatically, verifies copies with **SHA-256 checksums**, detects already-imported shots across both local and cloud archives, and builds destinations using your customizable folder template.
+### Camera & SD Card Ingest 2.0
+Detects connected SD cards (`/Volumes` on macOS, `/media` on Linux, drive letters `D:`–`Z:` on Windows with disk stats) plus camera video folders (`PRIVATE/M4ROOT/CLIP`, `AVCHD`, `MP_ROOT`, etc.), adds **format quick-filters** and a **pre-import quick-preview modal** (`Space`), supports **filename renaming templates**, **single-read dual-copy 2nd backups** with fault isolation & independent **SHA-256 verification**, portable **metadata & rights presets** (with `{year}` macro), persistent **checksum manifests & content-aware dedup**, optional **auto-push to cloud**, multi-day date splitting, and cross-platform **safe card eject**.
 
 ![Camera Ingest](docs/screenshots/ingest.png)
 

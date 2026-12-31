@@ -794,6 +794,19 @@ pub fn diff_xmp_contents(
         keywords: merged_keywords,
         title: primary.title.clone().or_else(|| secondary.title.clone()),
         caption: primary.caption.clone().or_else(|| secondary.caption.clone()),
+        creator: primary.creator.clone().or_else(|| secondary.creator.clone()),
+        copyright: primary
+            .copyright
+            .clone()
+            .or_else(|| secondary.copyright.clone()),
+        usage_terms: primary
+            .usage_terms
+            .clone()
+            .or_else(|| secondary.usage_terms.clone()),
+        date_created: primary
+            .date_created
+            .clone()
+            .or_else(|| secondary.date_created.clone()),
     };
 
     XmpConflictDiff {

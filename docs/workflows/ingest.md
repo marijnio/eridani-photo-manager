@@ -60,6 +60,21 @@ If you like separating RAW negatives from camera JPEGs inside each album:
 
 RAW files are routed into `<album>/<rawSubfolder>/` while companion JPEGs stay at `<album>/`. Because `Raw` is in the default **Source Subfolders** list, Eridani still groups every RAW + JPEG pair cleanly into one logical photo unit.
 
-## Archive-Wide Duplicate Detection
+## Archive-Wide Duplicate Detection & Checksum Manifests
 
-Before copying, Eridani builds a signature index across **both your Local Workspace and Cloud Archive** keyed by lowercased filename and file size (ignoring files inside export subfolders). Files already imported appear marked as duplicates and are skipped automatically — even if their original album has already been offloaded to cold storage.
+Before copying, Eridani builds a signature index across **both your Local Workspace and Cloud Archive** keyed by lowercased filename and file size (ignoring files inside export subfolders), supplemented by persistent **SHA-256 ingest manifests** under `<archive>/.eridani/manifests/` and content-hash records in `redb`. Even after renaming files on ingest or offloading albums to cold storage, already-imported shots are detected and skipped automatically.
+
+## Format Filters, Pre-Import Quick Preview & Safe Eject
+
+- **Format Quick-Filters:** Filter detected card contents by **All**, **RAW**, **JPEG**, or **Video**, then click **Select Visible New** to select only unimported items in the active filter.
+- **Pre-Import Quick-Preview Modal:** Click the eye icon on any candidate card (or press <kbd>Space</kbd>) to inspect a larger preview before copying. Use <kbd>←</kbd>/<kbd>→</kbd> to step, <kbd>P</kbd> to include, <kbd>X</kbd> to skip, and <kbd>Esc</kbd> to close.
+- **Safe Card Eject:** After ingest completes (or from the header when a removable card is selected), click **Eject Card** to cleanly unmount/eject the volume (`diskutil eject` on macOS, `udisksctl`/`umount` on Linux, Shell `Eject` on Windows). Non-removable folders and the Sandbox are protected from ejecting.
+
+## Filename Renaming, 2nd Backup & Metadata Presets
+
+Expand **Rename, 2nd Backup & Metadata** in the **Ingest** view (and configure defaults in **Settings**) to customize:
+
+- **Filename Renaming Templates:** Rename imported units atomically (keeping paired RAW/JPEG/sidecars aligned with collision-free suffixes). Supported tokens: `{year}`, `{month}`, `{day}`, `{date}`, `{dateCompact}`, `{time}`, `{camera}`, `{lens}`, `{orig}`, `{jobCode}`, `{seq}`, `{seq:N}`.
+- **Single-Read Dual-Copy 2nd Backup:** Pick an optional secondary backup folder to mirror ingested files in the same read pass with fault isolation (a backup failure records a warning without aborting your primary ingest) and independent SHA-256 verification.
+- **Metadata & Rights Presets:** Manage reusable presets in **Settings** and apply Creator, Copyright (supporting the `{year}` capture-year macro), Usage Terms, Caption, and Keywords non-destructively into `.xmp` sidecars during ingest.
+- **Auto-Push to Cloud:** Optionally trigger a background cloud sync push immediately after ingest completes when a cloud remote is configured.

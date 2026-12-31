@@ -514,6 +514,7 @@ pub async fn initialize_sandbox() -> Result<(AppConfig, SandboxStatus)> {
         cli_path: None,
         sidecar_extensions: vec!["rrdata".to_string()],
         export_command_template: None,
+        sidecar_sync_mode: crate::models::SidecarSyncMode::StandardXmp,
     };
 
     let sandbox_portable_profiles = vec![PortablePublishProfile {
@@ -543,6 +544,8 @@ pub async fn initialize_sandbox() -> Result<(AppConfig, SandboxStatus)> {
         roots: sandbox_roots,
         ingest_folder_template: "{year}/{dateCompact} {title}".to_string(),
         ingest_raw_subfolder: String::new(),
+        ingest_filename_template: String::new(),
+        ingest_metadata_presets: Vec::new(),
         folder_rules: FolderRulesConfig::default(),
         cloud: PortableCloudConfig {
             mode: CloudMode::Local,

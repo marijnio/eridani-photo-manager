@@ -325,6 +325,8 @@ pub fn default_config() -> AppConfig {
         roots: default_roots(),
         ingest_folder_template: "{year}/{dateCompact} {title}".to_string(),
         ingest_raw_subfolder: String::new(),
+        ingest_filename_template: String::new(),
+        ingest_metadata_presets: Vec::new(),
         folder_rules: FolderRulesConfig::default(),
         sandbox_active: false,
         auto_warm_previews: true,
@@ -683,6 +685,8 @@ pub fn default_archive_config_file(archive_id: String, name: String) -> ArchiveC
         roots: default_roots(),
         ingest_folder_template: "{year}/{dateCompact} {title}".to_string(),
         ingest_raw_subfolder: String::new(),
+        ingest_filename_template: String::new(),
+        ingest_metadata_presets: Vec::new(),
         folder_rules: FolderRulesConfig::default(),
         cloud: PortableCloudConfig::default(),
         publish_profiles: default_portable_publish_profiles(),
@@ -744,6 +748,8 @@ pub fn split_app_config(cfg: &AppConfig) -> (ArchiveConfigFile, ArchiveLocalOver
         roots: cfg.roots.clone(),
         ingest_folder_template: cfg.ingest_folder_template.clone(),
         ingest_raw_subfolder: cfg.ingest_raw_subfolder.clone(),
+        ingest_filename_template: cfg.ingest_filename_template.clone(),
+        ingest_metadata_presets: cfg.ingest_metadata_presets.clone(),
         folder_rules: cfg.folder_rules.clone(),
         cloud: PortableCloudConfig {
             mode: cfg.cloud_mode,
@@ -871,6 +877,8 @@ fn merge_to_app_config(
             archive_cfg.ingest_folder_template
         },
         ingest_raw_subfolder: archive_cfg.ingest_raw_subfolder,
+        ingest_filename_template: archive_cfg.ingest_filename_template,
+        ingest_metadata_presets: archive_cfg.ingest_metadata_presets,
         folder_rules: archive_cfg.folder_rules,
         sandbox_active: global.sandbox_active,
         auto_warm_previews: global.auto_warm_previews,
@@ -1173,6 +1181,8 @@ pub fn save_config(patch: AppConfigPatch) -> Result<AppConfig> {
         || patch.roots.is_some()
         || patch.ingest_folder_template.is_some()
         || patch.ingest_raw_subfolder.is_some()
+        || patch.ingest_filename_template.is_some()
+        || patch.ingest_metadata_presets.is_some()
         || patch.folder_rules.is_some()
         || patch.publish_profiles.is_some();
 
@@ -1267,6 +1277,12 @@ pub fn save_config(patch: AppConfigPatch) -> Result<AppConfig> {
     }
     if let Some(v) = patch.ingest_raw_subfolder {
         current.ingest_raw_subfolder = v.trim().to_string();
+    }
+    if let Some(v) = patch.ingest_filename_template {
+        current.ingest_filename_template = v.trim().to_string();
+    }
+    if let Some(v) = patch.ingest_metadata_presets {
+        current.ingest_metadata_presets = v;
     }
     if let Some(mut v) = patch.folder_rules {
         normalize_folder_rules(&mut v);

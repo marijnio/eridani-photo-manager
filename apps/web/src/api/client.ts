@@ -1,4 +1,5 @@
 import {
+  AfPointsResponse,
   AlbumDetail,
   AlbumPublishSummary,
   AlbumSummary,
@@ -171,6 +172,10 @@ export const api = {
         body: JSON.stringify(patch),
       },
     ),
+  getPhotoAfPoints: (albumId: string, photoId: string) =>
+    apiJson<AfPointsResponse>(
+      `/api/albums/${encodeURIComponent(albumId)}/photos/${encodeURIComponent(photoId)}/af-points`,
+    ),
   deletePhotos: (albumId: string, photoIds: string[], permanent = false) =>
     apiJson<DeletePhotosResult>(
       `/api/albums/${encodeURIComponent(albumId)}/photos/delete`,
@@ -193,6 +198,11 @@ export const api = {
   listDevices: () => apiJson<{ devices: IngestDevice[] }>('/api/ingest/devices'),
   scanDevice: (deviceId: string) =>
     apiJson<IngestScanResult>(`/api/ingest/devices/${encodeURIComponent(deviceId)}/scan`),
+  ejectDevice: (deviceId: string) =>
+    apiJson<{ ok: boolean; message: string }>(
+      `/api/ingest/devices/${encodeURIComponent(deviceId)}/eject`,
+      { method: 'POST' },
+    ),
   runIngest: (payload: IngestRequest) =>
     apiJson<IngestResult>('/api/ingest/run', {
       method: 'POST',

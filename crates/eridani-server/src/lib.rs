@@ -23,7 +23,7 @@ use eridani_core::{
         save_config, set_album_cover, update_archive_preferences, update_recent_archive,
         validate_album_id,
     },
-    devices::list_ingest_devices,
+    devices::{eject_ingest_device, list_ingest_devices},
     editors::{
         check_editor_cli, detect_installed_editors, open_in_editor, resolve_edit_source,
         reveal_in_file_manager,
@@ -66,8 +66,12 @@ use eridani_core::{
         schedule_album_preview_warm, warm_album_offline_covers_with_edits,
         warm_album_offline_proxies, RenderPriority, ThumbnailVariant,
     },
+    af_points::extract_af_points,
     watcher::notify_config_reloaded,
-    xmp::{apply_xmp_metadata_patch, write_xmp_cull_metadata_with_label},
+    xmp::{
+        compute_patched_metadata, read_embedded_xmp_metadata, read_xmp_file,
+        write_photo_sidecar_metadata,
+    },
 };
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
@@ -790,11 +794,58 @@ async fn rate_photo_handler(
         Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
     };
 
+    let primary_abs = photo
+        .raw_file
+        .as_ref()
+        .or(photo.jpeg_file.as_ref())
+        .or(photo.other_image_file.as_ref())
+        .and_then(|f| resolve_safe_album_file(&local_dir, &f.name).ok());
+
+    let rrdata_path = if photo.edit_sidecar_editor
+        == Some(eridani_core::models::EditorKind::RapidRaw)
+    {
+        photo
+            .edit_sidecar_file
+            .as_ref()
+            .and_then(|f| resolve_safe_album_file(&local_dir, &f.name).ok())
+    } else if config.editor.kind == eridani_core::models::EditorKind::RapidRaw {
+        primary_abs.as_ref().map(|p| {
+            let mut s = p.as_os_str().to_os_string();
+            s.push(".rrdata");
+            PathBuf::from(s)
+        })
+    } else {
+        None
+    };
+
+    let sync_mode = config.editor.sidecar_sync_mode;
     let rating = body.rating;
     let pick_flag = body.pick_flag;
     let label = body.label;
     let write_res = tokio::task::spawn_blocking(move || {
-        write_xmp_cull_metadata_with_label(&xmp_path, rating, pick_flag, label.as_deref())
+        let mut merged = if xmp_path.is_file() {
+            read_xmp_file(&xmp_path).unwrap_or_default()
+        } else {
+            primary_abs
+                .as_deref()
+                .and_then(read_embedded_xmp_metadata)
+                .unwrap_or_default()
+        };
+        if let Some(r) = rating {
+            merged.rating = Some(r.clamp(0, 5));
+        }
+        if let Some(flag) = pick_flag {
+            merged.pick_flag = Some(flag);
+        }
+        if let Some(ref raw_label) = label {
+            let trimmed = raw_label.trim();
+            merged.label = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        write_photo_sidecar_metadata(&xmp_path, rrdata_path.as_deref(), sync_mode, &merged)
     })
     .await;
 
@@ -816,6 +867,58 @@ async fn rate_photo_handler(
             .into_response()
         }
         Ok(Err(err)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn photo_af_points_handler(
+    AxumPath((album_id, photo_id)): AxumPath<(String, String)>,
+) -> Response {
+    let config = load_config();
+    let decoded_album = decode_param(&album_id);
+    let decoded_photo = decode_param(&photo_id);
+    let parsed = match validate_album_id(&decoded_album) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let detail = match get_album_detail(&config, &parsed.normalized_id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Album not found"),
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let Some(photo) = detail.photos.iter().find(|p| p.id == decoded_photo) else {
+        return err_json(StatusCode::NOT_FOUND, "Photo not found");
+    };
+    if photo.location == eridani_core::models::PhotoLocation::Cloud {
+        return Json(eridani_core::models::AfPointsResponse::default()).into_response();
+    }
+    let local_dir = match resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let Some(primary) = photo
+        .raw_file
+        .as_ref()
+        .or(photo.jpeg_file.as_ref())
+        .or(photo.other_image_file.as_ref())
+    else {
+        return Json(eridani_core::models::AfPointsResponse::default()).into_response();
+    };
+    let Ok(photo_abs) = resolve_safe_album_file(&local_dir, &primary.name) else {
+        return Json(eridani_core::models::AfPointsResponse::default()).into_response();
+    };
+    let xmp_abs = photo
+        .xmp_file
+        .as_ref()
+        .and_then(|f| resolve_safe_album_file(&local_dir, &f.name).ok());
+    let size = primary.size;
+    let mtime_ms = primary.mtime_ms;
+    let res = tokio::task::spawn_blocking(move || {
+        extract_af_points(&photo_abs, xmp_abs.as_deref(), size, mtime_ms)
+    })
+    .await;
+    match res {
+        Ok(af) => Json(af).into_response(),
         Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
@@ -1054,7 +1157,7 @@ async fn batch_metadata_handler(
         Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
     };
 
-    let targets: Vec<(String, PathBuf)> = patch
+    let targets: Vec<(String, PathBuf, Option<PathBuf>, Option<PathBuf>, Option<String>)> = patch
         .photo_ids
         .iter()
         .filter_map(|pid| {
@@ -1062,16 +1165,17 @@ async fn batch_metadata_handler(
             if photo.location == eridani_core::models::PhotoLocation::Cloud {
                 return None;
             }
+            let primary_meta = photo
+                .raw_file
+                .as_ref()
+                .or(photo.jpeg_file.as_ref())
+                .or(photo.other_image_file.as_ref())
+                .or(photo.video_file.as_ref())?;
+            let primary_abs = resolve_safe_album_file(&local_dir, &primary_meta.name).ok();
             let rel_xmp = if let Some(ref existing) = photo.xmp_file {
                 existing.name.clone()
             } else {
-                let primary = photo
-                    .raw_file
-                    .as_ref()
-                    .or(photo.jpeg_file.as_ref())
-                    .or(photo.other_image_file.as_ref())
-                    .or(photo.video_file.as_ref())?;
-                let p = Path::new(&primary.name);
+                let p = Path::new(&primary_meta.name);
                 let stem = p
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -1081,8 +1185,30 @@ async fn batch_metadata_handler(
                     None => format!("{}.xmp", stem),
                 }
             };
-            let full = resolve_safe_album_file(&local_dir, &rel_xmp).ok()?;
-            Some((pid.clone(), full))
+            let full_xmp = resolve_safe_album_file(&local_dir, &rel_xmp).ok()?;
+            let rrdata_path = if photo.edit_sidecar_editor
+                == Some(eridani_core::models::EditorKind::RapidRaw)
+            {
+                photo
+                    .edit_sidecar_file
+                    .as_ref()
+                    .and_then(|f| resolve_safe_album_file(&local_dir, &f.name).ok())
+            } else if config.editor.kind == eridani_core::models::EditorKind::RapidRaw {
+                primary_abs.as_ref().map(|p| {
+                    let mut s = p.as_os_str().to_os_string();
+                    s.push(".rrdata");
+                    PathBuf::from(s)
+                })
+            } else {
+                None
+            };
+            Some((
+                pid.clone(),
+                full_xmp,
+                primary_abs,
+                rrdata_path,
+                photo.captured_at.clone(),
+            ))
         })
         .collect();
 
@@ -1090,12 +1216,27 @@ async fn batch_metadata_handler(
     let skipped_count = requested_len.saturating_sub(targets.len());
     let patch_clone = patch.clone();
     let alb_id = parsed.normalized_id.clone();
+    let sync_mode = config.editor.sidecar_sync_mode;
 
     let res = tokio::task::spawn_blocking(move || {
         let mut updated_xmp = std::collections::HashMap::new();
         let mut errors = Vec::new();
-        for (pid, xmp_path) in targets {
-            match apply_xmp_metadata_patch(&xmp_path, &patch_clone) {
+        for (pid, xmp_path, primary_abs, rrdata_path, current_cap) in targets {
+            let base = if xmp_path.is_file() {
+                read_xmp_file(&xmp_path).unwrap_or_default()
+            } else {
+                primary_abs
+                    .as_deref()
+                    .and_then(read_embedded_xmp_metadata)
+                    .unwrap_or_default()
+            };
+            let merged = compute_patched_metadata(base, &patch_clone, current_cap.as_deref());
+            match write_photo_sidecar_metadata(
+                &xmp_path,
+                rrdata_path.as_deref(),
+                sync_mode,
+                &merged,
+            ) {
                 Ok(xmp) => {
                     updated_xmp.insert(pid, xmp);
                 }
@@ -1956,6 +2097,23 @@ async fn run_ingest_handler(Json(payload): Json<IngestRequest>) -> Response {
     }
 }
 
+async fn eject_device_handler(AxumPath(device_id): AxumPath<String>) -> Response {
+    let config = load_config();
+    let devices = list_ingest_devices(&config);
+    let Some(device) = devices.into_iter().find(|d| d.id == device_id) else {
+        return err_json(StatusCode::NOT_FOUND, "Device not found");
+    };
+    let dev_clone = device.clone();
+    match tokio::task::spawn_blocking(move || eject_ingest_device(&dev_clone)).await {
+        Ok(Ok(message)) => {
+            emit_library_changed("device_ejected", None);
+            Json(json!({ "ok": true, "message": message })).into_response()
+        }
+        Ok(Err(err)) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
 async fn sync_jobs_handler() -> impl IntoResponse {
     Json(json!({ "jobs": list_recent_sync_jobs() }))
 }
@@ -2354,6 +2512,10 @@ pub fn build_router() -> Router {
             put(set_album_cover_handler),
         )
         .route(
+            "/api/albums/{albumId}/photos/{photoId}/af-points",
+            get(photo_af_points_handler),
+        )
+        .route(
             "/api/albums/{albumId}/proxies/{photoId}",
             get(album_proxy_handler),
         )
@@ -2401,6 +2563,10 @@ pub fn build_router() -> Router {
         .route(
             "/api/ingest/devices/{deviceId}/thumb",
             get(device_thumb_handler),
+        )
+        .route(
+            "/api/ingest/devices/{deviceId}/eject",
+            post(eject_device_handler),
         )
         .route("/api/ingest/run", post(run_ingest_handler))
         .route("/api/sync/jobs", get(sync_jobs_handler))

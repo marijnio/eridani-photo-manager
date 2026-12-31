@@ -132,11 +132,10 @@ pub fn classify_file_kind_with_custom(filename: &str, custom_exts: &[String]) ->
         .and_then(|s| s.to_str())
         .unwrap_or("");
     match ext {
-        "dng" | "arw" | "cr2" | "cr3" | "nef" | "raf" | "orf" | "rw2" | "pef" | "srw" => {
-            FileKind::Raw
-        }
+        "dng" | "arw" | "cr2" | "cr3" | "nef" | "nrw" | "raf" | "orf" | "rw2" | "pef" | "srw"
+        | "3fr" | "x3f" => FileKind::Raw,
         "jpg" | "jpeg" => FileKind::Jpeg,
-        "png" | "tif" | "tiff" | "heic" | "webp" => FileKind::Image,
+        "png" | "tif" | "tiff" | "heic" | "heif" | "hif" | "avif" | "webp" => FileKind::Image,
         "mov" | "mp4" | "m4v" | "avi" | "mkv" | "webm" => FileKind::Video,
         _ => FileKind::Other,
     }
@@ -154,17 +153,23 @@ fn is_media_ext(ext_lower: &str) -> bool {
             | "cr2"
             | "cr3"
             | "nef"
+            | "nrw"
             | "raf"
             | "orf"
             | "rw2"
             | "pef"
             | "srw"
+            | "3fr"
+            | "x3f"
             | "jpg"
             | "jpeg"
             | "png"
             | "tif"
             | "tiff"
             | "heic"
+            | "heif"
+            | "hif"
+            | "avif"
             | "webp"
             | "mov"
             | "mp4"
@@ -1323,6 +1328,7 @@ pub fn group_files_into_photo_units_with_rules(
                 edited_thumbnail_url,
                 edited_preview_cached: false,
                 proxy_cached: false,
+                date_overridden: false,
             },
         );
     }
@@ -1496,6 +1502,7 @@ pub fn group_files_into_photo_units_with_rules(
             edited_thumbnail_url: None,
             edited_preview_cached: false,
             proxy_cached: false,
+            date_overridden: false,
         });
     }
 
@@ -1859,7 +1866,18 @@ pub fn hydrate_photo_units(dir: &Path, units: Vec<PhotoUnit>, editor_kind: Edito
                 }
                 _ => false,
             };
-            unit.xmp = merge_sidecar_metadata(xmp_meta, rrdata_meta, prefer_rrdata);
+            let mut merged_meta = merge_sidecar_metadata(xmp_meta, rrdata_meta, prefer_rrdata);
+            if merged_meta.is_none() {
+                if let Some(src) = unit
+                    .jpeg_file
+                    .as_ref()
+                    .or(unit.raw_file.as_ref())
+                    .or(unit.other_image_file.as_ref())
+                {
+                    merged_meta = crate::xmp::read_embedded_xmp_metadata(&dir.join(&src.name));
+                }
+            }
+            unit.xmp = merged_meta;
 
             unit.edited_preview_cached = match (
                 unit.edit_sidecar_file.as_ref(),
@@ -1897,6 +1915,16 @@ pub fn hydrate_photo_units(dir: &Path, units: Vec<PhotoUnit>, editor_kind: Edito
                     unit.captured_at = Some(cap.clone());
                 }
                 unit.exif = Some(exif);
+            }
+            if let Some(dc) = unit
+                .xmp
+                .as_ref()
+                .and_then(|m| m.date_created.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                unit.captured_at = Some(dc.to_string());
+                unit.date_overridden = true;
             }
             unit
         })

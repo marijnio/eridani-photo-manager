@@ -28,6 +28,30 @@ pub enum EditorKind {
     Custom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarSyncMode {
+    #[default]
+    StandardXmp,
+    DualSync,
+    RapidRawNative,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestMetadataPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copyright: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_terms: Option<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorConfig {
@@ -41,6 +65,8 @@ pub struct EditorConfig {
     pub sidecar_extensions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_command_template: Option<String>,
+    #[serde(default)]
+    pub sidecar_sync_mode: SidecarSyncMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,6 +343,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub ingest_raw_subfolder: String,
     #[serde(default)]
+    pub ingest_filename_template: String,
+    #[serde(default)]
+    pub ingest_metadata_presets: Vec<IngestMetadataPreset>,
+    #[serde(default)]
     pub folder_rules: FolderRulesConfig,
     #[serde(default)]
     pub sandbox_active: bool,
@@ -457,6 +487,10 @@ pub struct ArchiveConfigFile {
     pub ingest_folder_template: String,
     #[serde(default)]
     pub ingest_raw_subfolder: String,
+    #[serde(default)]
+    pub ingest_filename_template: String,
+    #[serde(default)]
+    pub ingest_metadata_presets: Vec<IngestMetadataPreset>,
     #[serde(default)]
     pub folder_rules: FolderRulesConfig,
     #[serde(default)]
@@ -629,6 +663,8 @@ pub struct AppConfigPatch {
     pub roots: Option<Vec<LibraryRoot>>,
     pub ingest_folder_template: Option<String>,
     pub ingest_raw_subfolder: Option<String>,
+    pub ingest_filename_template: Option<String>,
+    pub ingest_metadata_presets: Option<Vec<IngestMetadataPreset>>,
     pub folder_rules: Option<FolderRulesConfig>,
     pub sandbox_active: Option<bool>,
     pub auto_warm_previews: Option<bool>,
@@ -681,6 +717,14 @@ pub struct XmpMetadata {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copyright: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_terms: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_created: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -696,6 +740,8 @@ pub struct ExifSummary {
     pub lens_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focal_length: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focal_length_35mm: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aperture: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -710,6 +756,14 @@ pub struct ExifSummary {
     pub exposure_bias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metering_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_balance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -775,6 +829,8 @@ pub struct PhotoUnit {
     pub edited_preview_cached: bool,
     #[serde(default)]
     pub proxy_cached: bool,
+    #[serde(default)]
+    pub date_overridden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -993,6 +1049,16 @@ pub struct IngestCandidatePhoto {
     pub existing_album_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_model: Option<String>,
+    #[serde(default)]
+    pub has_raw: bool,
+    #[serde(default)]
+    pub has_jpeg: bool,
+    #[serde(default)]
+    pub has_video: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1031,6 +1097,30 @@ pub struct IngestRequest {
     pub raw_subfolder: Option<String>,
     #[serde(default)]
     pub verify_checksums: bool,
+    #[serde(default)]
+    pub filename_template: Option<String>,
+    #[serde(default)]
+    pub job_code: Option<String>,
+    #[serde(default)]
+    pub backup_dir: Option<String>,
+    #[serde(default)]
+    pub auto_push_to_cloud: bool,
+    #[serde(default)]
+    pub metadata_preset_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub creator: Option<String>,
+    #[serde(default)]
+    pub copyright: Option<String>,
+    #[serde(default)]
+    pub usage_terms: Option<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub write_checksum_manifest: bool,
 }
 
 fn default_true() -> bool {
@@ -1048,6 +1138,16 @@ pub struct IngestResult {
     pub bytes_copied: u64,
     #[serde(default)]
     pub verified_files: usize,
+    #[serde(default)]
+    pub backup_copied_files: usize,
+    #[serde(default)]
+    pub backup_verified_files: usize,
+    #[serde(default)]
+    pub backup_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
+    #[serde(default)]
+    pub auto_push_triggered: bool,
     pub errors: Vec<String>,
 }
 
@@ -1475,6 +1575,16 @@ pub struct BatchMetadataPatch {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copyright: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_terms: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_created: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_shift_seconds: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1749,4 +1859,59 @@ pub struct CollectionDetail {
     #[serde(default)]
     pub missing_items: Vec<CollectionItemRef>,
     pub editor_cli: EditorCliInfo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfPointKind {
+    AfPoint,
+    Face,
+    Eye,
+    Subject,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfRegion {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub kind: AfPointKind,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfPointsResponse {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub regions: Vec<AfRegion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestManifestEntry {
+    pub name: String,
+    pub original_name: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestManifest {
+    pub album_id: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub files: Vec<IngestManifestEntry>,
 }

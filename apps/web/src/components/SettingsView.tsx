@@ -19,6 +19,7 @@ import {
   EditorConfig,
   EditorKind,
   FolderRulesConfig,
+  IngestMetadataPreset,
   LibraryRoot,
   MetadataPolicy,
   PublishProfile,
@@ -27,6 +28,7 @@ import {
   PublishTargetKind,
   PublishTargetTestResult,
   SandboxStatus,
+  SidecarSyncMode,
 } from '@eridani/shared';
 import { api } from '../api/client';
 import { isDesktopApp, pickNativeDirectory, pickNativeFile } from '../api/desktop';
@@ -670,6 +672,129 @@ export function SettingsView({
             that subfolder while companion JPEGs and videos stay in the album root.
           </span>
         </div>
+
+        <div className="field">
+          <label htmlFor="cfg-ingest-fn-tpl">Default Ingest Filename Template (optional)</label>
+          <input
+            id="cfg-ingest-fn-tpl"
+            className="input mono"
+            placeholder="Leave blank to preserve camera filenames"
+            value={form.ingestFilenameTemplate ?? ''}
+            onChange={(e) => setForm({ ...form, ingestFilenameTemplate: e.target.value })}
+          />
+          <span className="field-hint">
+            Tokens: <span className="mono">{'{dateCompact}'}</span>,{' '}
+            <span className="mono">{'{time}'}</span>, <span className="mono">{'{camera}'}</span>,{' '}
+            <span className="mono">{'{lens}'}</span>, <span className="mono">{'{seq}'}</span>,{' '}
+            <span className="mono">{'{seq:3}'}</span>, <span className="mono">{'{jobCode}'}</span>,{' '}
+            <span className="mono">{'{orig}'}</span>.
+          </span>
+        </div>
+
+        <div className="field">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <label style={{ margin: 0 }}>Ingest Metadata &amp; Rights Presets</label>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                const next: IngestMetadataPreset = {
+                  id: `preset-${Date.now().toString(36)}`,
+                  name: 'New Preset',
+                  creator: '',
+                  copyright: '© {year} ',
+                  usageTerms: '',
+                  keywords: [],
+                };
+                setForm({
+                  ...form,
+                  ingestMetadataPresets: [...(form.ingestMetadataPresets ?? []), next],
+                });
+              }}
+            >
+              <Plus size={13} />
+              Add Preset
+            </button>
+          </div>
+          {(form.ingestMetadataPresets ?? []).length === 0 ? (
+            <span className="field-hint">
+              Create reusable presets to stamp Creator, Copyright (with{' '}
+              <span className="mono">{'{year}'}</span> capture-year macro), Usage Terms, and default
+              keywords into <span className="mono">.xmp</span> sidecars during camera ingest.
+            </span>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 6 }}>
+              {(form.ingestMetadataPresets ?? []).map((preset, idx) => {
+                const updatePreset = (patch: Partial<IngestMetadataPreset>) => {
+                  const list = [...(form.ingestMetadataPresets ?? [])];
+                  list[idx] = { ...list[idx], ...patch };
+                  setForm({ ...form, ingestMetadataPresets: list });
+                };
+                return (
+                  <div key={preset.id} className="preset-editor-card">
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <input
+                        className="input"
+                        placeholder="Preset name"
+                        value={preset.name}
+                        onChange={(e) => updatePreset({ name: e.target.value })}
+                        style={{ flex: 1 }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        title="Remove preset"
+                        onClick={() => {
+                          const list = (form.ingestMetadataPresets ?? []).filter(
+                            (_, i) => i !== idx,
+                          );
+                          setForm({ ...form, ingestMetadataPresets: list });
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                    <div className="field-row">
+                      <input
+                        className="input"
+                        placeholder="Creator"
+                        value={preset.creator ?? ''}
+                        onChange={(e) => updatePreset({ creator: e.target.value })}
+                      />
+                      <input
+                        className="input"
+                        placeholder="Copyright (e.g. © {year} Name)"
+                        value={preset.copyright ?? ''}
+                        onChange={(e) => updatePreset({ copyright: e.target.value })}
+                      />
+                    </div>
+                    <div className="field-row">
+                      <input
+                        className="input"
+                        placeholder="Usage terms (optional)"
+                        value={preset.usageTerms ?? ''}
+                        onChange={(e) => updatePreset({ usageTerms: e.target.value })}
+                      />
+                      <input
+                        className="input"
+                        placeholder="Default keywords (comma-separated)"
+                        value={(preset.keywords ?? []).join(', ')}
+                        onChange={(e) =>
+                          updatePreset({
+                            keywords: e.target.value
+                              .split(',')
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </section>
 
       <section className="panel-card">
@@ -916,6 +1041,34 @@ export function SettingsView({
             <span className="mono">.pp3</span>, <span className="mono">.arp</span>,{' '}
             <span className="mono">.dop</span>, <span className="mono">.cos</span>, Darktable{' '}
             <span className="mono">.xmp</span>) are always recognized automatically.
+          </span>
+        </div>
+
+        <div className="field">
+          <label htmlFor="cfg-sidecar-sync-mode">Sidecar Metadata Sync Mode</label>
+          <select
+            id="cfg-sidecar-sync-mode"
+            className="select"
+            value={form.editor.sidecarSyncMode ?? 'standard_xmp'}
+            onChange={(e) =>
+              setForm({
+                ...form,
+                editor: {
+                  ...form.editor,
+                  sidecarSyncMode: e.target.value as SidecarSyncMode,
+                },
+              })
+            }
+          >
+            <option value="standard_xmp">Standard XMP (.xmp only — default)</option>
+            <option value="dual_sync">Dual-Sync (.xmp + RapidRAW .rrdata)</option>
+            <option value="rapid_raw_native">RapidRAW Native (.rrdata primary)</option>
+          </select>
+          <span className="field-hint">
+            In <strong>Dual-Sync</strong> mode, ratings, flags, labels, keywords, and rights updates
+            write atomically to both <span className="mono">.xmp</span> and{' '}
+            <span className="mono">.rrdata</span> while preserving RapidRAW adjustments and masks
+            verbatim.
           </span>
         </div>
 

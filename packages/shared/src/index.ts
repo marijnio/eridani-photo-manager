@@ -15,6 +15,17 @@ export type EditorKind =
   | 'generic'
   | 'custom';
 
+export type SidecarSyncMode = 'standard_xmp' | 'dual_sync' | 'rapid_raw_native';
+
+export interface IngestMetadataPreset {
+  id: string;
+  name: string;
+  creator?: string;
+  copyright?: string;
+  usageTerms?: string;
+  keywords: string[];
+}
+
 export interface EditorConfig {
   kind: EditorKind;
   name: string;
@@ -22,6 +33,7 @@ export interface EditorConfig {
   cliPath?: string;
   sidecarExtensions: string[];
   exportCommandTemplate?: string;
+  sidecarSyncMode?: SidecarSyncMode;
 }
 
 export interface EditorCliInfo {
@@ -223,6 +235,10 @@ export interface AppConfig {
   ingestFolderTemplate: string;
   /** Optional subfolder inside ingested albums for RAW files (empty = flat alongside JPEGs) */
   ingestRawSubfolder: string;
+  /** Optional filename renaming template for ingest (empty = preserve camera filenames) */
+  ingestFilenameTemplate?: string;
+  /** Portable metadata/rights presets available during ingest */
+  ingestMetadataPresets?: IngestMetadataPreset[];
   /** Role-based rules for subfolders inside album directories */
   folderRules: FolderRulesConfig;
   /** Whether sandbox mode is active */
@@ -251,6 +267,10 @@ export interface XmpMetadata {
   keywords: string[];
   title?: string;
   caption?: string;
+  creator?: string;
+  copyright?: string;
+  usageTerms?: string;
+  dateCreated?: string;
 }
 
 export interface ExifSummary {
@@ -259,6 +279,7 @@ export interface ExifSummary {
   cameraModel?: string;
   lensModel?: string;
   focalLength?: string;
+  focalLength35mm?: string;
   aperture?: string;
   shutterSpeed?: string;
   iso?: number;
@@ -266,6 +287,10 @@ export interface ExifSummary {
   height?: number;
   exposureBias?: string;
   meteringMode?: string;
+  whiteBalance?: string;
+  flash?: string;
+  exposureProgram?: string;
+  colorSpace?: string;
 }
 
 export interface ExportFileEntry {
@@ -307,6 +332,8 @@ export interface PhotoUnit {
   editedPreviewCached?: boolean;
   /** True when an offline WebP photo proxy is cached in redb */
   proxyCached?: boolean;
+  /** True when capturedAt is overridden via XMP xmp:CreateDate */
+  dateOverridden?: boolean;
 }
 
 export interface AlbumSummary {
@@ -428,6 +455,11 @@ export interface IngestCandidatePhoto {
   alreadyImported: boolean;
   existingAlbumId?: string;
   previewPath?: string;
+  cameraModel?: string;
+  lensModel?: string;
+  hasRaw?: boolean;
+  hasJpeg?: boolean;
+  hasVideo?: boolean;
 }
 
 export interface IngestDateGroup {
@@ -457,6 +489,18 @@ export interface IngestRequest {
   skipAlreadyImported: boolean;
   rawSubfolder?: string;
   verifyChecksums?: boolean;
+  filenameTemplate?: string;
+  jobCode?: string;
+  backupDir?: string;
+  autoPushToCloud?: boolean;
+  metadataPresetId?: string;
+  title?: string;
+  caption?: string;
+  creator?: string;
+  copyright?: string;
+  usageTerms?: string;
+  keywords?: string[];
+  writeChecksumManifest?: boolean;
 }
 
 export interface IngestResult {
@@ -467,6 +511,11 @@ export interface IngestResult {
   skippedPhotos: number;
   bytesCopied: number;
   verifiedFiles?: number;
+  backupCopiedFiles?: number;
+  backupVerifiedFiles?: number;
+  backupWarnings?: string[];
+  manifestPath?: string;
+  autoPushTriggered?: boolean;
   errors: string[];
 }
 
@@ -852,6 +901,29 @@ export interface BatchMetadataPatch {
   removeKeywords?: string[];
   title?: string;
   caption?: string;
+  creator?: string;
+  copyright?: string;
+  usageTerms?: string;
+  dateCreated?: string;
+  dateShiftSeconds?: number;
+}
+
+export type AfPointKind = 'af_point' | 'face' | 'eye' | 'subject';
+
+export interface AfRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  kind: AfPointKind;
+  selected: boolean;
+  label?: string;
+}
+
+export interface AfPointsResponse {
+  available: boolean;
+  source?: string;
+  regions: AfRegion[];
 }
 
 export interface BatchMetadataResult {

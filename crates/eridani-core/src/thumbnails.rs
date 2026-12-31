@@ -74,7 +74,19 @@ pub struct ThumbnailOutput {
 pub fn is_raw_extension(ext_lower: &str) -> bool {
     matches!(
         ext_lower,
-        "dng" | "arw" | "cr2" | "cr3" | "nef" | "raf" | "orf" | "rw2" | "pef" | "srw"
+        "dng"
+            | "arw"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "nrw"
+            | "raf"
+            | "orf"
+            | "rw2"
+            | "pef"
+            | "srw"
+            | "3fr"
+            | "x3f"
     )
 }
 
@@ -2009,9 +2021,9 @@ mod tests {
         .unwrap();
         assert_eq!(out.content_type, "image/webp");
 
-        // Wait briefly for the spawned piggyback Preview encode to finish.
+        // Wait for the spawned piggyback Preview encode to finish (generous budget for debug builds).
         let mut found = false;
-        for _ in 0..40 {
+        for _ in 0..160 {
             if preview_path.is_file() {
                 found = true;
                 break;

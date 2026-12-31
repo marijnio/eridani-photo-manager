@@ -9,9 +9,13 @@ use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 use std::sync::{OnceLock, RwLock};
 
+const EXIF_CACHE_SCHEMA_VERSION: u8 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExifCacheEntry {
+    #[serde(default)]
+    schema_version: u8,
     size: u64,
     mtime_ms: f64,
     summary: ExifSummary,
@@ -29,7 +33,9 @@ pub fn reset_exif_memory_cache() {
 }
 
 fn entry_matches(entry: &ExifCacheEntry, size: u64, mtime_ms: f64) -> bool {
-    entry.size == size && (entry.mtime_ms - mtime_ms).abs() < 1000.0
+    entry.schema_version == EXIF_CACHE_SCHEMA_VERSION
+        && entry.size == size
+        && (entry.mtime_ms - mtime_ms).abs() < 1000.0
 }
 
 fn format_shutter_speed(exposure_time: f64) -> Option<String> {
@@ -72,6 +78,50 @@ fn format_metering_mode(code: u32) -> Option<String> {
         _ => return None,
     };
     Some(label.to_string())
+}
+
+fn format_white_balance(code: u32) -> Option<String> {
+    match code {
+        0 => Some("Auto".to_string()),
+        1 => Some("Manual".to_string()),
+        _ => None,
+    }
+}
+
+fn format_flash(code: u32) -> Option<String> {
+    if code == 0 {
+        return Some("Did not fire".to_string());
+    }
+    let fired = (code & 0x01) != 0;
+    if fired {
+        Some("Fired".to_string())
+    } else {
+        Some("Off".to_string())
+    }
+}
+
+fn format_exposure_program(code: u32) -> Option<String> {
+    let label = match code {
+        1 => "Manual",
+        2 => "Program AE",
+        3 => "Aperture Priority",
+        4 => "Shutter Priority",
+        5 => "Creative",
+        6 => "Action",
+        7 => "Portrait",
+        8 => "Landscape",
+        _ => return None,
+    };
+    Some(label.to_string())
+}
+
+fn format_color_space(code: u32) -> Option<String> {
+    match code {
+        1 => Some("sRGB".to_string()),
+        2 => Some("Adobe RGB".to_string()),
+        0xFFFF => Some("Uncalibrated".to_string()),
+        _ => None,
+    }
 }
 
 fn field_string(exif: &exif::Exif, tag: Tag) -> Option<String> {
@@ -179,6 +229,10 @@ pub fn read_exif_summary(path: &Path, size: u64, mtime_ms: f64) -> ExifSummary {
             let mut cursor = Cursor::new(buf);
             Reader::new().read_from_container(&mut cursor).ok()
         })
+        .or_else(|| {
+            crate::dng_preview::extract_cr3_exif_tiff_bytes(path)
+                .and_then(|tiff| Reader::new().read_raw(tiff).ok())
+        })
         .map(|exif| {
             let dt = field_string(&exif, Tag::DateTimeOriginal)
                 .or_else(|| field_string(&exif, Tag::DateTimeDigitized))
@@ -186,6 +240,11 @@ pub fn read_exif_summary(path: &Path, size: u64, mtime_ms: f64) -> ExifSummary {
 
             let focal_length =
                 field_f64(&exif, Tag::FocalLength).map(|f| format!("{}mm", f.round() as i64));
+            let focal_length_35mm = exif
+                .get_field(Tag::FocalLengthIn35mmFilm, In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+                .filter(|&v| v > 0)
+                .map(|v| format!("{}mm", v));
             let aperture = field_f64(&exif, Tag::FNumber).map(|f| {
                 let rounded = (f * 10.0).round() / 10.0;
                 format!("f/{}", rounded)
@@ -209,6 +268,22 @@ pub fn read_exif_summary(path: &Path, size: u64, mtime_ms: f64) -> ExifSummary {
                 .get_field(Tag::MeteringMode, In::PRIMARY)
                 .and_then(|f| f.value.get_uint(0))
                 .and_then(format_metering_mode);
+            let white_balance = exif
+                .get_field(Tag::WhiteBalance, In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+                .and_then(format_white_balance);
+            let flash = exif
+                .get_field(Tag::Flash, In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+                .and_then(format_flash);
+            let exposure_program = exif
+                .get_field(Tag::ExposureProgram, In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+                .and_then(format_exposure_program);
+            let color_space = exif
+                .get_field(Tag::ColorSpace, In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+                .and_then(format_color_space);
 
             ExifSummary {
                 captured_at: dt,
@@ -216,6 +291,7 @@ pub fn read_exif_summary(path: &Path, size: u64, mtime_ms: f64) -> ExifSummary {
                 camera_model: field_string(&exif, Tag::Model),
                 lens_model: field_string(&exif, Tag::LensModel),
                 focal_length,
+                focal_length_35mm,
                 aperture,
                 shutter_speed,
                 iso,
@@ -223,11 +299,16 @@ pub fn read_exif_summary(path: &Path, size: u64, mtime_ms: f64) -> ExifSummary {
                 height,
                 exposure_bias,
                 metering_mode,
+                white_balance,
+                flash,
+                exposure_program,
+                color_space,
             }
         })
         .unwrap_or_default();
 
     let entry = ExifCacheEntry {
+        schema_version: EXIF_CACHE_SCHEMA_VERSION,
         size,
         mtime_ms,
         summary: summary.clone(),
@@ -262,6 +343,15 @@ mod tests {
         assert_eq!(format_metering_mode(6).as_deref(), Some("Partial"));
         assert_eq!(format_metering_mode(0), None);
         assert_eq!(format_metering_mode(255), None);
+
+        assert_eq!(format_white_balance(0).as_deref(), Some("Auto"));
+        assert_eq!(format_white_balance(1).as_deref(), Some("Manual"));
+        assert_eq!(format_flash(0).as_deref(), Some("Did not fire"));
+        assert_eq!(format_flash(0x09).as_deref(), Some("Fired"));
+        assert_eq!(format_flash(0x10).as_deref(), Some("Off"));
+        assert_eq!(format_exposure_program(3).as_deref(), Some("Aperture Priority"));
+        assert_eq!(format_color_space(1).as_deref(), Some("sRGB"));
+        assert_eq!(format_color_space(2).as_deref(), Some("Adobe RGB"));
     }
 
     #[test]
@@ -277,11 +367,13 @@ mod tests {
 
         let fake_path = tmp.path().join("shot.jpg");
         let entry = ExifCacheEntry {
+            schema_version: EXIF_CACHE_SCHEMA_VERSION,
             size: 42_000,
             mtime_ms: 1_700_000_000_000.0,
             summary: ExifSummary {
                 camera_model: Some("Leica Q3".to_string()),
                 iso: Some(400),
+                color_space: Some("sRGB".to_string()),
                 ..ExifSummary::default()
             },
         };
@@ -294,6 +386,19 @@ mod tests {
         let loaded = read_exif_summary(&fake_path, 42_000, 1_700_000_000_000.0);
         assert_eq!(loaded.camera_model.as_deref(), Some("Leica Q3"));
         assert_eq!(loaded.iso, Some(400));
+        assert_eq!(loaded.color_space.as_deref(), Some("sRGB"));
+
+        // Older schema_version must be invalidated on read
+        let stale = ExifCacheEntry {
+            schema_version: 0,
+            size: 42_000,
+            mtime_ms: 1_700_000_000_000.0,
+            summary: ExifSummary {
+                camera_model: Some("Stale".to_string()),
+                ..ExifSummary::default()
+            },
+        };
+        assert!(!entry_matches(&stale, 42_000, 1_700_000_000_000.0));
 
         if let Some(p) = prev {
             std::env::set_var("ERIDANI_HOME", p);

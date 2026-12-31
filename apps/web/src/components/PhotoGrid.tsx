@@ -1615,6 +1615,27 @@ export function PhotoGrid({
               : undefined
           }
           onAddToCollection={onAddToCollection}
+          onMovePhotoToDatedAlbum={
+            onMovePhotos
+              ? async (p, targetDate) => {
+                  const dateRe = /^(\d{4}-\d{2}-\d{2})/;
+                  const segments = album.id.split('/');
+                  const leafIdx = segments.length - 1;
+                  const m = dateRe.exec(segments[leafIdx]);
+                  if (!m) return;
+                  const oldYear = m[1].slice(0, 4);
+                  const newYear = targetDate.slice(0, 4);
+                  segments[leafIdx] = segments[leafIdx].replace(dateRe, targetDate);
+                  if (leafIdx > 0 && segments[leafIdx - 1] === oldYear) {
+                    segments[leafIdx - 1] = newYear;
+                  }
+                  const targetAlbumId = segments.join('/');
+                  if (targetAlbumId !== album.id) {
+                    await onMovePhotos(album.id, [p.id], targetAlbumId);
+                  }
+                }
+              : undefined
+          }
           onEditedPreviewCached={(photoId) => onEditedPreviewCached?.(album.id, photoId)}
         />
       )}

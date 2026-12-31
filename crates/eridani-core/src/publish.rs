@@ -2636,6 +2636,7 @@ mod tests {
             edited_thumbnail_url: None,
             edited_preview_cached: false,
             proxy_cached: false,
+            date_overridden: false,
         }
     }
 

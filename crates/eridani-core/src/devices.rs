@@ -48,9 +48,119 @@ pub fn get_disk_stats(path: &Path) -> (Option<u64>, Option<u64>) {
     (Some(free), Some(total))
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+pub fn get_disk_stats(path: &Path) -> (Option<u64>, Option<u64>) {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free_avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
+    };
+    if ok != 0 {
+        (Some(free_avail), Some(total))
+    } else {
+        (None, None)
+    }
+}
+
+#[cfg(all(not(unix), not(target_os = "windows")))]
 pub fn get_disk_stats(_path: &Path) -> (Option<u64>, Option<u64>) {
     (None, None)
+}
+
+pub fn eject_ingest_device(device: &IngestDevice) -> anyhow::Result<String> {
+    if !matches!(
+        device.kind,
+        IngestDeviceKind::SdCard | IngestDeviceKind::Camera
+    ) {
+        anyhow::bail!(
+            "Refusing to eject non-removable source \"{}\"",
+            device.name
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("diskutil")
+            .args(["eject", &device.mount_path])
+            .output()?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            anyhow::bail!(
+                "Failed to eject {}: {}",
+                device.name,
+                if !stderr.is_empty() { stderr } else { stdout }
+            );
+        }
+        return Ok(format!("Ejected {}", device.name));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let dev_source = std::process::Command::new("findmnt")
+            .args(["-no", "SOURCE", &device.mount_path])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(src) = dev_source {
+            let out = std::process::Command::new("udisksctl")
+                .args(["unmount", "-b", &src])
+                .output();
+            if let Ok(o) = out {
+                if o.status.success() {
+                    return Ok(format!("Unmounted {}", device.name));
+                }
+            }
+        }
+        let out = std::process::Command::new("umount")
+            .arg(&device.mount_path)
+            .output()?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            anyhow::bail!("Failed to unmount {}: {}", device.name, stderr);
+        }
+        return Ok(format!("Unmounted {}", device.name));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let drive = device
+            .mount_path
+            .trim_end_matches('\\')
+            .replace('\'', "''");
+        let script = format!(
+            "$shell = New-Object -ComObject Shell.Application; $item = $shell.Namespace(17).ParseName('{}'); if ($item -eq $null) {{ throw 'Drive not found' }}; $item.InvokeVerb('Eject')",
+            drive
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            anyhow::bail!("Failed to eject {}: {}", device.name, stderr);
+        }
+        return Ok(format!("Ejected {}", device.name));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        anyhow::bail!("Safe eject is not supported on this platform")
+    }
 }
 
 pub fn list_ingest_devices(config: &AppConfig) -> Vec<IngestDevice> {

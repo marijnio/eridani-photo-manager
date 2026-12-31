@@ -1,3 +1,4 @@
+pub mod af_points;
 pub mod cache_db;
 pub mod collections;
 pub mod config;

@@ -12,9 +12,26 @@ interface HistogramStats {
 const LOGICAL_W = 280;
 const LOGICAL_H = 84;
 
+function readHistogramScale(): 'lin' | 'log' {
+  try {
+    return window.localStorage.getItem('eridani.histogram.scale') === 'log' ? 'log' : 'lin';
+  } catch {
+    return 'lin';
+  }
+}
+
 export function Histogram({ imageUrl }: HistogramProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [stats, setStats] = useState<HistogramStats | null>(null);
+  const [scale, setScale] = useState<'lin' | 'log'>(() => readHistogramScale());
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('eridani.histogram.scale', scale);
+    } catch {
+      // ignore storage errors
+    }
+  }, [scale]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -109,12 +126,16 @@ export function Histogram({ imageUrl }: HistogramProps) {
             ctx.stroke();
           }
 
+          const useLog = scale === 'log';
+          const denom = useLog ? Math.log1p(maxBin) : maxBin;
+
           const drawChannel = (bins: Uint32Array, fill: string, stroke?: string) => {
             ctx.beginPath();
             ctx.moveTo(0, LOGICAL_H);
             for (let i = 0; i < 256; i += 1) {
               const x = (i / 255) * LOGICAL_W;
-              const norm = Math.min(1, bins[i] / maxBin);
+              const raw = useLog ? Math.log1p(bins[i]) : bins[i];
+              const norm = Math.min(1, raw / denom);
               const y = LOGICAL_H - norm * (LOGICAL_H - 4);
               ctx.lineTo(x, y);
             }
@@ -151,13 +172,32 @@ export function Histogram({ imageUrl }: HistogramProps) {
       cancelled = true;
       if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
-  }, [imageUrl]);
+  }, [imageUrl, scale]);
 
   const shadowWarn = stats !== null && stats.shadowClipPct >= 0.5;
   const highlightWarn = stats !== null && stats.highlightClipPct >= 0.5;
 
   return (
     <div className="histogram-card">
+      <div className="histogram-header-row">
+        <span className="histogram-label">Histogram</span>
+        <div className="histogram-scale-toggle" role="group" aria-label="Histogram scale">
+          <button
+            type="button"
+            className={`histogram-scale-btn ${scale === 'lin' ? 'active' : ''}`}
+            onClick={() => setScale('lin')}
+          >
+            Lin
+          </button>
+          <button
+            type="button"
+            className={`histogram-scale-btn ${scale === 'log' ? 'active' : ''}`}
+            onClick={() => setScale('log')}
+          >
+            Log
+          </button>
+        </div>
+      </div>
       <canvas ref={canvasRef} className="histogram-canvas" aria-label="RGB and luminance histogram" />
       {stats && (
         <div className="histogram-meta">
