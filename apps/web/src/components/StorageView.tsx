@@ -32,6 +32,7 @@ export function StorageView({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [confirmMode, setConfirmMode] = useState<'batch' | string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -94,6 +95,22 @@ export function StorageView({
       .filter((a) => a.safeToOffload)
       .map((a) => a.albumId);
     setSelectedIds(new Set(safeIds));
+  };
+
+  const handleClearPreviewCache = async () => {
+    setClearingCache(true);
+    try {
+      const res = await api.clearPreviewCache();
+      onNotify(
+        `Cleared ${res.clearedFiles} cached preview file(s) (${formatBytes(res.freedBytes)}). Offline proxies preserved.`,
+        'success',
+      );
+      await loadOverview();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to clear preview cache', 'error');
+    } finally {
+      setClearingCache(false);
+    }
   };
 
   const runOffload = async (ids: string[]) => {
@@ -192,7 +209,21 @@ export function StorageView({
           <div className="summary-label">Local Cache</div>
           <div className="summary-value">{formatBytes(overview.cacheBytes)}</div>
           <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
-            Proxies, covers, EXIF &amp; search index
+            Previews: {formatBytes(overview.thumbsCacheBytes ?? 0)} · Proxies &amp; DB:{' '}
+            {formatBytes(Math.max(0, overview.cacheBytes - (overview.thumbsCacheBytes ?? 0)))}
+          </div>
+          <div style={{ marginTop: 8 }}>
+            <button
+              id="btn-clear-preview-cache"
+              type="button"
+              className="btn btn-sm"
+              disabled={clearingCache || (overview.thumbsCacheBytes ?? 0) === 0}
+              onClick={handleClearPreviewCache}
+              title="Delete disposable thumbnail and preview WebP files while preserving offline cloud proxies"
+            >
+              <Trash2 size={12} />
+              {clearingCache ? 'Clearing…' : 'Clear Preview Cache'}
+            </button>
           </div>
         </div>
       </div>

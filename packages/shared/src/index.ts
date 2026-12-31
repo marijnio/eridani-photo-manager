@@ -187,6 +187,8 @@ export interface FsBrowseResponse {
   shortcuts: FsShortcut[];
 }
 
+export type AutoWarmEditsMode = 'off' | 'sidecar_save' | 'open_album_and_save';
+
 export interface AppConfig {
   archiveId?: string;
   archiveName?: string;
@@ -225,6 +227,12 @@ export interface AppConfig {
   folderRules: FolderRulesConfig;
   /** Whether sandbox mode is active */
   sandboxActive: boolean;
+  /** Proactively warm 1800px Lightbox previews in the background */
+  autoWarmPreviews?: boolean;
+  /** Automatically render RAW edited previews in the background */
+  autoWarmEditedPreviews?: AutoWarmEditsMode;
+  /** Soft LRU disk budget (in MB) for disposable thumbnail & preview cache */
+  previewCacheMaxMb?: number;
 }
 
 export type FileKind = 'raw' | 'jpeg' | 'image' | 'video' | 'edit_sidecar' | 'xmp' | 'other';
@@ -617,6 +625,11 @@ export type ServerEvent =
       albumId?: string;
     }
   | {
+      type: 'edited_preview_ready';
+      albumId: string;
+      photoId: string;
+    }
+  | {
       type: 'devices_changed';
       devices: IngestDevice[];
     }
@@ -899,6 +912,7 @@ export interface StorageOverview {
   localOnlyBytes: number;
   offloadedBytes: number;
   cacheBytes: number;
+  thumbsCacheBytes?: number;
   localAlbumCount: number;
   syncedLocalAlbumCount: number;
   offloadedAlbumCount: number;

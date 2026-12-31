@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   AppConfig,
+  AutoWarmEditsMode,
   CloudConnectionStatus,
   DetectedEditor,
   EditorConfig,
@@ -1516,6 +1517,75 @@ export function SettingsView({
               </div>
             );
           })}
+        </div>
+      </section>
+
+      <section className="panel-card">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <h2 style={{ margin: 0 }}>Preview &amp; Cache Performance</h2>
+          <ScopePill scope="device" />
+        </div>
+        <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+          Control background Lightbox preview warming, automatic RAW edit rendering, and the soft
+          LRU disk budget for disposable WebP thumbnails and previews. Offline cloud proxies stored
+          in <span className="mono">redb</span> are never evicted.
+        </div>
+
+        <label className="checkbox-row" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+          <input
+            type="checkbox"
+            checked={form.autoWarmPreviews ?? true}
+            onChange={(e) => setForm({ ...form, autoWarmPreviews: e.target.checked })}
+          />
+          <span>Background preview warming (generate 1800px previews while browsing &amp; after ingest)</span>
+        </label>
+
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor="cfg-auto-warm-edits">Auto-render edited RAW previews</label>
+            <select
+              id="cfg-auto-warm-edits"
+              className="select"
+              value={form.autoWarmEditedPreviews ?? 'open_album_and_save'}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  autoWarmEditedPreviews: e.target.value as AutoWarmEditsMode,
+                })
+              }
+            >
+              <option value="open_album_and_save">Open Album &amp; Sidecar Save (Recommended)</option>
+              <option value="sidecar_save">Sidecar Save Only</option>
+              <option value="off">Manual Only</option>
+            </select>
+            <span className="field-hint">
+              Runs in a dedicated low-priority slot so clicking any photo in Lightbox stays responsive.
+            </span>
+          </div>
+          <div className="field">
+            <label htmlFor="cfg-cache-budget-mb">Preview Cache Disk Budget (MB)</label>
+            <input
+              id="cfg-cache-budget-mb"
+              type="number"
+              className="input mono"
+              min={128}
+              max={65536}
+              step={128}
+              value={form.previewCacheMaxMb ?? 2048}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  previewCacheMaxMb: Math.min(
+                    65536,
+                    Math.max(128, Number(e.target.value) || 2048),
+                  ),
+                })
+              }
+            />
+            <span className="field-hint">
+              Default: 2048 MB (2 GB). Oldest unused previews are pruned automatically when exceeded.
+            </span>
+          </div>
         </div>
       </section>
 

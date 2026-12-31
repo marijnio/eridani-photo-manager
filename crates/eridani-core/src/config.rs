@@ -287,6 +287,9 @@ pub fn default_global_config() -> GlobalMachineConfig {
         editor: default_editor_config(),
         extra_device_paths: Vec::new(),
         sandbox_active: false,
+        auto_warm_previews: true,
+        auto_warm_edited_previews: crate::models::AutoWarmEditsMode::OpenAlbumAndSave,
+        preview_cache_max_mb: 2048,
     }
 }
 
@@ -324,6 +327,9 @@ pub fn default_config() -> AppConfig {
         ingest_raw_subfolder: String::new(),
         folder_rules: FolderRulesConfig::default(),
         sandbox_active: false,
+        auto_warm_previews: true,
+        auto_warm_edited_previews: crate::models::AutoWarmEditsMode::OpenAlbumAndSave,
+        preview_cache_max_mb: 2048,
     }
 }
 
@@ -867,6 +873,9 @@ fn merge_to_app_config(
         ingest_raw_subfolder: archive_cfg.ingest_raw_subfolder,
         folder_rules: archive_cfg.folder_rules,
         sandbox_active: global.sandbox_active,
+        auto_warm_previews: global.auto_warm_previews,
+        auto_warm_edited_previews: global.auto_warm_edited_previews,
+        preview_cache_max_mb: global.preview_cache_max_mb.clamp(128, 65_536),
     })
 }
 
@@ -1060,6 +1069,9 @@ fn migrate_v1_config(legacy: AppConfig) -> GlobalMachineConfig {
         editor: legacy.editor,
         extra_device_paths: legacy.extra_device_paths,
         sandbox_active: is_sandbox,
+        auto_warm_previews: legacy.auto_warm_previews,
+        auto_warm_edited_previews: legacy.auto_warm_edited_previews,
+        preview_cache_max_mb: legacy.preview_cache_max_mb.clamp(128, 65_536),
     };
     let _ = save_global_config(&global);
     global
@@ -1263,6 +1275,15 @@ pub fn save_config(patch: AppConfigPatch) -> Result<AppConfig> {
     if let Some(v) = patch.sandbox_active {
         current.sandbox_active = v;
     }
+    if let Some(v) = patch.auto_warm_previews {
+        current.auto_warm_previews = v;
+    }
+    if let Some(v) = patch.auto_warm_edited_previews {
+        current.auto_warm_edited_previews = v;
+    }
+    if let Some(v) = patch.preview_cache_max_mb {
+        current.preview_cache_max_mb = v.clamp(128, 65_536);
+    }
 
     validate_config(&current)?;
 
@@ -1296,6 +1317,9 @@ pub fn save_config(patch: AppConfigPatch) -> Result<AppConfig> {
     global.auto_open_last_archive = current.auto_open_last_archive;
     global.active_archive_path = Some(current.local_root.clone());
     global.sandbox_active = current.sandbox_active;
+    global.auto_warm_previews = current.auto_warm_previews;
+    global.auto_warm_edited_previews = current.auto_warm_edited_previews;
+    global.preview_cache_max_mb = current.preview_cache_max_mb.clamp(128, 65_536);
 
     if !current.sandbox_active && !is_sandbox_archive_path(&local_root_path) {
         if let Some(entry) = global

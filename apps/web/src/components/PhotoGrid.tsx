@@ -175,6 +175,8 @@ export function PhotoGrid({
   const [exportItems, setExportItems] = useState<ExportPhotoItem[] | null>(null);
   const cullUndoStackRef = useRef<Array<{ photo: PhotoUnit; prev: PhotoRatingPatch }>>([]);
   const gridContainerRef = useRef<HTMLDivElement>(null);
+  const prefetchedPreviewsRef = useRef<Set<string>>(new Set());
+  const hoverPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [containerWidth, setContainerWidth] = useState(960);
   const editorName = album.editorCli?.editorName || 'Editor';
 
@@ -658,6 +660,34 @@ export function PhotoGrid({
     selectedIds,
     visiblePhotos,
   ]);
+
+  const warmPhotoPreview = useCallback((photo: PhotoUnit | undefined) => {
+    if (!photo || photo.location === 'cloud' || !photo.thumbnailUrl) return;
+    const sep = photo.thumbnailUrl.includes('?') ? '&' : '?';
+    const url = resolveMediaUrl(`${photo.thumbnailUrl}${sep}variant=preview&priority=low`);
+    if (!url || prefetchedPreviewsRef.current.has(url)) return;
+    if (prefetchedPreviewsRef.current.size >= 300) {
+      prefetchedPreviewsRef.current.clear();
+    }
+    prefetchedPreviewsRef.current.add(url);
+    fetch(url).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (focusedIndex === null || lightboxIndex !== null) return;
+    const target = visiblePhotos[focusedIndex];
+    if (!target) return;
+    const t = window.setTimeout(() => warmPhotoPreview(target), 150);
+    return () => window.clearTimeout(t);
+  }, [focusedIndex, lightboxIndex, visiblePhotos, warmPhotoPreview]);
+
+  useEffect(() => {
+    return () => {
+      if (hoverPrefetchTimerRef.current) {
+        clearTimeout(hoverPrefetchTimerRef.current);
+      }
+    };
+  }, []);
 
   const formatLabel = (p: PhotoUnit): string => {
     const parts: string[] = [];
@@ -1425,6 +1455,21 @@ export function PhotoGrid({
                       >
                         <div
                           className="photo-thumb-wrap"
+                          onMouseEnter={() => {
+                            if (hoverPrefetchTimerRef.current) {
+                              clearTimeout(hoverPrefetchTimerRef.current);
+                            }
+                            hoverPrefetchTimerRef.current = setTimeout(
+                              () => warmPhotoPreview(photo),
+                              120,
+                            );
+                          }}
+                          onMouseLeave={() => {
+                            if (hoverPrefetchTimerRef.current) {
+                              clearTimeout(hoverPrefetchTimerRef.current);
+                              hoverPrefetchTimerRef.current = null;
+                            }
+                          }}
                           onClick={(e) => {
                             setFocusedIndex(idx);
                             if ((selectMode || e.metaKey || e.ctrlKey || e.shiftKey) && photo.location !== 'cloud') {

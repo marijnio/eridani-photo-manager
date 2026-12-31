@@ -267,6 +267,19 @@ pub struct PublishTargetTestResult {
     pub checked_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoWarmEditsMode {
+    Off,
+    SidecarSave,
+    #[default]
+    OpenAlbumAndSave,
+}
+
+fn default_preview_cache_max_mb() -> u32 {
+    2048
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -307,6 +320,12 @@ pub struct AppConfig {
     pub folder_rules: FolderRulesConfig,
     #[serde(default)]
     pub sandbox_active: bool,
+    #[serde(default = "default_true")]
+    pub auto_warm_previews: bool,
+    #[serde(default)]
+    pub auto_warm_edited_previews: AutoWarmEditsMode,
+    #[serde(default = "default_preview_cache_max_mb")]
+    pub preview_cache_max_mb: u32,
 }
 
 fn default_cloud_label() -> String {
@@ -497,6 +516,12 @@ pub struct GlobalMachineConfig {
     pub extra_device_paths: Vec<String>,
     #[serde(default)]
     pub sandbox_active: bool,
+    #[serde(default = "default_true")]
+    pub auto_warm_previews: bool,
+    #[serde(default)]
+    pub auto_warm_edited_previews: AutoWarmEditsMode,
+    #[serde(default = "default_preview_cache_max_mb")]
+    pub preview_cache_max_mb: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -606,6 +631,9 @@ pub struct AppConfigPatch {
     pub ingest_raw_subfolder: Option<String>,
     pub folder_rules: Option<FolderRulesConfig>,
     pub sandbox_active: Option<bool>,
+    pub auto_warm_previews: Option<bool>,
+    pub auto_warm_edited_previews: Option<AutoWarmEditsMode>,
+    pub preview_cache_max_mb: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1524,6 +1552,8 @@ pub struct StorageOverview {
     pub local_only_bytes: u64,
     pub offloaded_bytes: u64,
     pub cache_bytes: u64,
+    #[serde(default)]
+    pub thumbs_cache_bytes: u64,
     pub local_album_count: usize,
     pub synced_local_album_count: usize,
     pub offloaded_album_count: usize,

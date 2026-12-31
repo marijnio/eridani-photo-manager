@@ -2047,6 +2047,140 @@ pub async fn get_album_detail(config: &AppConfig, album_id: &str) -> Result<Opti
     .map_err(|e| anyhow!("{}", e))?
 }
 
+/// Fast single-photo edit pair resolver.
+/// Scans only filenames matching `photo_id` inside the album directory (and configured
+/// immediate source subfolders) without touching the cloud scan cache or reading EXIF/XMP
+/// for unrelated photos in the album.
+pub fn resolve_photo_edit_pair_fast(
+    config: &AppConfig,
+    album_id: &str,
+    photo_id: &str,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    let parsed = validate_album_id(album_id)?;
+    let custom_exts = &config.editor.sidecar_extensions;
+    let rules = &config.folder_rules;
+
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(local_dir) = resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id)
+    {
+        if local_dir.is_dir() {
+            candidate_dirs.push(local_dir);
+        }
+    }
+    if config.cloud_mode == CloudMode::Local && !config.cloud_local_path.trim().is_empty() {
+        if let Ok(cloud_dir) =
+            resolve_album_path(Path::new(&config.cloud_local_path), &parsed.normalized_id)
+        {
+            if cloud_dir.is_dir() && !candidate_dirs.contains(&cloud_dir) {
+                candidate_dirs.push(cloud_dir);
+            }
+        }
+    }
+
+    for album_dir in candidate_dirs {
+        let mut raw_file: Option<FileEntryMeta> = None;
+        let mut jpeg_file: Option<FileEntryMeta> = None;
+        let mut other_image_file: Option<FileEntryMeta> = None;
+        let mut edit_sidecar_file: Option<FileEntryMeta> = None;
+        let mut xmp_file: Option<FileEntryMeta> = None;
+
+        let mut visit_file = |rel_name: String, path: &Path| {
+            let stem = extract_logical_stem_with_custom(&rel_name, custom_exts);
+            if !stem.eq_ignore_ascii_case(photo_id) {
+                return;
+            }
+            let kind = classify_file_kind_with_custom(&rel_name, custom_exts);
+            let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+            let mtime_ms = path
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let meta = FileEntryMeta {
+                name: rel_name,
+                size,
+                mtime_ms,
+                kind,
+            };
+            match kind {
+                FileKind::Raw if raw_file.is_none() => raw_file = Some(meta),
+                FileKind::Jpeg if jpeg_file.is_none() => jpeg_file = Some(meta),
+                FileKind::Image if other_image_file.is_none() => other_image_file = Some(meta),
+                FileKind::EditSidecar if edit_sidecar_file.is_none() => {
+                    edit_sidecar_file = Some(meta)
+                }
+                FileKind::Xmp if xmp_file.is_none() => xmp_file = Some(meta),
+                _ => {}
+            }
+        };
+
+        if let Ok(entries) = std::fs::read_dir(&album_dir) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_ignored_filename(&name) {
+                    continue;
+                }
+                if ft.is_file() {
+                    visit_file(name, &entry.path());
+                } else if ft.is_dir() && classify_subfolder(&name, rules) == SubfolderRole::Source {
+                    if let Ok(sub_entries) = std::fs::read_dir(entry.path()) {
+                        for sub in sub_entries.flatten() {
+                            if !sub.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                                continue;
+                            }
+                            let sub_name = sub.file_name().to_string_lossy().into_owned();
+                            if is_ignored_filename(&sub_name) {
+                                continue;
+                            }
+                            visit_file(format!("{}/{}", name, sub_name), &sub.path());
+                        }
+                    }
+                }
+            }
+        }
+
+        if edit_sidecar_file.is_none() {
+            if let Some(ref xf) = xmp_file {
+                if let Ok(xmp_abs) =
+                    crate::config::resolve_safe_album_file(&album_dir, &xf.name)
+                {
+                    if let Ok(raw) = std::fs::read_to_string(&xmp_abs) {
+                        if xmp_has_darktable_edits(&raw) {
+                            edit_sidecar_file = Some(xf.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if let (Some(sc_meta), Some(src_meta)) = (
+            edit_sidecar_file.as_ref(),
+            resolve_edit_source_from_parts(
+                raw_file.as_ref(),
+                jpeg_file.as_ref(),
+                other_image_file.as_ref(),
+                edit_sidecar_file.as_ref(),
+            ),
+        ) {
+            if let (Ok(src_path), Ok(sc_path)) = (
+                crate::config::resolve_safe_album_file(&album_dir, &src_meta.name),
+                crate::config::resolve_safe_album_file(&album_dir, &sc_meta.name),
+            ) {
+                if src_path.is_file() && sc_path.is_file() {
+                    return Ok(Some((src_path, sc_path)));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2348,5 +2482,60 @@ mod tests {
         assert!(trip.files.iter().any(|f| f.name == "Exports/Web/IMG_01.jpg"));
         assert!(!trip.files.iter().any(|f| f.name.contains("CaptureOne")));
         assert!(albums.contains_key("Personal/2026/Trip/Drone"));
+    }
+
+    #[test]
+    fn resolves_photo_edit_pair_fast_for_sidecars_and_darktable_xmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir.path().join("Personal/2026/Trip");
+        std::fs::create_dir_all(album.join("Raw")).unwrap();
+        std::fs::write(album.join("IMG_001.DNG"), b"raw1").unwrap();
+        std::fs::write(album.join("IMG_001.DNG.rrdata"), br#"{"exposure":1}"#).unwrap();
+        std::fs::write(album.join("Raw/IMG_002.DNG"), b"raw2").unwrap();
+        std::fs::write(album.join("Raw/IMG_002.DNG.pp3"), b"[Exposure]").unwrap();
+        std::fs::write(album.join("IMG_003.DNG"), b"raw3").unwrap();
+        std::fs::write(album.join("IMG_003.JPG"), b"jpg3").unwrap();
+        std::fs::write(album.join("IMG_003.JPG.rrdata"), br#"{"exposure":0.5}"#).unwrap();
+        std::fs::write(album.join("IMG_004.ARW"), b"raw4").unwrap();
+        std::fs::write(
+            album.join("IMG_004.ARW.xmp"),
+            r#"<x:xmpmeta><rdf:RDF><rdf:Description darktable:history_end="2"><darktable:history><rdf:Seq><rdf:li/></rdf:Seq></darktable:history></rdf:Description></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        std::fs::write(album.join("IMG_005.DNG"), b"raw5").unwrap();
+
+        let mut cfg = crate::config::default_config();
+        cfg.local_root = dir.path().to_string_lossy().into_owned();
+        cfg.cloud_mode = CloudMode::Ssh; // ensure cloud scan is never required
+
+        let p1 = resolve_photo_edit_pair_fast(&cfg, "Personal/2026/Trip", "IMG_001")
+            .unwrap()
+            .unwrap();
+        assert!(p1.0.ends_with("IMG_001.DNG"));
+        assert!(p1.1.ends_with("IMG_001.DNG.rrdata"));
+
+        let p2 = resolve_photo_edit_pair_fast(&cfg, "Personal/2026/Trip", "IMG_002")
+            .unwrap()
+            .unwrap();
+        assert!(p2.0.ends_with("Raw/IMG_002.DNG"));
+        assert!(p2.1.ends_with("Raw/IMG_002.DNG.pp3"));
+
+        let p3 = resolve_photo_edit_pair_fast(&cfg, "Personal/2026/Trip", "IMG_003")
+            .unwrap()
+            .unwrap();
+        assert!(p3.0.ends_with("IMG_003.JPG"));
+        assert!(p3.1.ends_with("IMG_003.JPG.rrdata"));
+
+        let p4 = resolve_photo_edit_pair_fast(&cfg, "Personal/2026/Trip", "IMG_004")
+            .unwrap()
+            .unwrap();
+        assert!(p4.0.ends_with("IMG_004.ARW"));
+        assert!(p4.1.ends_with("IMG_004.ARW.xmp"));
+
+        assert!(
+            resolve_photo_edit_pair_fast(&cfg, "Personal/2026/Trip", "IMG_005")
+                .unwrap()
+                .is_none()
+        );
     }
 }

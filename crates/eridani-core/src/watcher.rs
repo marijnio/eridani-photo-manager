@@ -1,9 +1,15 @@
 use crate::config::{is_single_root_mode, load_config, validate_album_id};
 use crate::devices::list_ingest_devices;
+use crate::editors::{check_editor_cli, is_edit_sidecar_filename};
 use crate::events::{emit_library_changed, global_event_hub, ServerEvent};
-use crate::models::{FolderRulesConfig, LibraryRoot};
-use crate::scanner::{classify_subfolder, invalidate_cloud_scan_cache, SubfolderRole};
+use crate::models::{AutoWarmEditsMode, EditorKind, FolderRulesConfig, LibraryRoot};
+use crate::scanner::{
+    classify_subfolder, extract_logical_stem_with_custom, invalidate_cloud_scan_cache,
+    resolve_photo_edit_pair_fast, SubfolderRole,
+};
+use crate::thumbnails::schedule_sidecar_edit_warm;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -176,11 +182,16 @@ pub fn start_background_watchers() -> tokio::task::JoinHandle<()> {
         let debounce = tokio::time::sleep(Duration::from_secs(3600));
         tokio::pin!(debounce);
 
+        let mut pending_sidecars: HashMap<PathBuf, tokio::time::Instant> = HashMap::new();
+        let sidecar_debounce = tokio::time::sleep(Duration::from_secs(3600));
+        tokio::pin!(sidecar_debounce);
+
         loop {
             tokio::select! {
                 _ = reload.notified() => {
                     cfg = load_config();
                     local_root = PathBuf::from(&cfg.local_root);
+                    pending_sidecars.clear();
                     _watcher = create_fs_watcher(
                         local_root.clone(),
                         mount_dirs.clone(),
@@ -196,11 +207,81 @@ pub fn start_background_watchers() -> tokio::task::JoinHandle<()> {
                         Some(_) => Some(None),
                     };
                     debounce.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(350));
+
+                    if cfg.auto_warm_edited_previews != AutoWarmEditsMode::Off {
+                        let fname = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        let is_sidecar = is_edit_sidecar_filename(fname, &cfg.editor.sidecar_extensions)
+                            || (cfg.editor.kind == EditorKind::Darktable
+                                && fname.to_ascii_lowercase().ends_with(".xmp"));
+                        if is_sidecar {
+                            let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+                            pending_sidecars.insert(path, deadline);
+                            if let Some(earliest) = pending_sidecars.values().copied().min() {
+                                sidecar_debounce.as_mut().reset(earliest);
+                            }
+                        }
+                    }
                 }
                 () = &mut debounce, if pending_album.is_some() => {
                     let album_id = pending_album.take().flatten();
                     invalidate_cloud_scan_cache();
                     emit_library_changed("fs_change", album_id);
+                }
+                () = &mut sidecar_debounce, if !pending_sidecars.is_empty() => {
+                    let now = tokio::time::Instant::now();
+                    let ready: Vec<PathBuf> = pending_sidecars
+                        .iter()
+                        .filter_map(|(p, &due)| (due <= now).then(|| p.clone()))
+                        .collect();
+                    for p in &ready {
+                        pending_sidecars.remove(p);
+                    }
+                    if let Some(earliest) = pending_sidecars.values().copied().min() {
+                        sidecar_debounce.as_mut().reset(earliest);
+                    }
+                    let cli = check_editor_cli(&cfg.editor);
+                    if cli.supports_headless_render && cli.available && cfg.auto_warm_edited_previews != AutoWarmEditsMode::Off {
+                        for sc_path in ready {
+                            if !sc_path.is_file() {
+                                continue;
+                            }
+                            let Some(album_id) = infer_album_id_from_path(&local_root, &sc_path, &cfg.roots, &cfg.folder_rules) else {
+                                continue;
+                            };
+                            let fname = sc_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("");
+                            let photo_id = extract_logical_stem_with_custom(fname, &cfg.editor.sidecar_extensions);
+                            let cfg_c = cfg.clone();
+                            tokio::spawn(async move {
+                                let cfg_for_resolve = cfg_c.clone();
+                                let alb_for_resolve = album_id.clone();
+                                let pid_for_resolve = photo_id.clone();
+                                if let Ok(Ok(Some((src_path, sidecar_path)))) =
+                                    tokio::task::spawn_blocking(move || {
+                                        resolve_photo_edit_pair_fast(
+                                            &cfg_for_resolve,
+                                            &alb_for_resolve,
+                                            &pid_for_resolve,
+                                        )
+                                    })
+                                    .await
+                                {
+                                    schedule_sidecar_edit_warm(
+                                        cfg_c,
+                                        album_id,
+                                        photo_id,
+                                        src_path,
+                                        sidecar_path,
+                                    );
+                                }
+                            });
+                        }
+                    }
                 }
                 Some(()) = dev_rx.recv() => {
                     let next_devices = list_ingest_devices(&cfg);

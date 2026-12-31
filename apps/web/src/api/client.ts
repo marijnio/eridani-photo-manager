@@ -365,6 +365,11 @@ export const api = {
     ),
 
   getStorageOverview: () => apiJson<StorageOverview>('/api/storage/overview'),
+  clearPreviewCache: () =>
+    apiJson<{ ok: boolean; clearedFiles: number; freedBytes: number }>(
+      '/api/storage/clear-cache',
+      { method: 'POST' },
+    ),
   offloadAlbumsBatch: (albumIds: string[]) =>
     apiJson<BatchOffloadResult>('/api/storage/offload-batch', {
       method: 'POST',

@@ -47,6 +47,7 @@ use eridani_core::{
     sandbox::{get_sandbox_status, initialize_sandbox},
     scanner::{
         get_album_detail, invalidate_cloud_scan_cache, list_merged_albums_with_refresh,
+        resolve_photo_edit_pair_fast,
     },
     search::{query_search_index, rebuild_search_index, reindex_album_in_search, reset_search_memory_cache},
     storage::{get_storage_overview, offload_albums_batch},
@@ -58,10 +59,12 @@ use eridani_core::{
     sync_compare::{compare_album, inspect_sync_conflict, render_compare_preview},
     sync_state::{rename_album_baseline, reset_sync_state_handles},
     thumbnails::{
-        compute_edited_thumbnail_etag, compute_full_image_etag, compute_thumbnail_etag,
-        get_full_resolution_image, get_or_create_edited_thumbnail_dedup,
-        get_or_create_thumbnail_dedup, render_album_edited_previews,
-        warm_album_offline_covers_with_edits, warm_album_offline_proxies, ThumbnailVariant,
+        cancel_background_warming, clear_thumbs_cache, compute_edited_thumbnail_etag,
+        compute_full_image_etag, compute_thumbnail_etag, get_full_resolution_image,
+        get_or_create_edited_thumbnail_dedup_with_priority, get_or_create_thumbnail_dedup,
+        get_or_create_thumbnail_dedup_with_priority, render_album_edited_previews,
+        schedule_album_preview_warm, warm_album_offline_covers_with_edits,
+        warm_album_offline_proxies, RenderPriority, ThumbnailVariant,
     },
     watcher::notify_config_reloaded,
     xmp::{apply_xmp_metadata_patch, write_xmp_cull_metadata_with_label},
@@ -147,6 +150,7 @@ async fn cancel_job_handler(AxumPath(job_id): AxumPath<String>) -> impl IntoResp
 }
 
 fn reset_archive_runtime_caches() {
+    cancel_background_warming();
     invalidate_cloud_scan_cache();
     reset_search_memory_cache();
     reset_exif_memory_cache();
@@ -175,6 +179,7 @@ async fn put_config_handler(Json(patch): Json<AppConfigPatch>) -> Response {
             if switching_root {
                 reset_archive_runtime_caches();
             } else {
+                cancel_background_warming();
                 invalidate_cloud_scan_cache();
             }
             notify_config_reloaded();
@@ -330,6 +335,7 @@ async fn sandbox_status_handler() -> impl IntoResponse {
 async fn sandbox_init_handler() -> Response {
     match initialize_sandbox().await {
         Ok((config, status)) => {
+            cancel_background_warming();
             invalidate_cloud_scan_cache();
             notify_config_reloaded();
             emit_library_changed("sandbox_initialized", None);
@@ -432,15 +438,18 @@ async fn get_album_handler(AxumPath(album_id): AxumPath<String>) -> Response {
                         .take(3)
                         .collect();
                     if !preview_entries.is_empty() {
+                        let local_dir_covers = local_dir.clone();
+                        let norm_id_covers = norm_id.clone();
                         tokio::task::spawn_blocking(move || {
                             warm_album_offline_covers_with_edits(
                                 editor_kind,
-                                &norm_id,
-                                &local_dir,
+                                &norm_id_covers,
+                                &local_dir_covers,
                                 &preview_entries,
                             );
                         });
                     }
+                    schedule_album_preview_warm(&config, &norm_id, local_dir, &detail.photos);
                 }
             }
             Json(detail).into_response()
@@ -491,6 +500,7 @@ async fn album_cover_handler(
 #[derive(Deserialize)]
 struct ThumbQuery {
     variant: Option<String>,
+    priority: Option<String>,
 }
 
 async fn album_thumb_handler(
@@ -578,7 +588,19 @@ async fn album_thumb_handler(
         }
     }
 
-    match get_or_create_thumbnail_dedup(file_path, variant).await {
+    let priority = if query.priority.as_deref() == Some("low") {
+        RenderPriority::Background
+    } else {
+        RenderPriority::Interactive
+    };
+    match get_or_create_thumbnail_dedup_with_priority(
+        file_path,
+        variant,
+        priority,
+        config.auto_warm_previews,
+    )
+    .await
+    {
         Ok(out) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, out.content_type)
@@ -593,6 +615,7 @@ async fn album_thumb_handler(
 #[derive(Deserialize)]
 struct EditedPreviewQuery {
     variant: Option<String>,
+    priority: Option<String>,
     #[serde(rename = "v")]
     _v: Option<String>,
 }
@@ -607,6 +630,11 @@ async fn photo_edited_preview_handler(
         ThumbnailVariant::Grid
     } else {
         ThumbnailVariant::Preview
+    };
+    let priority = if query.priority.as_deref() == Some("low") {
+        RenderPriority::Background
+    } else {
+        RenderPriority::Interactive
     };
     let decoded_album = decode_param(&album_id);
     let decoded_photo = decode_param(&photo_id);
@@ -623,43 +651,21 @@ async fn photo_edited_preview_handler(
         );
     }
 
-    let detail = match get_album_detail(&config, &parsed.normalized_id).await {
-        Ok(Some(d)) => d,
-        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Album not found"),
-        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    let cfg_for_resolve = config.clone();
+    let norm_id_for_resolve = parsed.normalized_id.clone();
+    let photo_id_for_resolve = decoded_photo.clone();
+    let resolved_pair = match tokio::task::spawn_blocking(move || {
+        resolve_photo_edit_pair_fast(&cfg_for_resolve, &norm_id_for_resolve, &photo_id_for_resolve)
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
-
-    let Some(photo) = detail.photos.iter().find(|p| p.id == decoded_photo) else {
-        return err_json(StatusCode::NOT_FOUND, "Photo not found");
-    };
-    let (Some(ref sc_meta), Some(src_meta)) =
-        (&photo.edit_sidecar_file, resolve_edit_source(photo))
-    else {
-        return err_json(StatusCode::NOT_FOUND, "Photo has no edit sidecar");
-    };
-
-    let mut resolved_pair: Option<(PathBuf, PathBuf)> = None;
-    let candidate_roots = [
-        Some(PathBuf::from(&config.local_root)),
-        (config.cloud_mode == eridani_core::models::CloudMode::Local
-            && !config.cloud_local_path.trim().is_empty())
-        .then(|| PathBuf::from(&config.cloud_local_path)),
-    ];
-    for root in candidate_roots.into_iter().flatten() {
-        if let Ok(album_dir) = resolve_album_path(&root, &parsed.normalized_id) {
-            let src_res = resolve_safe_album_file(&album_dir, &src_meta.name);
-            let sc_res = resolve_safe_album_file(&album_dir, &sc_meta.name);
-            if let (Ok(src_path), Ok(sc_path)) = (src_res, sc_res) {
-                if src_path.is_file() && sc_path.is_file() {
-                    resolved_pair = Some((src_path, sc_path));
-                    break;
-                }
-            }
-        }
-    }
 
     let Some((source_path, sidecar_path)) = resolved_pair else {
-        return err_json(StatusCode::NOT_FOUND, "Source or sidecar file not found locally");
+        return err_json(StatusCode::NOT_FOUND, "Photo edit sidecar not found locally");
     };
 
     if let Ok(etag) =
@@ -675,8 +681,14 @@ async fn photo_edited_preview_handler(
         }
     }
 
-    match get_or_create_edited_thumbnail_dedup(config.editor, source_path, sidecar_path, variant)
-        .await
+    match get_or_create_edited_thumbnail_dedup_with_priority(
+        config.editor,
+        source_path,
+        sidecar_path,
+        variant,
+        priority,
+    )
+    .await
     {
         Ok(out) => Response::builder()
             .status(StatusCode::OK)
@@ -1741,6 +1753,19 @@ async fn remove_collection_items_handler(
     }
 }
 
+async fn storage_clear_cache_handler() -> Response {
+    match tokio::task::spawn_blocking(clear_thumbs_cache).await {
+        Ok(Ok((cleared_files, freed_bytes))) => Json(json!({
+            "ok": true,
+            "clearedFiles": cleared_files,
+            "freedBytes": freed_bytes
+        }))
+        .into_response(),
+        Ok(Err(err)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
 async fn storage_overview_handler() -> impl IntoResponse {
     let config = load_config();
     Json(get_storage_overview(&config).await)
@@ -2361,6 +2386,7 @@ pub fn build_router() -> Router {
             post(remove_collection_items_handler),
         )
         .route("/api/storage/overview", get(storage_overview_handler))
+        .route("/api/storage/clear-cache", post(storage_clear_cache_handler))
         .route(
             "/api/storage/offload-batch",
             post(storage_offload_batch_handler),

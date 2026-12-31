@@ -913,6 +913,7 @@ async fn end_to_end_phase1_and_phase2_workflows() {
         Method::PUT,
         "/api/config",
         Some(json!({
+            "autoWarmEditedPreviews": "off",
             "editor": {
                 "kind": "rapid_raw",
                 "name": "RapidRAW",
@@ -1025,6 +1026,27 @@ async fn end_to_end_phase1_and_phase2_workflows() {
     assert_eq!(batch_res["skippedCount"], 1);
     assert_eq!(batch_res["failedCount"], 0);
     assert_eq!(std::fs::read_to_string(&calls_log).unwrap().lines().count(), 3);
+
+    // 8g. Low-priority thumb prefetch & clear-cache endpoint
+    let (low_status, low_ct, low_bytes) =
+        send_raw(&app, &format!("{}?variant=preview&priority=low", pair_orig_thumb_url)).await;
+    assert_eq!(low_status, StatusCode::OK);
+    assert_eq!(low_ct.as_deref(), Some("image/webp"));
+    assert_eq!(&low_bytes[0..4], b"RIFF");
+
+    let (ov_status, ov_before) = send_json(&app, Method::GET, "/api/storage/overview", None).await;
+    assert_eq!(ov_status, StatusCode::OK);
+    assert!(ov_before["thumbsCacheBytes"].as_u64().unwrap_or(0) > 0);
+
+    let (clr_status, clr_res) =
+        send_json(&app, Method::POST, "/api/storage/clear-cache", None).await;
+    assert_eq!(clr_status, StatusCode::OK);
+    assert_eq!(clr_res["ok"], true);
+    assert!(clr_res["clearedFiles"].as_u64().unwrap_or(0) > 0);
+    assert!(clr_res["freedBytes"].as_u64().unwrap_or(0) > 0);
+
+    let (_, ov_after) = send_json(&app, Method::GET, "/api/storage/overview", None).await;
+    assert_eq!(ov_after["thumbsCacheBytes"].as_u64().unwrap_or(1), 0);
 
     // 9. Single-root mode discovers year/album and flat albums directly under localRoot
     let single_dir = tempfile::TempDir::new().unwrap();

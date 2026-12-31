@@ -787,7 +787,7 @@ pub async fn run_ingest(
     hub.publish(ServerEvent::JobFinished {
         job_id,
         kind: "ingest".to_string(),
-        album_id: Some(norm_id),
+        album_id: Some(norm_id.clone()),
         status: if cancelled { "failed" } else { "completed" }.to_string(),
         message: finish_msg,
         transferred_count: Some(copied_files),
@@ -795,6 +795,54 @@ pub async fn run_ingest(
         duration_ms: Some(duration_ms),
         average_speed_bps: avg_speed,
     });
+
+    if !cancelled && copied_photos > 0 && config.auto_warm_previews {
+        let cfg_warm = config.clone();
+        let alb_warm = norm_id;
+        let dest_warm = dest_path.clone();
+        let root_warm = root.clone();
+        let year_warm = parsed.year.clone();
+        let folder_warm = parsed.folder_name.clone();
+        tokio::spawn(async move {
+            let custom_exts = cfg_warm.editor.sidecar_extensions.clone();
+            let rules = cfg_warm.folder_rules.clone();
+            let dest_for_scan = dest_warm.clone();
+            let alb_for_scan = alb_warm.clone();
+            let units_opt = tokio::task::spawn_blocking(move || {
+                if !dest_for_scan.is_dir() {
+                    return None;
+                }
+                let scanned = crate::scanner::scan_directory_files_with_rules(
+                    &dest_for_scan,
+                    &alb_for_scan,
+                    &root_warm,
+                    year_warm,
+                    &folder_warm,
+                    &custom_exts,
+                    &rules,
+                );
+                Some(crate::scanner::group_files_into_photo_units_with_rules(
+                    &alb_for_scan,
+                    &scanned.files,
+                    &[],
+                    false,
+                    &custom_exts,
+                    &rules,
+                ))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(units) = units_opt {
+                crate::thumbnails::schedule_album_preview_warm(
+                    &cfg_warm,
+                    &alb_warm,
+                    dest_warm,
+                    &units,
+                );
+            }
+        });
+    }
 
     Ok(IngestResult {
         album_id: parsed.normalized_id,

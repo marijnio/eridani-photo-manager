@@ -146,6 +146,12 @@ pub enum ServerEvent {
     JobSnapshot {
         jobs: Vec<ActiveJobSnapshot>,
     },
+    EditedPreviewReady {
+        #[serde(rename = "albumId")]
+        album_id: String,
+        #[serde(rename = "photoId")]
+        photo_id: String,
+    },
 }
 
 pub struct EventHub {

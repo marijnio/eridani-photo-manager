@@ -560,6 +560,18 @@ pub async fn render_with_editor_cli(
     output_file: &Path,
     quality: u8,
 ) -> Result<()> {
+    render_with_editor_cli_sized(editor, source_file, sidecar_file, output_file, quality, None)
+        .await
+}
+
+pub async fn render_with_editor_cli_sized(
+    editor: &EditorConfig,
+    source_file: &Path,
+    sidecar_file: Option<&Path>,
+    output_file: &Path,
+    quality: u8,
+    max_edge: Option<u32>,
+) -> Result<()> {
     let cli_info = check_editor_cli(editor);
     if !cli_info.supports_headless_render {
         bail!(
@@ -578,6 +590,7 @@ pub async fn render_with_editor_cli(
     let src = source_file.to_string_lossy().into_owned();
     let out_path = output_file.to_string_lossy().into_owned();
     let q_str = quality.to_string();
+    let max_edge_str = max_edge.map(|e| e.to_string()).unwrap_or_default();
 
     let (program, args): (String, Vec<String>) = match editor.kind {
         EditorKind::RapidRaw => (
@@ -611,6 +624,13 @@ pub async fn render_with_editor_cli(
                 }
             }
             a.push(out_path);
+            if let Some(edge) = max_edge {
+                let edge_str = edge.to_string();
+                a.push("--width".to_string());
+                a.push(edge_str.clone());
+                a.push("--height".to_string());
+                a.push(edge_str);
+            }
             a.push("--core".to_string());
             a.push("--conf".to_string());
             a.push(format!("plugins/imageio/format/jpeg/quality={}", q_str));
@@ -657,6 +677,7 @@ pub async fn render_with_editor_cli(
                         .replace("{sidecar}", &sc_str)
                         .replace("{output}", &out_path)
                         .replace("{quality}", &q_str)
+                        .replace("{max_edge}", &max_edge_str)
                 })
                 .collect();
             (resolved[0].clone(), resolved[1..].to_vec())

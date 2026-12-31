@@ -1,4 +1,4 @@
-use crate::config::get_cache_dir;
+use crate::config::{get_cache_dir, get_thumbs_dir};
 use crate::devices::get_disk_stats;
 use crate::models::{
     AlbumSummary, AlbumSyncStatus, AppConfig, BatchOffloadResult, ReclaimableAlbumEntry,
@@ -27,6 +27,7 @@ pub fn build_storage_overview_from_albums(
     config: &AppConfig,
     albums: &[AlbumSummary],
     cache_bytes: u64,
+    thumbs_cache_bytes: u64,
     local_volume_free_bytes: Option<u64>,
     local_volume_total_bytes: Option<u64>,
 ) -> StorageOverview {
@@ -145,6 +146,7 @@ pub fn build_storage_overview_from_albums(
         local_only_bytes,
         offloaded_bytes,
         cache_bytes,
+        thumbs_cache_bytes,
         local_album_count,
         synced_local_album_count,
         offloaded_album_count,
@@ -158,17 +160,27 @@ pub fn build_storage_overview_from_albums(
 pub async fn get_storage_overview(config: &AppConfig) -> StorageOverview {
     let merged = list_merged_albums_with_refresh(config, false).await;
     let cache_dir = get_cache_dir();
+    let thumbs_dir = get_thumbs_dir();
     let local_root = config.local_root.clone();
-    let (cache_bytes, (free_bytes, total_bytes)) = tokio::task::spawn_blocking(move || {
-        (
-            compute_dir_size_bytes(&cache_dir),
-            get_disk_stats(Path::new(&local_root)),
-        )
-    })
-    .await
-    .unwrap_or((0, (None, None)));
+    let (cache_bytes, thumbs_cache_bytes, (free_bytes, total_bytes)) =
+        tokio::task::spawn_blocking(move || {
+            (
+                compute_dir_size_bytes(&cache_dir),
+                compute_dir_size_bytes(&thumbs_dir),
+                get_disk_stats(Path::new(&local_root)),
+            )
+        })
+        .await
+        .unwrap_or((0, 0, (None, None)));
 
-    build_storage_overview_from_albums(config, &merged.albums, cache_bytes, free_bytes, total_bytes)
+    build_storage_overview_from_albums(
+        config,
+        &merged.albums,
+        cache_bytes,
+        thumbs_cache_bytes,
+        free_bytes,
+        total_bytes,
+    )
 }
 
 pub async fn offload_albums_batch(config: &AppConfig, album_ids: &[String]) -> BatchOffloadResult {
@@ -253,13 +265,14 @@ mod tests {
         ];
 
         let overview =
-            build_storage_overview_from_albums(&cfg, &albums, 123, Some(5000), Some(10000));
+            build_storage_overview_from_albums(&cfg, &albums, 123, 45, Some(5000), Some(10000));
         assert_eq!(overview.total_local_bytes, 1400);
         assert_eq!(overview.total_cloud_bytes, 3500);
         assert_eq!(overview.reclaimable_bytes, 1000);
         assert_eq!(overview.local_only_bytes, 400);
         assert_eq!(overview.offloaded_bytes, 2500);
         assert_eq!(overview.cache_bytes, 123);
+        assert_eq!(overview.thumbs_cache_bytes, 45);
         assert_eq!(overview.local_album_count, 2);
         assert_eq!(overview.synced_local_album_count, 1);
         assert_eq!(overview.offloaded_album_count, 1);

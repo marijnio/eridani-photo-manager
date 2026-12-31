@@ -232,7 +232,20 @@ export function App() {
         } catch {
           return;
         }
-        if (ev.type === 'library_changed') {
+        if (ev.type === 'edited_preview_ready') {
+          setActiveAlbum((curr) => {
+            if (!curr || curr.id !== ev.albumId) return curr;
+            let changed = false;
+            const nextPhotos = curr.photos.map((p) => {
+              if (p.id === ev.photoId && !p.editedPreviewCached) {
+                changed = true;
+                return { ...p, editedPreviewCached: true };
+              }
+              return p;
+            });
+            return changed ? { ...curr, photos: nextPhotos } : curr;
+          });
+        } else if (ev.type === 'library_changed') {
           if (ev.reason === 'archive_switched') {
             setActiveAlbum(null);
             setSelectedRootId('all');

@@ -180,9 +180,12 @@ export function Lightbox({
     canShowEdited ? 'edited' : 'original',
   );
   const [loadedEditedUrl, setLoadedEditedUrl] = useState<string | null>(null);
+  const [loadedPreviewUrl, setLoadedPreviewUrl] = useState<string | null>(null);
+  const [previewLoadingSlow, setPreviewLoadingSlow] = useState(false);
   const [renderState, setRenderState] = useState<'idle' | 'rendering' | 'ready' | 'error'>('idle');
   const [renderError, setRenderError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const prefetchedUrlsRef = useRef<Set<string>>(new Set());
   const onEditedPreviewCachedRef = useRef(onEditedPreviewCached);
   onEditedPreviewCachedRef.current = onEditedPreviewCached;
 
@@ -194,6 +197,10 @@ export function Lightbox({
       !photo.rawFile,
   );
 
+  const gridPlaceholderUrl =
+    viewMode === 'edited' && photo?.editedPreviewCached && photo.editedThumbnailUrl
+      ? resolveMediaUrl(`${photo.editedThumbnailUrl}&variant=grid`)
+      : resolveMediaUrl(photo?.thumbnailUrl);
   const originalPreviewUrl = photo?.thumbnailUrl
     ? resolveMediaUrl(`${photo.thumbnailUrl}?variant=preview`)
     : undefined;
@@ -340,12 +347,21 @@ export function Lightbox({
     setRenderError(null);
 
     const img = new Image();
+    img.crossOrigin = 'anonymous';
     img.onload = () => {
       if (cancelled) return;
-      setLoadedEditedUrl(editedPreviewUrl);
-      setRenderState('ready');
-      if (!photo.editedPreviewCached) {
-        onEditedPreviewCachedRef.current?.(photo.id);
+      const done = () => {
+        if (cancelled) return;
+        setLoadedEditedUrl(editedPreviewUrl);
+        setRenderState('ready');
+        if (!photo.editedPreviewCached) {
+          onEditedPreviewCachedRef.current?.(photo.id);
+        }
+      };
+      if (typeof img.decode === 'function') {
+        img.decode().catch(() => {}).finally(done);
+      } else {
+        done();
       }
     };
     img.onerror = () => {
@@ -504,6 +520,97 @@ export function Lightbox({
       ? exportsListPre[activeExportIdxPre]
       : null;
 
+  const activeExportPreviewUrlPre = activeExportPre?.thumbnailUrl
+    ? resolveMediaUrl(`${activeExportPre.thumbnailUrl}?variant=preview`)
+    : undefined;
+  const targetPreviewUrlPre = activeExportPreviewUrlPre ?? originalPreviewUrl;
+
+  useEffect(() => {
+    if (!targetPreviewUrlPre || isStandaloneVideo || showVideo) {
+      setPreviewLoadingSlow(false);
+      return;
+    }
+    if (loadedPreviewUrl === targetPreviewUrlPre) {
+      setPreviewLoadingSlow(false);
+      return;
+    }
+    let cancelled = false;
+    setPreviewLoadingSlow(false);
+    const slowTimer = window.setTimeout(() => {
+      if (!cancelled) setPreviewLoadingSlow(true);
+    }, 150);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (cancelled) return;
+      const done = () => {
+        if (cancelled) return;
+        window.clearTimeout(slowTimer);
+        setLoadedPreviewUrl(targetPreviewUrlPre);
+        setPreviewLoadingSlow(false);
+      };
+      if (typeof img.decode === 'function') {
+        img.decode().catch(() => {}).finally(done);
+      } else {
+        done();
+      }
+    };
+    img.onerror = () => {
+      if (cancelled) return;
+      window.clearTimeout(slowTimer);
+      setPreviewLoadingSlow(false);
+    };
+    img.src = targetPreviewUrlPre;
+    return () => {
+      cancelled = true;
+      window.clearTimeout(slowTimer);
+    };
+  }, [targetPreviewUrlPre, loadedPreviewUrl, isStandaloneVideo, showVideo]);
+
+  // Debounced adjacent prefetch ([+1, +2, -1] previews + next edited preview) at low priority.
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      const candidates = [index + 1, index + 2, index - 1]
+        .filter((i) => i >= 0 && i < photos.length)
+        .map((i) => photos[i]);
+
+      const queueUrl = (url: string | undefined) => {
+        if (!url) return;
+        if (prefetchedUrlsRef.current.has(url)) return;
+        if (prefetchedUrlsRef.current.size >= 200) {
+          prefetchedUrlsRef.current.clear();
+        }
+        prefetchedUrlsRef.current.add(url);
+        fetch(url, { signal: controller.signal }).catch(() => {});
+      };
+
+      for (const item of candidates) {
+        if (item.location === 'cloud' || !item.thumbnailUrl) continue;
+        const sep = item.thumbnailUrl.includes('?') ? '&' : '?';
+        queueUrl(resolveMediaUrl(`${item.thumbnailUrl}${sep}variant=preview&priority=low`));
+      }
+
+      const nextPhoto = index + 1 < photos.length ? photos[index + 1] : undefined;
+      if (
+        renderState !== 'rendering' &&
+        nextPhoto &&
+        nextPhoto.location !== 'cloud' &&
+        nextPhoto.hasEdits &&
+        !nextPhoto.editedPreviewCached &&
+        canRenderEdits &&
+        nextPhoto.editedThumbnailUrl
+      ) {
+        queueUrl(resolveMediaUrl(`${nextPhoto.editedThumbnailUrl}&variant=preview&priority=low`));
+      }
+    }, 80);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [index, photos, renderState, canRenderEdits]);
+
   const fullResCandidateUrl =
     photo && zoom > 1.05 && photo.location !== 'cloud' && !isStandaloneVideo && !showVideo
       ? activeExportPre?.thumbnailUrl
@@ -525,6 +632,7 @@ export function Lightbox({
     let cancelled = false;
     setFullLoading(true);
     const img = new Image();
+    img.crossOrigin = 'anonymous';
     img.onload = () => {
       if (cancelled) return;
       setLoadedFullUrl(fullResCandidateUrl);
@@ -555,9 +663,17 @@ export function Lightbox({
     : isDisplayingEdited
       ? editedPreviewUrl
       : originalPreviewUrl;
+  const resolvedStagePreviewUrl =
+    targetPreviewUrlPre && loadedPreviewUrl === targetPreviewUrlPre
+      ? targetPreviewUrlPre
+      : gridPlaceholderUrl ?? targetPreviewUrlPre;
   const isDisplayingFullRes =
     Boolean(fullResCandidateUrl) && loadedFullUrl === fullResCandidateUrl;
-  const displayUrl = isDisplayingFullRes ? fullResCandidateUrl : previewUrl;
+  const displayUrl = isDisplayingFullRes
+    ? fullResCandidateUrl
+    : isDisplayingEdited
+      ? editedPreviewUrl
+      : resolvedStagePreviewUrl;
   const previewStatusText = activeExport
     ? `Export: ${activeExport.variantLabel}`
     : !photo.hasEdits
@@ -728,6 +844,7 @@ export function Lightbox({
                 <img
                   src={paneUrl(primaryPhoto)}
                   alt={primaryPhoto?.displayName}
+                  crossOrigin="anonymous"
                   style={imgTransformStyle}
                   onDoubleClick={handleDoubleClickZoom}
                   onError={() => {
@@ -785,6 +902,7 @@ export function Lightbox({
                 <img
                   src={paneUrl(secondaryPhoto)}
                   alt={secondaryPhoto?.displayName}
+                  crossOrigin="anonymous"
                   style={imgTransformStyle}
                   onDoubleClick={handleDoubleClickZoom}
                   onError={() => {
@@ -854,6 +972,7 @@ export function Lightbox({
             <img
               src={displayUrl}
               alt={photo.displayName}
+              crossOrigin="anonymous"
               style={imgTransformStyle}
               onDoubleClick={handleDoubleClickZoom}
               draggable={false}
@@ -1030,6 +1149,13 @@ export function Lightbox({
           {zoom > 1.05 && !fullLoading && isDisplayingFullRes && (
             <span className="loupe-hd-pill" title="Viewing full-resolution source">
               1:1 HD
+            </span>
+          )}
+
+          {previewLoadingSlow && !isDisplayingEdited && !isDisplayingFullRes && renderState !== 'rendering' && (
+            <span className="lightbox-render-pill">
+              <Loader2 size={12} className="spin" />
+              Loading preview…
             </span>
           )}
 
