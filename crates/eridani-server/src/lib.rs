@@ -11,11 +11,17 @@ use axum::{
 };
 use eridani_core::{
     cache_db,
+    collections::{
+        add_items_to_collection, create_collection, delete_collection, get_collection_detail,
+        list_collection_summaries, move_photos_in_collections, remove_deleted_photos_from_collections,
+        remove_items_from_collection, rename_album_in_collections, update_collection,
+    },
     config::{
         browse_directories, build_album_id_in_root, create_directory, inspect_archive_folder,
-        list_archives_overview, load_config, load_config_with_writability, open_archive,
-        resolve_album_path, resolve_safe_album_file, save_config, update_archive_preferences,
-        update_recent_archive, validate_album_id,
+        is_valid_segment, list_archives_overview, load_config, load_config_with_writability,
+        open_archive, rename_album_cover_key, resolve_album_path, resolve_safe_album_file,
+        save_config, set_album_cover, update_archive_preferences, update_recent_archive,
+        validate_album_id,
     },
     devices::list_ingest_devices,
     editors::{
@@ -26,12 +32,16 @@ use eridani_core::{
     exif::reset_exif_memory_cache,
     ingest::{run_ingest, scan_ingest_device},
     models::{
-        AppConfigPatch, BatchMetadataPatch, BatchMetadataResult, IngestRequest, OpenArchiveRequest,
-        PickFlag, PublishRulePatch, SearchQuery, SyncDirection, SyncResolveRequest,
+        AppConfigPatch, BatchMetadataPatch, BatchMetadataResult, CollectionItemRef,
+        DeletePhotosRequest, DeletePhotosResult, IngestRequest, MovePhotosRequest,
+        MovePhotosResult, OpenArchiveRequest, PickFlag, PublishRulePatch, QuickExportRequest,
+        RenameAlbumRequest, RenameAlbumResult, SearchQuery, SetAlbumCoverRequest, SyncDirection,
+        SyncResolveRequest,
     },
     publish::{
         clear_recent_publish_jobs, get_publish_overview, publish_album, publish_all_pending,
-        test_publish_profile, unpublish_album, update_album_publish_rule,
+        rename_album_publish_rules, run_quick_export, test_publish_profile, unpublish_album,
+        update_album_publish_rule,
     },
     rclone::list_rclone_remotes,
     sandbox::{get_sandbox_status, initialize_sandbox},
@@ -46,15 +56,15 @@ use eridani_core::{
         test_cloud_connection,
     },
     sync_compare::{compare_album, inspect_sync_conflict, render_compare_preview},
-    sync_state::reset_sync_state_handles,
+    sync_state::{rename_album_baseline, reset_sync_state_handles},
     thumbnails::{
-        compute_edited_thumbnail_etag, compute_thumbnail_etag,
-        get_or_create_edited_thumbnail_dedup, get_or_create_thumbnail_dedup,
-        render_album_edited_previews, warm_album_offline_covers_with_edits,
-        warm_album_offline_proxies, ThumbnailVariant,
+        compute_edited_thumbnail_etag, compute_full_image_etag, compute_thumbnail_etag,
+        get_full_resolution_image, get_or_create_edited_thumbnail_dedup,
+        get_or_create_thumbnail_dedup, render_album_edited_previews,
+        warm_album_offline_covers_with_edits, warm_album_offline_proxies, ThumbnailVariant,
     },
     watcher::notify_config_reloaded,
-    xmp::{apply_xmp_metadata_patch, write_xmp_cull_metadata},
+    xmp::{apply_xmp_metadata_patch, write_xmp_cull_metadata_with_label},
 };
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
@@ -529,6 +539,34 @@ async fn album_thumb_handler(
         return err_json(StatusCode::NOT_FOUND, "File not found locally");
     };
 
+    if query.variant.as_deref() == Some("full") {
+        if let Ok(etag) = compute_full_image_etag(&file_path) {
+            if etag_matches(&headers, &etag) {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, format!("\"{}\"", etag))
+                    .header(header::CACHE_CONTROL, "public, max-age=3600")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| {
+                        err_json(StatusCode::INTERNAL_SERVER_ERROR, "Response error")
+                    });
+            }
+        }
+        let full_res =
+            tokio::task::spawn_blocking(move || get_full_resolution_image(&file_path)).await;
+        return match full_res {
+            Ok(Ok(out)) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, out.content_type)
+                .header(header::ETAG, format!("\"{}\"", out.etag))
+                .header(header::CACHE_CONTROL, "public, max-age=3600")
+                .body(Body::from(out.bytes))
+                .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Response error")),
+            Ok(Err(err)) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+            Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
+    }
+
     if let Ok(etag) = compute_thumbnail_etag(&file_path, variant) {
         if etag_matches(&headers, &etag) {
             return Response::builder()
@@ -678,6 +716,7 @@ async fn render_album_previews_handler(AxumPath(album_id): AxumPath<String>) -> 
 struct PhotoRatingBody {
     rating: Option<i32>,
     pick_flag: Option<PickFlag>,
+    label: Option<String>,
 }
 
 async fn rate_photo_handler(
@@ -741,8 +780,9 @@ async fn rate_photo_handler(
 
     let rating = body.rating;
     let pick_flag = body.pick_flag;
+    let label = body.label;
     let write_res = tokio::task::spawn_blocking(move || {
-        write_xmp_cull_metadata(&xmp_path, rating, pick_flag)
+        write_xmp_cull_metadata_with_label(&xmp_path, rating, pick_flag, label.as_deref())
     })
     .await;
 
@@ -1074,6 +1114,630 @@ async fn batch_metadata_handler(
             Json(result).into_response()
         }
         Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+fn collect_local_photo_files(photo: &eridani_core::models::PhotoUnit) -> Vec<String> {
+    let mut rel_files = std::collections::HashSet::new();
+    for f in [
+        photo.raw_file.as_ref(),
+        photo.jpeg_file.as_ref(),
+        photo.other_image_file.as_ref(),
+        photo.video_file.as_ref(),
+        photo.edit_sidecar_file.as_ref(),
+        photo.xmp_file.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        rel_files.insert(f.name.clone());
+    }
+    for exp in &photo.exports {
+        if exp.location != eridani_core::models::PhotoLocation::Cloud {
+            rel_files.insert(exp.file.name.clone());
+        }
+    }
+    let mut sorted: Vec<String> = rel_files.into_iter().collect();
+    sorted.sort();
+    sorted
+}
+
+async fn delete_photos_handler(
+    AxumPath(album_id): AxumPath<String>,
+    Json(body): Json<DeletePhotosRequest>,
+) -> Response {
+    let config = load_config();
+    let decoded_album = decode_param(&album_id);
+    let parsed = match validate_album_id(&decoded_album) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    if body.photo_ids.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "photoIds must not be empty");
+    }
+
+    let detail = match get_album_detail(&config, &parsed.normalized_id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Album not found"),
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let local_dir = match resolve_album_path(Path::new(&config.local_root), &parsed.normalized_id) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    let mut targets: Vec<(String, Vec<String>)> = Vec::new();
+    let mut skipped_count = 0usize;
+    let mut seen_ids = std::collections::HashSet::new();
+    for pid in &body.photo_ids {
+        if !seen_ids.insert(pid.clone()) {
+            continue;
+        }
+        let Some(photo) = detail.photos.iter().find(|p| p.id == *pid) else {
+            skipped_count += 1;
+            continue;
+        };
+        if photo.location == eridani_core::models::PhotoLocation::Cloud {
+            skipped_count += 1;
+            continue;
+        }
+        targets.push((pid.clone(), collect_local_photo_files(photo)));
+    }
+
+    let permanent = body.permanent;
+    let local_root = PathBuf::from(&config.local_root);
+    let alb_id = parsed.normalized_id.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TRASH_SEQ: AtomicU64 = AtomicU64::new(0);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let seq = TRASH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let batch_name = format!("{}_{}_{}", now_secs, std::process::id(), seq);
+        let trash_batch_dir = local_root.join(".eridani").join("trash").join(batch_name);
+        let mut used_trash = false;
+
+        let mut deleted_photos = 0usize;
+        let mut deleted_files = 0usize;
+        let mut freed_bytes = 0u64;
+        let mut errors = Vec::new();
+        let mut deleted_photo_ids = Vec::new();
+
+        for (pid, rel_files) in targets {
+            let mut removed_any = false;
+            for rel in rel_files {
+                let full_path = match resolve_safe_album_file(&local_dir, &rel) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        errors.push(format!("{}/{}: {}", pid, rel, err));
+                        continue;
+                    }
+                };
+                if !full_path.is_file() {
+                    continue;
+                }
+                let size = std::fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
+                let op_res: std::io::Result<()> = if permanent {
+                    std::fs::remove_file(&full_path)
+                } else {
+                    let target = trash_batch_dir.join(&alb_id).join(&rel);
+                    if let Some(parent) = target.parent() {
+                        if let Err(err) = std::fs::create_dir_all(parent) {
+                            errors.push(format!("{}/{}: {}", pid, rel, err));
+                            continue;
+                        }
+                    }
+                    match std::fs::rename(&full_path, &target) {
+                        Ok(()) => Ok(()),
+                        Err(_) => std::fs::copy(&full_path, &target)
+                            .and_then(|_| std::fs::remove_file(&full_path)),
+                    }
+                };
+                match op_res {
+                    Ok(()) => {
+                        if !permanent {
+                            used_trash = true;
+                        }
+                        deleted_files += 1;
+                        freed_bytes += size;
+                        removed_any = true;
+                    }
+                    Err(err) => {
+                        errors.push(format!("{}/{}: {}", pid, rel, err));
+                    }
+                }
+            }
+            if removed_any {
+                deleted_photos += 1;
+                deleted_photo_ids.push(pid);
+            }
+        }
+
+        (
+            DeletePhotosResult {
+                album_id: alb_id,
+                deleted_photos,
+                deleted_files,
+                freed_bytes,
+                skipped_count,
+                trash_dir: used_trash.then(|| trash_batch_dir.to_string_lossy().into_owned()),
+                errors,
+            },
+            deleted_photo_ids,
+        )
+    })
+    .await;
+
+    match res {
+        Ok((result, deleted_photo_ids)) => {
+            remove_deleted_photos_from_collections(
+                &config.local_root,
+                &parsed.normalized_id,
+                &deleted_photo_ids,
+            );
+            invalidate_cloud_scan_cache();
+            let alb_for_idx = parsed.normalized_id.clone();
+            let cfg_for_idx = config.clone();
+            tokio::spawn(async move {
+                reindex_album_in_search(&cfg_for_idx, &alb_for_idx).await;
+            });
+            emit_library_changed("photos_deleted", Some(parsed.normalized_id));
+            Json(result).into_response()
+        }
+        Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn rename_album_handler(
+    AxumPath(album_id): AxumPath<String>,
+    Json(body): Json<RenameAlbumRequest>,
+) -> Response {
+    let config = load_config();
+    let decoded_album = decode_param(&album_id);
+    let parsed = match validate_album_id(&decoded_album) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let new_name = body.new_folder_name.trim();
+    if new_name.is_empty() || !is_valid_segment(new_name) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid folder name");
+    }
+
+    let old_id = parsed.normalized_id.clone();
+    let new_id = match old_id.rsplit_once('/') {
+        Some((parent, _)) => format!("{}/{}", parent, new_name),
+        None => new_name.to_string(),
+    };
+    let new_parsed = match validate_album_id(&new_id) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    if new_parsed.normalized_id == old_id {
+        let local_path = resolve_album_path(Path::new(&config.local_root), &old_id)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return Json(RenameAlbumResult {
+            old_album_id: old_id,
+            new_album_id: new_parsed.normalized_id,
+            local_path,
+        })
+        .into_response();
+    }
+
+    let old_dir = match resolve_album_path(Path::new(&config.local_root), &old_id) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let new_dir = match resolve_album_path(Path::new(&config.local_root), &new_parsed.normalized_id) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    if !old_dir.is_dir() {
+        return err_json(StatusCode::NOT_FOUND, "Local album folder not found");
+    }
+    if new_dir.exists() {
+        return err_json(
+            StatusCode::CONFLICT,
+            format!("An album named \"{}\" already exists", new_name),
+        );
+    }
+    if let Err(err) = std::fs::rename(&old_dir, &new_dir) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+
+    let new_id_norm = new_parsed.normalized_id.clone();
+    rename_album_cover_key(&config.local_root, &old_id, &new_id_norm);
+    rename_album_in_collections(&config.local_root, &old_id, &new_id_norm);
+    rename_album_baseline(&config, &old_id, &new_id_norm);
+    rename_album_publish_rules(&old_id, &new_id_norm);
+    invalidate_cloud_scan_cache();
+
+    let cfg_idx = config.clone();
+    let old_idx = old_id.clone();
+    let new_idx = new_id_norm.clone();
+    tokio::spawn(async move {
+        reindex_album_in_search(&cfg_idx, &old_idx).await;
+        reindex_album_in_search(&cfg_idx, &new_idx).await;
+    });
+    emit_library_changed("album_renamed", Some(new_id_norm.clone()));
+
+    Json(RenameAlbumResult {
+        old_album_id: old_id,
+        new_album_id: new_id_norm,
+        local_path: new_dir.to_string_lossy().into_owned(),
+    })
+    .into_response()
+}
+
+async fn move_photos_handler(
+    AxumPath(album_id): AxumPath<String>,
+    Json(body): Json<MovePhotosRequest>,
+) -> Response {
+    let config = load_config();
+    let decoded_src = decode_param(&album_id);
+    let src_parsed = match validate_album_id(&decoded_src) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let dst_parsed = match validate_album_id(body.target_album_id.trim()) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    if body.photo_ids.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "photoIds must not be empty");
+    }
+    if src_parsed.normalized_id == dst_parsed.normalized_id {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "Target album must differ from source album",
+        );
+    }
+
+    let detail = match get_album_detail(&config, &src_parsed.normalized_id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Source album not found"),
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let src_dir = match resolve_album_path(Path::new(&config.local_root), &src_parsed.normalized_id) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let dst_dir = match resolve_album_path(Path::new(&config.local_root), &dst_parsed.normalized_id) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    let mut targets: Vec<(String, Vec<String>)> = Vec::new();
+    let mut skipped_count = 0usize;
+    let mut seen_ids = std::collections::HashSet::new();
+    for pid in &body.photo_ids {
+        if !seen_ids.insert(pid.clone()) {
+            continue;
+        }
+        let Some(photo) = detail.photos.iter().find(|p| p.id == *pid) else {
+            skipped_count += 1;
+            continue;
+        };
+        if photo.location == eridani_core::models::PhotoLocation::Cloud {
+            skipped_count += 1;
+            continue;
+        }
+        targets.push((pid.clone(), collect_local_photo_files(photo)));
+    }
+
+    let src_id = src_parsed.normalized_id.clone();
+    let dst_id = dst_parsed.normalized_id.clone();
+    let move_res = tokio::task::spawn_blocking(move || {
+        let mut moved_photos = 0usize;
+        let mut moved_files = 0usize;
+        let mut errors = Vec::new();
+        let mut created_dst = false;
+        let mut moved_photo_ids = Vec::new();
+
+        for (pid, rel_files) in targets {
+            let mut moved_any = false;
+            for rel in rel_files {
+                let src_file = match resolve_safe_album_file(&src_dir, &rel) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        errors.push(format!("{}/{}: {}", pid, rel, err));
+                        continue;
+                    }
+                };
+                if !src_file.is_file() {
+                    continue;
+                }
+                if !created_dst {
+                    if let Err(err) = std::fs::create_dir_all(&dst_dir) {
+                        errors.push(format!("Failed to create target album: {}", err));
+                        return (
+                            MovePhotosResult {
+                                source_album_id: src_id,
+                                target_album_id: dst_id,
+                                moved_photos,
+                                moved_files,
+                                skipped_count,
+                                errors,
+                            },
+                            moved_photo_ids,
+                        );
+                    }
+                    created_dst = true;
+                }
+                let dst_file = match resolve_safe_album_file(&dst_dir, &rel) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        errors.push(format!("{}/{}: {}", pid, rel, err));
+                        continue;
+                    }
+                };
+                if dst_file.exists() {
+                    errors.push(format!("{}/{}: already exists in target album", pid, rel));
+                    continue;
+                }
+                if let Some(parent) = dst_file.parent() {
+                    if let Err(err) = std::fs::create_dir_all(parent) {
+                        errors.push(format!("{}/{}: {}", pid, rel, err));
+                        continue;
+                    }
+                }
+                let op = match std::fs::rename(&src_file, &dst_file) {
+                    Ok(()) => Ok(()),
+                    Err(_) => std::fs::copy(&src_file, &dst_file)
+                        .and_then(|_| std::fs::remove_file(&src_file)),
+                };
+                match op {
+                    Ok(()) => {
+                        moved_files += 1;
+                        moved_any = true;
+                    }
+                    Err(err) => errors.push(format!("{}/{}: {}", pid, rel, err)),
+                }
+            }
+            if moved_any {
+                moved_photos += 1;
+                moved_photo_ids.push(pid);
+            }
+        }
+
+        (
+            MovePhotosResult {
+                source_album_id: src_id,
+                target_album_id: dst_id,
+                moved_photos,
+                moved_files,
+                skipped_count,
+                errors,
+            },
+            moved_photo_ids,
+        )
+    })
+    .await;
+
+    match move_res {
+        Ok((result, moved_photo_ids)) => {
+            move_photos_in_collections(
+                &config.local_root,
+                &src_parsed.normalized_id,
+                &dst_parsed.normalized_id,
+                &moved_photo_ids,
+            );
+            invalidate_cloud_scan_cache();
+            let cfg_idx = config.clone();
+            let s_id = src_parsed.normalized_id.clone();
+            let d_id = dst_parsed.normalized_id.clone();
+            tokio::spawn(async move {
+                reindex_album_in_search(&cfg_idx, &s_id).await;
+                reindex_album_in_search(&cfg_idx, &d_id).await;
+            });
+            emit_library_changed("photos_moved", Some(src_parsed.normalized_id));
+            Json(result).into_response()
+        }
+        Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn set_album_cover_handler(
+    AxumPath(album_id): AxumPath<String>,
+    Json(body): Json<SetAlbumCoverRequest>,
+) -> Response {
+    let config = load_config();
+    let decoded = decode_param(&album_id);
+    let parsed = match validate_album_id(&decoded) {
+        Ok(p) => p,
+        Err(err) => return err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let pid = body
+        .photo_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Err(err) = set_album_cover(&config.local_root, &parsed.normalized_id, pid) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+    emit_library_changed("album_cover_updated", Some(parsed.normalized_id.clone()));
+    Json(json!({
+        "ok": true,
+        "albumId": parsed.normalized_id,
+        "coverPhotoId": pid,
+    }))
+    .into_response()
+}
+
+async fn quick_export_handler(Json(req): Json<QuickExportRequest>) -> Response {
+    let config = load_config();
+    let single_album_for_reindex = req
+        .album_export_subfolder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|_| req.items.first())
+        .and_then(|it| validate_album_id(it.album_id.trim()).ok())
+        .map(|p| p.normalized_id);
+
+    match run_quick_export(&config, req).await {
+        Ok(result) => {
+            if let Some(alb_id) = single_album_for_reindex {
+                invalidate_cloud_scan_cache();
+                let cfg_idx = config.clone();
+                let alb_idx = alb_id.clone();
+                tokio::spawn(async move {
+                    reindex_album_in_search(&cfg_idx, &alb_idx).await;
+                });
+                emit_library_changed("photos_exported", Some(alb_id));
+            }
+            Json(result).into_response()
+        }
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateCollectionBody {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCollectionBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CollectionItemsBody {
+    items: Vec<CollectionItemRef>,
+}
+
+async fn list_collections_handler() -> Response {
+    let config = load_config();
+    let collections = list_collection_summaries(&config).await;
+    Json(json!({ "collections": collections })).into_response()
+}
+
+async fn create_collection_handler(Json(body): Json<CreateCollectionBody>) -> Response {
+    let config = load_config();
+    match create_collection(&config.local_root, &body.name, body.description.as_deref()) {
+        Ok(col) => {
+            emit_library_changed("collections_updated", None);
+            (StatusCode::CREATED, Json(col)).into_response()
+        }
+        Err(err) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn get_collection_handler(AxumPath(collection_id): AxumPath<String>) -> Response {
+    let config = load_config();
+    let decoded = decode_param(&collection_id);
+    match get_collection_detail(&config, &decoded).await {
+        Ok(Some(detail)) => Json(detail).into_response(),
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "Collection not found"),
+        Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn update_collection_handler(
+    AxumPath(collection_id): AxumPath<String>,
+    Json(body): Json<UpdateCollectionBody>,
+) -> Response {
+    let config = load_config();
+    let decoded = decode_param(&collection_id);
+    match update_collection(
+        &config.local_root,
+        &decoded,
+        body.name.as_deref(),
+        body.description.as_deref(),
+    ) {
+        Ok(col) => {
+            emit_library_changed("collections_updated", None);
+            Json(col).into_response()
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.starts_with("Collection not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            err_json(status, msg)
+        }
+    }
+}
+
+async fn delete_collection_handler(AxumPath(collection_id): AxumPath<String>) -> Response {
+    let config = load_config();
+    let decoded = decode_param(&collection_id);
+    match delete_collection(&config.local_root, &decoded) {
+        Ok(true) => {
+            emit_library_changed("collections_updated", None);
+            Json(json!({ "ok": true, "id": decoded })).into_response()
+        }
+        Ok(false) => err_json(StatusCode::NOT_FOUND, "Collection not found"),
+        Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn add_collection_items_handler(
+    AxumPath(collection_id): AxumPath<String>,
+    Json(body): Json<CollectionItemsBody>,
+) -> Response {
+    let config = load_config();
+    let decoded = decode_param(&collection_id);
+    match add_items_to_collection(&config.local_root, &decoded, &body.items) {
+        Ok((collection, added_count)) => {
+            emit_library_changed("collections_updated", None);
+            Json(json!({
+                "collection": collection,
+                "addedCount": added_count,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.starts_with("Collection not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            err_json(status, msg)
+        }
+    }
+}
+
+async fn remove_collection_items_handler(
+    AxumPath(collection_id): AxumPath<String>,
+    Json(body): Json<CollectionItemsBody>,
+) -> Response {
+    let config = load_config();
+    let decoded = decode_param(&collection_id);
+    match remove_items_from_collection(&config.local_root, &decoded, &body.items) {
+        Ok((collection, removed_count)) => {
+            emit_library_changed("collections_updated", None);
+            Json(json!({
+                "collection": collection,
+                "removedCount": removed_count,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.starts_with("Collection not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            err_json(status, msg)
+        }
     }
 }
 
@@ -1649,6 +2313,22 @@ pub fn build_router() -> Router {
             post(batch_metadata_handler),
         )
         .route(
+            "/api/albums/{albumId}/photos/delete",
+            post(delete_photos_handler),
+        )
+        .route(
+            "/api/albums/{albumId}/photos/move",
+            post(move_photos_handler),
+        )
+        .route(
+            "/api/albums/{albumId}/rename",
+            post(rename_album_handler),
+        )
+        .route(
+            "/api/albums/{albumId}/cover",
+            put(set_album_cover_handler),
+        )
+        .route(
             "/api/albums/{albumId}/proxies/{photoId}",
             get(album_proxy_handler),
         )
@@ -1661,6 +2341,25 @@ pub fn build_router() -> Router {
             get(album_media_handler),
         )
         .route("/api/albums/{albumId}/open", post(open_album_handler))
+        .route("/api/export/photos", post(quick_export_handler))
+        .route(
+            "/api/collections",
+            get(list_collections_handler).post(create_collection_handler),
+        )
+        .route(
+            "/api/collections/{collectionId}",
+            get(get_collection_handler)
+                .put(update_collection_handler)
+                .delete(delete_collection_handler),
+        )
+        .route(
+            "/api/collections/{collectionId}/items",
+            post(add_collection_items_handler),
+        )
+        .route(
+            "/api/collections/{collectionId}/items/remove",
+            post(remove_collection_items_handler),
+        )
         .route("/api/storage/overview", get(storage_overview_handler))
         .route(
             "/api/storage/offload-batch",

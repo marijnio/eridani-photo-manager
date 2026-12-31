@@ -1,10 +1,10 @@
 # Camera & SD Card Ingest
 
-The **Ingest** view detects connected cameras and SD cards, groups shots by capture date, skips files already present in your local or cloud archive, and copies new files directly into your configured folder template.
+The **Ingest** view detects connected cameras and SD cards, scans both photos and camera video folders, groups shots by capture date, skips files already present in your local or cloud archive, verifies copies with SHA-256 checksums, and routes imports cleanly using your folder template.
 
 ![Eridani Camera Ingest view showing detected card, date grouping, and destination preview](../screenshots/ingest.png)
 
-## Detecting Cards & Custom Folders
+## Detecting Cards, Videos & Custom Folders
 
 Eridani automatically monitors standard mount points:
 
@@ -12,7 +12,22 @@ Eridani automatically monitors standard mount points:
 - **Linux:** `/media`
 - **Windows:** Drive letters `D:`–`Z:`
 
+When a card contains a `DCIM` directory, Eridani also scans standard camera video directories automatically (deduplicated by path):
+
+- `PRIVATE/M4ROOT/CLIP`
+- `PRIVATE/AVCHD/BDMV/STREAM`
+- `MP_ROOT`
+- `PRIVATE/SONY`
+- `CANONMSC`
+- `MISC`
+
 If you keep card backups in a non-standard location (for example a staging folder on your Desktop or a network drop box), add it under **Settings → Custom Ingest Folders**.
+
+## Multi-Date Splitting & Safe Verification
+
+- **Split imports by capture date** *(on by default)*: When a card spans multiple shoot days, Eridani previews one templated destination album per date group and imports them sequentially in a single run. Uncheck to consolidate all selected shots into one destination album.
+- **Select All New:** Quickly select only unimported photos across every date group while leaving detected duplicates unchecked.
+- **Verify SHA-256 checksums after copy** *(on by default, remembered in `localStorage`)*: Re-hashes destination files after copying, removes any mismatched copy immediately, and reports the verified file count in the completion banner.
 
 ## Customizing the Folder Template
 

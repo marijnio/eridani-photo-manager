@@ -275,6 +275,113 @@ pub fn get_or_create_thumbnail_with_etag(
     })
 }
 
+pub fn compute_full_image_etag(source_file_path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(source_file_path)?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut hasher = Sha256::new();
+    hasher.update(
+        format!(
+            "{}|{}|{}|full",
+            source_file_path.to_string_lossy(),
+            meta.len(),
+            mtime_ms
+        )
+        .as_bytes(),
+    );
+    Ok(hex::encode(hasher.finalize())[..32].to_string())
+}
+
+pub fn get_full_resolution_image(source_file_path: &Path) -> Result<ThumbnailOutput> {
+    let etag = compute_full_image_etag(source_file_path)?;
+    let ext_lower = source_file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if is_video_extension(&ext_lower) {
+        return get_or_create_thumbnail_with_etag(source_file_path, ThumbnailVariant::Preview);
+    }
+
+    if is_raw_extension(&ext_lower) {
+        let Some(embedded) =
+            extract_embedded_jpeg_from_raw(source_file_path, DEFAULT_MAX_BYTES_TO_SCAN)
+        else {
+            return get_or_create_thumbnail_with_etag(source_file_path, ThumbnailVariant::Preview);
+        };
+        let emb_orient = read_exif_orientation_from_bytes(&embedded);
+        let outer_orient = read_exif_orientation(source_file_path);
+        if emb_orient <= 1 && outer_orient > 1 {
+            let img = image::load_from_memory(&embedded)?;
+            let oriented = apply_exif_orientation(img, outer_orient).to_rgb8();
+            let mut buf = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 92).encode(
+                oriented.as_raw(),
+                oriented.width(),
+                oriented.height(),
+                image::ExtendedColorType::Rgb8,
+            )?;
+            return Ok(ThumbnailOutput {
+                bytes: buf,
+                content_type: "image/jpeg",
+                etag,
+            });
+        }
+        return Ok(ThumbnailOutput {
+            bytes: embedded,
+            content_type: "image/jpeg",
+            etag,
+        });
+    }
+
+    if matches!(ext_lower.as_str(), "jpg" | "jpeg") {
+        let bytes = std::fs::read(source_file_path)?;
+        return Ok(ThumbnailOutput {
+            bytes,
+            content_type: "image/jpeg",
+            etag,
+        });
+    }
+    if ext_lower == "png" {
+        let bytes = std::fs::read(source_file_path)?;
+        return Ok(ThumbnailOutput {
+            bytes,
+            content_type: "image/png",
+            etag,
+        });
+    }
+    if ext_lower == "webp" {
+        let bytes = std::fs::read(source_file_path)?;
+        return Ok(ThumbnailOutput {
+            bytes,
+            content_type: "image/webp",
+            etag,
+        });
+    }
+
+    let orient = read_exif_orientation(source_file_path);
+    let img = image::open(source_file_path)?;
+    let oriented = apply_exif_orientation(img, orient).to_rgb8();
+    let mut buf = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 92).encode(
+        oriented.as_raw(),
+        oriented.width(),
+        oriented.height(),
+        image::ExtendedColorType::Rgb8,
+    )?;
+    Ok(ThumbnailOutput {
+        bytes: buf,
+        content_type: "image/jpeg",
+        etag,
+    })
+}
+
 fn decode_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| {
@@ -1015,8 +1122,9 @@ pub fn warm_album_offline_proxies(
     local_dir: &Path,
     units: &[PhotoUnit],
 ) -> usize {
+    type WarmProxyUnitResult = (Vec<(String, Vec<u8>)>, Option<(String, Vec<u8>)>);
     let thumbs_dir = get_thumbs_dir();
-    let results: Vec<(Vec<(String, Vec<u8>)>, Option<(String, Vec<u8>)>)> = units
+    let results: Vec<WarmProxyUnitResult> = units
         .par_iter()
         .filter_map(|unit| {
             let src_file = unit
@@ -1269,5 +1377,32 @@ mod tests {
 
         let grid_bytes = std::fs::read(&grid_path).unwrap();
         assert!(grid_bytes.len() > 20);
+    }
+
+    #[test]
+    fn returns_full_resolution_jpeg_with_stable_etag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jpg_path = tmp.path().join("full.jpg");
+        let rgb = RgbImage::from_fn(2200, 1200, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        let mut raw_bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw_bytes, 90)
+            .encode(rgb.as_raw(), 2200, 1200, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        std::fs::write(&jpg_path, &raw_bytes).unwrap();
+
+        let e1 = compute_full_image_etag(&jpg_path).unwrap();
+        let e2 = compute_full_image_etag(&jpg_path).unwrap();
+        assert_eq!(e1, e2);
+        let grid_etag = compute_thumbnail_etag(&jpg_path, ThumbnailVariant::Preview).unwrap();
+        assert_ne!(e1, grid_etag);
+
+        let out = get_full_resolution_image(&jpg_path).unwrap();
+        assert_eq!(out.content_type, "image/jpeg");
+        assert_eq!(out.etag, e1);
+        assert_eq!(out.bytes, raw_bytes);
+        let decoded = image::load_from_memory(&out.bytes).unwrap();
+        assert_eq!(decoded.dimensions(), (2200, 1200));
     }
 }

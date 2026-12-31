@@ -10,19 +10,29 @@ import {
   BatchMetadataResult,
   BatchOffloadResult,
   CloudConnectionStatus,
+  CollectionDetail,
+  CollectionItemRef,
+  CollectionSummary,
+  DeletePhotosResult,
   DetectedEditor,
+  ExportPhotoItem,
   FsBrowseResponse,
   IngestDevice,
   IngestRequest,
   IngestResult,
   IngestScanResult,
+  MovePhotosResult,
   OpenArchiveRequest,
+  PhotoCollection,
   PhotoRatingPatch,
   PublishJobResult,
   PublishOverview,
   PublishSelectionMode,
   PublishTargetTestResult,
+  QuickExportRequest,
+  QuickExportResult,
   RcloneRemotesResponse,
+  RenameAlbumResult,
   RenderAlbumPreviewsResult,
   SandboxStatus,
   SearchIndexStats,
@@ -161,6 +171,14 @@ export const api = {
         body: JSON.stringify(patch),
       },
     ),
+  deletePhotos: (albumId: string, photoIds: string[], permanent = false) =>
+    apiJson<DeletePhotosResult>(
+      `/api/albums/${encodeURIComponent(albumId)}/photos/delete`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ photoIds, permanent }),
+      },
+    ),
   renderAlbumPreviews: (albumId: string) =>
     apiJson<RenderAlbumPreviewsResult>(
       `/api/albums/${encodeURIComponent(albumId)}/render-previews`,
@@ -277,6 +295,74 @@ export const api = {
         body: JSON.stringify(patch),
       },
     ),
+  renameAlbum: (albumId: string, newFolderName: string) =>
+    apiJson<RenameAlbumResult>(
+      `/api/albums/${encodeURIComponent(albumId)}/rename`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ newFolderName }),
+      },
+    ),
+  movePhotos: (albumId: string, photoIds: string[], targetAlbumId: string) =>
+    apiJson<MovePhotosResult>(
+      `/api/albums/${encodeURIComponent(albumId)}/photos/move`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ photoIds, targetAlbumId }),
+      },
+    ),
+  setAlbumCover: (albumId: string, photoId: string | null) =>
+    apiJson<{ ok: boolean; albumId: string; coverPhotoId?: string }>(
+      `/api/albums/${encodeURIComponent(albumId)}/cover`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ photoId }),
+      },
+    ),
+
+  exportPhotos: (payload: QuickExportRequest) =>
+    apiJson<QuickExportResult>('/api/export/photos', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listCollections: () => apiJson<{ collections: CollectionSummary[] }>('/api/collections'),
+  createCollection: (name: string, description?: string) =>
+    apiJson<PhotoCollection>('/api/collections', {
+      method: 'POST',
+      body: JSON.stringify({ name, description }),
+    }),
+  getCollection: (collectionId: string) =>
+    apiJson<CollectionDetail>(`/api/collections/${encodeURIComponent(collectionId)}`),
+  updateCollection: (
+    collectionId: string,
+    patch: { name?: string; description?: string },
+  ) =>
+    apiJson<PhotoCollection>(`/api/collections/${encodeURIComponent(collectionId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  deleteCollection: (collectionId: string) =>
+    apiJson<{ ok: boolean; id: string }>(
+      `/api/collections/${encodeURIComponent(collectionId)}`,
+      { method: 'DELETE' },
+    ),
+  addCollectionItems: (collectionId: string, items: CollectionItemRef[] | ExportPhotoItem[]) =>
+    apiJson<{ collection: PhotoCollection; addedCount: number }>(
+      `/api/collections/${encodeURIComponent(collectionId)}/items`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ items }),
+      },
+    ),
+  removeCollectionItems: (collectionId: string, items: CollectionItemRef[] | ExportPhotoItem[]) =>
+    apiJson<{ collection: PhotoCollection; removedCount: number }>(
+      `/api/collections/${encodeURIComponent(collectionId)}/items/remove`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ items }),
+      },
+    ),
 
   getStorageOverview: () => apiJson<StorageOverview>('/api/storage/overview'),
   offloadAlbumsBatch: (albumIds: string[]) =>
@@ -296,6 +382,8 @@ export const api = {
     if (query.hasVideo !== undefined) params.set('hasVideo', String(query.hasVideo));
     if (query.hasRaw !== undefined) params.set('hasRaw', String(query.hasRaw));
     if (query.camera) params.set('camera', query.camera);
+    if (query.lens) params.set('lens', query.lens);
+    if (query.label) params.set('label', query.label);
     if (query.keyword) params.set('keyword', query.keyword);
     if (query.location) params.set('location', query.location);
     if (query.limit !== undefined) params.set('limit', String(query.limit));

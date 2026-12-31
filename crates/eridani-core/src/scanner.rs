@@ -1,7 +1,7 @@
 use crate::cache_db;
 use crate::config::{
     extract_parent_segments, is_four_digit_year, is_single_root_mode, is_valid_segment,
-    match_album_root, resolve_album_path, validate_album_id, MAX_ALBUM_DEPTH,
+    load_album_covers, match_album_root, resolve_album_path, validate_album_id, MAX_ALBUM_DEPTH,
 };
 use crate::editors::{
     check_editor_cli, detect_sidecar_editor_by_ext, resolve_edit_source,
@@ -539,12 +539,13 @@ fn dir_contains_media_recursive(
         if is_ignored_filename(&name) {
             continue;
         }
-        if ft.is_file() && is_album_media_kind(classify_file_kind_with_custom(&name, custom_exts)) {
+        let is_media_file =
+            ft.is_file() && is_album_media_kind(classify_file_kind_with_custom(&name, custom_exts));
+        let is_media_dir = ft.is_dir()
+            && classify_subfolder(&name, rules) != SubfolderRole::Ignored
+            && dir_contains_media_recursive(&entry.path(), depth + 1, custom_exts, rules);
+        if is_media_file || is_media_dir {
             return true;
-        } else if ft.is_dir() && classify_subfolder(&name, rules) != SubfolderRole::Ignored {
-            if dir_contains_media_recursive(&entry.path(), depth + 1, custom_exts, rules) {
-                return true;
-            }
         }
     }
     false
@@ -1542,8 +1543,8 @@ pub fn group_files_into_photo_units(
     )
 }
 
-fn filter_files_for_sync<'a>(
-    files: &'a [FileEntryMeta],
+fn filter_files_for_sync(
+    files: &[FileEntryMeta],
     rules: &FolderRulesConfig,
 ) -> Vec<FileEntryMeta> {
     if !rules.exclude_exports_from_cloud_sync {
@@ -1564,6 +1565,7 @@ fn build_album_summary_for_pair(
     units: &[PhotoUnit],
     baseline: Option<&AlbumSyncBaseline>,
     config: &AppConfig,
+    cover_photo_id: Option<&str>,
 ) -> Option<AlbumSummary> {
     let meta = local.or(cloud)?;
     let has_local = local.is_some();
@@ -1612,34 +1614,52 @@ fn build_album_summary_for_pair(
         .map(|l| Path::new(&l.dir_path))
         .or_else(|| cloud.map(|n| Path::new(&n.dir_path)));
 
-    let mut cover_thumbnails: Vec<String> = units
-        .iter()
-        .filter(|u| u.thumbnail_url.is_some())
-        .take(4)
-        .filter_map(|u| {
-            if let (Some(dir), Some(edited_url), Some(sc), Some(src)) = (
-                readable_cover_dir,
-                u.edited_thumbnail_url.as_ref(),
-                u.edit_sidecar_file.as_ref(),
-                resolve_edit_source(u),
-            ) {
-                let src_path = dir.join(&src.name);
-                let sc_path = dir.join(&sc.name);
-                if src_path.is_file()
-                    && sc_path.is_file()
-                    && is_edited_thumbnail_cached(
-                        editor_kind,
-                        &src_path,
-                        &sc_path,
-                        ThumbnailVariant::Grid,
-                    )
-                {
-                    return Some(format!("{}&variant=grid", edited_url));
-                }
+    let resolve_unit_cover = |u: &PhotoUnit| -> Option<String> {
+        if let (Some(dir), Some(edited_url), Some(sc), Some(src)) = (
+            readable_cover_dir,
+            u.edited_thumbnail_url.as_ref(),
+            u.edit_sidecar_file.as_ref(),
+            resolve_edit_source(u),
+        ) {
+            let src_path = dir.join(&src.name);
+            let sc_path = dir.join(&sc.name);
+            if src_path.is_file()
+                && sc_path.is_file()
+                && is_edited_thumbnail_cached(
+                    editor_kind,
+                    &src_path,
+                    &sc_path,
+                    ThumbnailVariant::Grid,
+                )
+            {
+                return Some(format!("{}&variant=grid", edited_url));
             }
-            u.thumbnail_url.clone()
-        })
-        .collect();
+        }
+        u.thumbnail_url.clone()
+    };
+
+    let mut cover_thumbnails: Vec<String> = Vec::new();
+    let mut seen_cover_ids: HashSet<&str> = HashSet::new();
+    if let Some(cid) = cover_photo_id {
+        if let Some(unit) = units.iter().find(|u| u.id == cid && u.thumbnail_url.is_some()) {
+            if let Some(url) = resolve_unit_cover(unit) {
+                cover_thumbnails.push(url);
+                seen_cover_ids.insert(unit.id.as_str());
+            }
+        }
+    }
+    for u in units.iter().filter(|u| u.thumbnail_url.is_some()) {
+        if cover_thumbnails.len() >= 4 {
+            break;
+        }
+        if seen_cover_ids.contains(u.id.as_str()) {
+            continue;
+        }
+        if let Some(url) = resolve_unit_cover(u) {
+            cover_thumbnails.push(url);
+            seen_cover_ids.insert(u.id.as_str());
+        }
+    }
 
     if cover_thumbnails.is_empty() {
         let cached_indices = cache_db::list_album_cover_indices(album_id);
@@ -1706,6 +1726,7 @@ fn build_album_summary_for_pair(
             .unwrap_or(0.0)
             .max(cloud.map(|n| n.latest_mtime_ms).unwrap_or(0.0)),
         cover_thumbnails,
+        cover_photo_id: cover_photo_id.map(|s| s.to_string()),
         has_pending_changes,
         sync_breakdown,
         local_path: local.map(|l| l.dir_path.clone()),
@@ -1724,6 +1745,7 @@ pub fn list_merged_albums_from_scans(
 
     let cloud_readable_locally = config.cloud_mode == CloudMode::Local && cloud_scan.reachable;
     let baselines = get_all_baselines_for_cloud(config);
+    let album_covers = load_album_covers(&config.local_root);
     let custom_exts = &config.editor.sidecar_extensions;
     let mut summaries = Vec::new();
 
@@ -1746,6 +1768,7 @@ pub fn list_merged_albums_from_scans(
             &units,
             baselines.get(&album_id),
             config,
+            album_covers.get(&album_id).map(|s| s.as_str()),
         ) {
             summaries.push(summary);
         }
@@ -1953,6 +1976,7 @@ pub fn build_album_detail_from_scans(
     }
 
     let baseline = get_album_baseline(config, &parsed.normalized_id);
+    let album_covers = load_album_covers(&config.local_root);
     let Some(summary) = build_album_summary_for_pair(
         &parsed.normalized_id,
         local,
@@ -1961,6 +1985,7 @@ pub fn build_album_detail_from_scans(
         &units,
         baseline.as_ref(),
         config,
+        album_covers.get(&parsed.normalized_id).map(|s| s.as_str()),
     ) else {
         return Ok(None);
     };

@@ -533,6 +533,7 @@ pub async fn initialize_sandbox() -> Result<(AppConfig, SandboxStatus)> {
         included_root_ids: Vec::new(),
         source_mode: crate::models::PublishSourceMode::Auto,
         preferred_export_subfolder: String::new(),
+        metadata_policy: crate::models::MetadataPolicy::KeepAll,
     }];
 
     let sandbox_archive_cfg = ArchiveConfigFile {

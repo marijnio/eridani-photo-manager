@@ -216,6 +216,14 @@ export function PublishView({
     }
   };
 
+  const activeProfile = overview.profiles.find((p) => p.id === activeProfileId);
+  const privacyLabel =
+    activeProfile?.metadataPolicy === 'strip_gps'
+      ? 'GPS stripped'
+      : activeProfile?.metadataPolicy === 'strip_all'
+        ? 'EXIF stripped'
+        : null;
+
   return (
     <div>
       {overview.profiles.length > 0 && (
@@ -229,18 +237,25 @@ export function PublishView({
             flexWrap: 'wrap',
           }}
         >
-          <div className="segmented" role="tablist" aria-label="Publish profiles">
-            {overview.profiles.map((p) => (
-              <button
-                key={p.id}
-                role="tab"
-                aria-selected={p.id === activeProfileId}
-                className={p.id === activeProfileId ? 'active' : ''}
-                onClick={() => onSelectProfile(p.id)}
-              >
-                {p.name} ({targetKindLabel(p.kind)})
-              </button>
-            ))}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div className="segmented" role="tablist" aria-label="Publish profiles">
+              {overview.profiles.map((p) => (
+                <button
+                  key={p.id}
+                  role="tab"
+                  aria-selected={p.id === activeProfileId}
+                  className={p.id === activeProfileId ? 'active' : ''}
+                  onClick={() => onSelectProfile(p.id)}
+                >
+                  {p.name} ({targetKindLabel(p.kind)})
+                </button>
+              ))}
+            </div>
+            {privacyLabel && (
+              <span className="badge badge-synced" style={{ fontSize: 11 }}>
+                {privacyLabel}
+              </span>
+            )}
           </div>
           <button className="btn btn-ghost btn-sm" onClick={onGoSettings}>
             Manage Profiles

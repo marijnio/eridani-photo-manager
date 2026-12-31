@@ -20,7 +20,7 @@ Your master archive contains heavy RAWs, unculled frames, sidecars, and private 
 Instead, Eridani maintains independent **Publish Profiles**:
 
 - Private roots stay excluded by default (`publishByDefault: false`).
-- Each profile exports one-way resized web JPEGs (with EXIF/ICC metadata preserved) matching its own rating/pick filter.
+- Each profile exports one-way resized web JPEGs (with configurable EXIF/GPS/ICC metadata policy) matching its own rating/pick filter.
 - Deterministic fingerprints track which photos changed since the last publish, so only modified shots re-render and rejected/removed shots are pruned automatically.
 
 ## 3. One Logical Photo Unit
@@ -39,7 +39,7 @@ A single photo on disk often involves several files with the same base name:
     └── IMG_0042-bw.jpg      # Second matched export version ("bw")
 ```
 
-Eridani groups all of those into **one logical shot** in the grid and Lightbox. Ratings, flags, sync operations, and editor launches treat the shot and its sidecars as a unit, while the Lightbox lets you switch between Original, Edited, and every matched Export version.
+Eridani groups all of those into **one logical shot** in the grid and Lightbox. Ratings, flags, color labels, sync operations, moves, safe trash deletions, and editor launches treat the shot and its sidecars as a unit, while the Lightbox lets you switch between Original, Edited, and every matched Export version.
 
 Unmatched export files (such as stitched panoramas or composites that have no matching RAW) still appear as standalone units badged **Export**.
 
@@ -47,6 +47,10 @@ Unmatched export files (such as stitched panoramas or composites that have no ma
 
 Eridani does **not** lock your library inside a proprietary database:
 
-- All albums, photo metadata, ratings, flags, keywords, and edits live on disk as real folders and standard sidecar files.
-- Lightweight portable archive settings (roots, folder rules, ingest templates, and non-secret cloud/publish definitions) live in `<archive>/.eridani/archive.json`, so an archive keeps its setup when moved across devices.
+- All albums, photo metadata, ratings, flags, color labels, keywords, and edits live on disk as real folders and standard sidecar files.
+- Lightweight portable archive data lives under `<archive>/.eridani/`:
+  - `archive.json` — roots, folder rules, ingest templates, and non-secret cloud/publish definitions.
+  - `album-covers.json` — custom album cover photo selections.
+  - `collections.json` — cross-album portfolio & client collections (updated automatically when albums are renamed or photos move/delete).
+  - `trash/<batch>/` — non-destructive staging area for shots removed via **Move to Trash** or **Purge Rejected**.
 - Everything inside `~/.eridani/archives/<archive-id>/cache/` (WebP thumbnails, EXIF summaries, offline proxies, and the cross-album search index) is purely a performance cache — you can delete it at any time and Eridani rebuilds it automatically from your folders.

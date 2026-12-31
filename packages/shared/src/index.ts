@@ -67,6 +67,8 @@ export type PublishTargetKind = 'folder_local' | 'folder_ssh' | 'immich';
 
 export type PublishSourceMode = 'auto' | 'prefer_export' | 'export_only';
 
+export type MetadataPolicy = 'keep_all' | 'strip_gps' | 'strip_all';
+
 export interface FolderRulesConfig {
   sourceSubfolders: string[];
   exportSubfolders: string[];
@@ -94,6 +96,7 @@ export interface PublishProfile {
   includedRootIds: string[];
   sourceMode: PublishSourceMode;
   preferredExportSubfolder: string;
+  metadataPolicy?: MetadataPolicy;
 }
 
 export interface PublishProfileSummary {
@@ -104,6 +107,7 @@ export interface PublishProfileSummary {
   configured: boolean;
   maxEdgePx: number;
   jpegQuality: number;
+  metadataPolicy?: MetadataPolicy;
 }
 
 export interface PublishTargetTestResult {
@@ -252,6 +256,8 @@ export interface ExifSummary {
   iso?: number;
   width?: number;
   height?: number;
+  exposureBias?: string;
+  meteringMode?: string;
 }
 
 export interface ExportFileEntry {
@@ -322,6 +328,7 @@ export interface AlbumSummary {
   exportSubfolders: string[];
   latestMtimeMs: number;
   coverThumbnails: string[];
+  coverPhotoId?: string;
   /** True if local and cloud differ in file count, size, or modified timestamps */
   hasPendingChanges: boolean;
   syncBreakdown?: AlbumSyncBreakdown;
@@ -441,6 +448,7 @@ export interface IngestRequest {
   relativeAlbumPath: string;
   skipAlreadyImported: boolean;
   rawSubfolder?: string;
+  verifyChecksums?: boolean;
 }
 
 export interface IngestResult {
@@ -450,6 +458,22 @@ export interface IngestResult {
   copiedPhotos: number;
   skippedPhotos: number;
   bytesCopied: number;
+  verifiedFiles?: number;
+  errors: string[];
+}
+
+export interface RenameAlbumResult {
+  oldAlbumId: string;
+  newAlbumId: string;
+  localPath: string;
+}
+
+export interface MovePhotosResult {
+  sourceAlbumId: string;
+  targetAlbumId: string;
+  movedPhotos: number;
+  movedFiles: number;
+  skippedCount: number;
   errors: string[];
 }
 
@@ -542,6 +566,7 @@ export interface PublishOverview {
 export interface PhotoRatingPatch {
   rating?: number | null;
   pickFlag?: 'pick' | 'reject' | 'none';
+  label?: string;
 }
 
 export type JobPhase =
@@ -824,6 +849,21 @@ export interface BatchMetadataResult {
   errors: string[];
 }
 
+export interface DeletePhotosRequest {
+  photoIds: string[];
+  permanent?: boolean;
+}
+
+export interface DeletePhotosResult {
+  albumId: string;
+  deletedPhotos: number;
+  deletedFiles: number;
+  freedBytes: number;
+  skippedCount: number;
+  trashDir?: string;
+  errors: string[];
+}
+
 export interface StorageRootBreakdown {
   rootId: string;
   rootLabel: string;
@@ -912,6 +952,8 @@ export interface SearchQuery {
   hasVideo?: boolean;
   hasRaw?: boolean;
   camera?: string;
+  lens?: string;
+  label?: string;
   keyword?: string;
   location?: 'local' | 'cloud' | 'both';
   limit?: number;
@@ -931,8 +973,67 @@ export interface SearchResponse {
   indexedCount: number;
   lastIndexedAt?: string;
   availableCameras: string[];
+  availableLenses?: string[];
   availableKeywords: string[];
   availableYears: string[];
+}
+
+export interface ExportPhotoItem {
+  albumId: string;
+  photoId: string;
+}
+
+export interface QuickExportRequest {
+  items: ExportPhotoItem[];
+  destinationDir?: string;
+  albumExportSubfolder?: string;
+  maxEdgePx?: number;
+  jpegQuality?: number;
+  metadataPolicy?: MetadataPolicy;
+  useEditorCli?: boolean;
+  preferExistingExport?: boolean;
+  filenamePrefix?: string;
+}
+
+export interface QuickExportResult {
+  destinationDir: string;
+  exportedCount: number;
+  skippedCount: number;
+  totalBytes: number;
+  outputFiles: string[];
+  warnings: string[];
+  errors: string[];
+}
+
+export interface CollectionItemRef {
+  albumId: string;
+  photoId: string;
+  addedAt?: string;
+}
+
+export interface PhotoCollection {
+  id: string;
+  name: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+  items: CollectionItemRef[];
+}
+
+export interface CollectionSummary {
+  id: string;
+  name: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+  itemCount: number;
+  coverThumbnails: string[];
+}
+
+export interface CollectionDetail extends CollectionSummary {
+  photos: PhotoUnit[];
+  missingItems: CollectionItemRef[];
+  editorCli: EditorCliInfo;
 }
 
 

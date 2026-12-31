@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { LibraryRoot, SearchQuery, SearchResponse } from '@eridani/shared';
 import { api, resolveMediaUrl } from '../api/client';
+import { COLOR_LABELS } from '../utils/culling';
 import { formatBytes } from '../utils/format';
 
 interface SearchViewProps {
@@ -24,40 +25,85 @@ export function SearchView({ roots, onOpenPhoto, onNotify }: SearchViewProps) {
   const [year, setYear] = useState('');
   const [minRating, setMinRating] = useState('');
   const [picksOnly, setPicksOnly] = useState(false);
+  const [rejectedOnly, setRejectedOnly] = useState(false);
   const [editedOnly, setEditedOnly] = useState(false);
   const [rawOnly, setRawOnly] = useState(false);
   const [videoOnly, setVideoOnly] = useState(false);
   const [camera, setCamera] = useState('');
+  const [lens, setLens] = useState('');
+  const [label, setLabel] = useState('');
   const [keyword, setKeyword] = useState('');
 
   const [results, setResults] = useState<SearchResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
+
+  const buildQuery = useCallback(
+    (offset = 0): SearchQuery => ({
+      q: queryText.trim() || undefined,
+      rootId: rootId || undefined,
+      year: year || undefined,
+      minRating: minRating ? Number(minRating) : undefined,
+      pickFlag: picksOnly ? 'pick' : rejectedOnly ? 'reject' : undefined,
+      hasEdits: editedOnly ? true : undefined,
+      hasRaw: rawOnly ? true : undefined,
+      hasVideo: videoOnly ? true : undefined,
+      camera: camera || undefined,
+      lens: lens || undefined,
+      label: label || undefined,
+      keyword: keyword || undefined,
+      limit: 200,
+      offset,
+    }),
+    [
+      queryText,
+      rootId,
+      year,
+      minRating,
+      picksOnly,
+      rejectedOnly,
+      editedOnly,
+      rawOnly,
+      videoOnly,
+      camera,
+      lens,
+      label,
+      keyword,
+    ],
+  );
 
   const runSearch = useCallback(async () => {
     setLoading(true);
     try {
-      const q: SearchQuery = {
-        q: queryText.trim() || undefined,
-        rootId: rootId || undefined,
-        year: year || undefined,
-        minRating: minRating ? Number(minRating) : undefined,
-        pickFlag: picksOnly ? 'pick' : undefined,
-        hasEdits: editedOnly ? true : undefined,
-        hasRaw: rawOnly ? true : undefined,
-        hasVideo: videoOnly ? true : undefined,
-        camera: camera || undefined,
-        keyword: keyword || undefined,
-        limit: 200,
-      };
-      const res = await api.searchLibrary(q);
+      const res = await api.searchLibrary(buildQuery(0));
       setResults(res);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Search failed', 'error');
     } finally {
       setLoading(false);
     }
-  }, [queryText, rootId, year, minRating, picksOnly, editedOnly, rawOnly, videoOnly, camera, keyword, onNotify]);
+  }, [buildQuery, onNotify]);
+
+  const loadMore = async () => {
+    if (!results || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await api.searchLibrary(buildQuery(results.items.length));
+      setResults((curr) =>
+        curr
+          ? {
+              ...page,
+              items: [...curr.items, ...page.items],
+            }
+          : page,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to load more results', 'error');
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   useEffect(() => {
     const t = setTimeout(runSearch, 200);
@@ -81,7 +127,19 @@ export function SearchView({ roots, onOpenPhoto, onNotify }: SearchViewProps) {
   };
 
   const hasFilters = Boolean(
-    queryText.trim() || rootId || year || minRating || picksOnly || editedOnly || rawOnly || videoOnly || camera || keyword,
+    queryText.trim() ||
+      rootId ||
+      year ||
+      minRating ||
+      picksOnly ||
+      rejectedOnly ||
+      editedOnly ||
+      rawOnly ||
+      videoOnly ||
+      camera ||
+      lens ||
+      label ||
+      keyword,
   );
 
   const clearFilters = () => {
@@ -90,10 +148,13 @@ export function SearchView({ roots, onOpenPhoto, onNotify }: SearchViewProps) {
     setYear('');
     setMinRating('');
     setPicksOnly(false);
+    setRejectedOnly(false);
     setEditedOnly(false);
     setRawOnly(false);
     setVideoOnly(false);
     setCamera('');
+    setLens('');
+    setLabel('');
     setKeyword('');
   };
 
@@ -129,9 +190,22 @@ export function SearchView({ roots, onOpenPhoto, onNotify }: SearchViewProps) {
             <button
               type="button"
               className={`filter-chip ${picksOnly ? 'active' : ''}`}
-              onClick={() => setPicksOnly((v) => !v)}
+              onClick={() => {
+                setPicksOnly((v) => !v);
+                setRejectedOnly(false);
+              }}
             >
               <Flag size={12} /> Picks
+            </button>
+            <button
+              type="button"
+              className={`filter-chip ${rejectedOnly ? 'active' : ''}`}
+              onClick={() => {
+                setRejectedOnly((v) => !v);
+                setPicksOnly(false);
+              }}
+            >
+              Rejected
             </button>
             <button
               type="button"
@@ -183,6 +257,18 @@ export function SearchView({ roots, onOpenPhoto, onNotify }: SearchViewProps) {
               <option value="5">5★ only</option>
             </select>
 
+            <select
+              className="input search-select"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              aria-label="Filter by color label"
+            >
+              <option value="">Any Color</option>
+              {COLOR_LABELS.map((lbl) => (
+                <option key={lbl} value={lbl}>{lbl}</option>
+              ))}
+            </select>
+
             {results && results.availableYears.length > 0 && (
               <select
                 className="input search-select"
@@ -207,6 +293,20 @@ export function SearchView({ roots, onOpenPhoto, onNotify }: SearchViewProps) {
                 <option value="">Any Camera</option>
                 {results.availableCameras.map((c) => (
                   <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+            )}
+
+            {results && (results.availableLenses?.length ?? 0) > 0 && (
+              <select
+                className="input search-select"
+                value={lens}
+                onChange={(e) => setLens(e.target.value)}
+                aria-label="Filter by lens"
+              >
+                <option value="">Any Lens</option>
+                {results.availableLenses?.map((l) => (
+                  <option key={l} value={l}>{l}</option>
                 ))}
               </select>
             )}
@@ -237,7 +337,7 @@ export function SearchView({ roots, onOpenPhoto, onNotify }: SearchViewProps) {
       {results && (
         <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginBottom: 12 }}>
           {loading ? 'Searching…' : `${results.totalMatched} photo${results.totalMatched === 1 ? '' : 's'} matched`}
-          {results.totalMatched > results.items.length ? ` (showing first ${results.items.length})` : ''}
+          {results.totalMatched > results.items.length ? ` (showing ${results.items.length})` : ''}
         </div>
       )}
 
@@ -248,74 +348,95 @@ export function SearchView({ roots, onOpenPhoto, onNotify }: SearchViewProps) {
           <p>Try clearing a filter or click Rebuild Index if you recently moved files on disk.</p>
         </div>
       ) : (
-        <div className="search-grid">
-          {(results?.items ?? []).map((item) => {
-            const thumb = resolveMediaUrl(item.thumbnailUrl);
-            return (
-              <button
-                key={`${item.albumId}#${item.photoId}`}
-                type="button"
-                className="photo-tile search-result-tile"
-                onClick={() => onOpenPhoto(item.albumId, item.photoId)}
-              >
-                <div className="photo-thumb-wrap">
-                  {thumb ? (
-                    <img src={thumb} alt={item.displayName} loading="lazy" />
-                  ) : (
-                    <div className="album-cover-empty">
-                      <HardDrive size={18} />
-                      <span>Cloud Only</span>
-                    </div>
-                  )}
-                  <div className="photo-overlay-top">
-                    {item.hasVideo && (
-                      <span className="video-pill">
-                        <Film size={10} /> Video
-                      </span>
-                    )}
-                    {item.proxyCached && item.location === 'cloud' && (
-                      <span className="proxy-pill">Proxy</span>
-                    )}
-                    {item.hasEdits && <span className="edited-pill">Edited</span>}
-                  </div>
-                </div>
-                <div className="photo-tile-foot" style={{ textAlign: 'left', width: '100%' }}>
-                  <div style={{ minWidth: 0, width: '100%' }}>
-                    <div className="photo-name" title={item.displayName}>
-                      {item.displayName}
-                    </div>
-                    <div style={{ fontSize: 11, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {item.albumTitle}
-                    </div>
-                    <div className="photo-sub" style={{ marginTop: 2 }}>
-                      <span className="mono">{formatBytes(item.totalBytes)}</span>
-                      {item.rating && item.rating > 0 ? (
-                        <span className="stars">{'★'.repeat(item.rating)}</span>
-                      ) : null}
-                      {item.pickFlag === 'pick' && (
-                        <span style={{ color: 'var(--status-synced)' }}>Pick</span>
-                      )}
-                      {item.cameraModel && (
-                        <span style={{ color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {item.cameraModel}
-                        </span>
-                      )}
-                    </div>
-                    {item.keywords.length > 0 && (
-                      <div className="keyword-row" style={{ marginTop: 4 }}>
-                        {item.keywords.slice(0, 3).map((kw) => (
-                          <span key={kw} className="keyword-chip" style={{ fontSize: 10, padding: '1px 5px' }}>
-                            {kw}
-                          </span>
-                        ))}
+        <>
+          <div className="search-grid">
+            {(results?.items ?? []).map((item) => {
+              const thumb = resolveMediaUrl(item.thumbnailUrl);
+              const colorLbl = item.label?.toLowerCase();
+              return (
+                <button
+                  key={`${item.albumId}#${item.photoId}`}
+                  type="button"
+                  className="photo-tile search-result-tile"
+                  onClick={() => onOpenPhoto(item.albumId, item.photoId)}
+                >
+                  <div className="photo-thumb-wrap">
+                    {thumb ? (
+                      <img src={thumb} alt={item.displayName} loading="lazy" />
+                    ) : (
+                      <div className="album-cover-empty">
+                        <HardDrive size={18} />
+                        <span>Cloud Only</span>
                       </div>
                     )}
+                    <div className="photo-overlay-top">
+                      {item.hasVideo && (
+                        <span className="video-pill">
+                          <Film size={10} /> Video
+                        </span>
+                      )}
+                      {item.proxyCached && item.location === 'cloud' && (
+                        <span className="proxy-pill">Proxy</span>
+                      )}
+                      {item.hasEdits && <span className="edited-pill">Edited</span>}
+                    </div>
                   </div>
-                </div>
+                  <div className="photo-tile-foot" style={{ textAlign: 'left', width: '100%' }}>
+                    <div style={{ minWidth: 0, width: '100%' }}>
+                      <div className="photo-name" title={item.displayName}>
+                        {item.displayName}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {item.albumTitle}
+                      </div>
+                      <div className="photo-sub" style={{ marginTop: 2 }}>
+                        {colorLbl && ['red', 'yellow', 'green', 'blue', 'purple'].includes(colorLbl) && (
+                          <span className={`color-label-dot ${colorLbl}`} title={`Label: ${item.label}`} />
+                        )}
+                        <span className="mono">{formatBytes(item.totalBytes)}</span>
+                        {item.rating && item.rating > 0 ? (
+                          <span className="stars">{'★'.repeat(item.rating)}</span>
+                        ) : null}
+                        {item.pickFlag === 'pick' && (
+                          <span style={{ color: 'var(--status-synced)' }}>Pick</span>
+                        )}
+                        {item.cameraModel && (
+                          <span style={{ color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {item.cameraModel}
+                          </span>
+                        )}
+                      </div>
+                      {item.keywords.length > 0 && (
+                        <div className="keyword-row" style={{ marginTop: 4 }}>
+                          {item.keywords.slice(0, 3).map((kw) => (
+                            <span key={kw} className="keyword-chip" style={{ fontSize: 10, padding: '1px 5px' }}>
+                              {kw}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {results && results.items.length < results.totalMatched && (
+            <div style={{ display: 'flex', justifyContent: 'center', marginTop: 18 }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={loadingMore}
+                onClick={loadMore}
+              >
+                {loadingMore
+                  ? 'Loading…'
+                  : `Load More (${results.totalMatched - results.items.length} remaining)`}
               </button>
-            );
-          })}
-        </div>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

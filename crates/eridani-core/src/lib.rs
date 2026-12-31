@@ -1,4 +1,5 @@
 pub mod cache_db;
+pub mod collections;
 pub mod config;
 pub mod devices;
 pub mod dng_preview;

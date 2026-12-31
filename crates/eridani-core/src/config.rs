@@ -2,7 +2,7 @@ use crate::editors::default_editor_config;
 use crate::models::{
     AppConfig, AppConfigPatch, ArchiveConfigFile, ArchiveInspectResult, ArchiveLocalOverrides,
     ArchivesOverview, CloudMode, FolderRulesConfig, FsBrowseEntry, FsBrowseResponse, FsShortcut,
-    GlobalMachineConfig, LibraryRoot, OpenArchiveRequest, PortableCloudConfig,
+    GlobalMachineConfig, LibraryRoot, MetadataPolicy, OpenArchiveRequest, PortableCloudConfig,
     PortablePublishProfile, PublishProfile, PublishProfileLocalOverride, PublishSelectionMode,
     PublishSourceMode, PublishTargetKind, RecentArchiveEntry, RecentArchiveSummary, SandboxStatus,
 };
@@ -69,6 +69,7 @@ pub fn default_publish_profiles() -> Vec<PublishProfile> {
         included_root_ids: Vec::new(),
         source_mode: PublishSourceMode::Auto,
         preferred_export_subfolder: String::new(),
+        metadata_policy: MetadataPolicy::KeepAll,
     }]
 }
 
@@ -663,6 +664,7 @@ fn default_portable_publish_profiles() -> Vec<PortablePublishProfile> {
             included_root_ids: p.included_root_ids,
             source_mode: p.source_mode,
             preferred_export_subfolder: p.preferred_export_subfolder,
+            metadata_policy: p.metadata_policy,
         })
         .collect()
 }
@@ -702,6 +704,7 @@ pub fn split_app_config(cfg: &AppConfig) -> (ArchiveConfigFile, ArchiveLocalOver
             included_root_ids: p.included_root_ids.clone(),
             source_mode: p.source_mode,
             preferred_export_subfolder: p.preferred_export_subfolder.clone(),
+            metadata_policy: p.metadata_policy,
         });
         let ov = PublishProfileLocalOverride {
             local_path: p.local_path.clone(),
@@ -804,6 +807,7 @@ fn merge_to_app_config(
                     included_root_ids: p.included_root_ids,
                     source_mode: p.source_mode,
                     preferred_export_subfolder: p.preferred_export_subfolder,
+                    metadata_policy: p.metadata_policy,
                 }
             })
             .collect()
@@ -1429,7 +1433,7 @@ pub fn inspect_archive_folder(raw_path: &str) -> Result<ArchiveInspectResult> {
             }
         }
     }
-    detected_subfolders.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    detected_subfolders.sort_by_key(|a| a.to_lowercase());
 
     let (suggested_single_root, suggested_roots) = if has_year_folder || has_direct_media {
         (
@@ -1777,7 +1781,7 @@ pub fn browse_directories(raw_path: Option<&str>) -> Result<FsBrowseResponse> {
             });
         }
     }
-    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries.sort_by_key(|a| a.name.to_lowercase());
 
     Ok(FsBrowseResponse {
         current_path: norm,
@@ -1957,6 +1961,62 @@ pub fn resolve_safe_album_file(album_dir: &Path, relative_path: &str) -> Result<
         bail!("Path traversal rejected");
     }
     Ok(target)
+}
+
+const ALBUM_COVERS_FILE: &str = "album-covers.json";
+
+fn album_covers_path(local_root: &str) -> PathBuf {
+    Path::new(local_root)
+        .join(ARCHIVE_META_DIR)
+        .join(ALBUM_COVERS_FILE)
+}
+
+pub fn load_album_covers(local_root: &str) -> std::collections::HashMap<String, String> {
+    if local_root.trim().is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let path = album_covers_path(local_root);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_album_covers(
+    local_root: &str,
+    map: &std::collections::HashMap<String, String>,
+) -> Result<()> {
+    let path = album_covers_path(local_root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(map)? + "\n";
+    let tmp = path.with_extension(format!("json.tmp.{}", Uuid::new_v4()));
+    std::fs::write(&tmp, json.as_bytes())?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+pub fn set_album_cover(local_root: &str, album_id: &str, photo_id: Option<&str>) -> Result<()> {
+    let mut map = load_album_covers(local_root);
+    let cleaned = photo_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(pid) = cleaned {
+        map.insert(album_id.to_string(), pid.to_string());
+    } else {
+        map.remove(album_id);
+    }
+    save_album_covers(local_root, &map)
+}
+
+pub fn rename_album_cover_key(local_root: &str, old_album_id: &str, new_album_id: &str) {
+    let mut map = load_album_covers(local_root);
+    if let Some(pid) = map.remove(old_album_id) {
+        map.insert(new_album_id.to_string(), pid);
+        let _ = save_album_covers(local_root, &map);
+    }
 }
 
 #[cfg(test)]
@@ -2224,6 +2284,7 @@ pub(crate) mod tests {
                 included_root_ids: vec!["editorial".into()],
                 source_mode: PublishSourceMode::Auto,
                 preferred_export_subfolder: String::new(),
+                metadata_policy: MetadataPolicy::KeepAll,
             }]),
             ..Default::default()
         })

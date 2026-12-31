@@ -332,43 +332,70 @@ pub fn write_xmp_cull_metadata(
     rating: Option<i32>,
     pick_flag: Option<PickFlag>,
 ) -> Result<XmpMetadata> {
-    let next_xml = if path.is_file() {
+    write_xmp_cull_metadata_with_label(path, rating, pick_flag, None)
+}
+
+/// Atomically updates or creates an `.xmp` sidecar with rating (`0..=5`), pick flag, and/or color label.
+/// Passing `label = Some("")` clears `xmp:Label`; `Some(val)` sets it; `None` preserves existing label.
+pub fn write_xmp_cull_metadata_with_label(
+    path: &Path,
+    rating: Option<i32>,
+    pick_flag: Option<PickFlag>,
+    label: Option<&str>,
+) -> Result<XmpMetadata> {
+    let base_xml = if path.is_file() {
         let existing = std::fs::read_to_string(path).unwrap_or_default();
-        static DESC_RE: OnceLock<Regex> = OnceLock::new();
-        let desc_re = DESC_RE.get_or_init(|| Regex::new(r"(?is)<rdf:Description\b[^>]*>").unwrap());
-        if let Some(m) = desc_re.find(&existing) {
-            let mut tag = m.as_str().to_string();
-            if let Some(r) = rating {
-                let clamped = r.clamp(0, 5);
-                tag = ensure_xmlns(&tag, "xmp", "http://ns.adobe.com/xap/1.0/");
-                tag = upsert_xmp_attr(&tag, "xmp:Rating", Some(&clamped.to_string()));
-                // Remove any child <xmp:Rating>...</xmp:Rating> element so attr is authoritative.
-            }
-            if let Some(flag) = pick_flag {
-                tag = ensure_xmlns(&tag, "digiKam", "http://www.digikam.org/ns/1.0/");
-                tag = ensure_xmlns(&tag, "xmpDM", "http://ns.adobe.com/xmp/1.0/DynamicMedia/");
-                let (pick_label, good_opt) = match flag {
-                    PickFlag::Pick => ("3", Some("true")),
-                    PickFlag::Reject => ("1", Some("false")),
-                    PickFlag::None => ("0", None),
-                };
-                tag = upsert_xmp_attr(&tag, "digiKam:PickLabel", Some(pick_label));
-                tag = upsert_xmp_attr(&tag, "xmpDM:good", good_opt);
-                tag = upsert_xmp_attr(&tag, "crs:Pick", None);
-            }
-            let mut updated = format!("{}{}{}", &existing[..m.start()], tag, &existing[m.end()..]);
-            if rating.is_some() {
-                static RATING_TAG_RE: OnceLock<Regex> = OnceLock::new();
-                let r_re = RATING_TAG_RE
-                    .get_or_init(|| Regex::new(r"(?is)<xmp:Rating[^>]*>.*?</xmp:Rating>").unwrap());
-                updated = r_re.replace_all(&updated, "").into_owned();
-            }
-            updated
+        if existing.contains("<rdf:Description") {
+            existing
         } else {
             build_minimal_xmp(rating, pick_flag.unwrap_or(PickFlag::None))
         }
     } else {
         build_minimal_xmp(rating, pick_flag.unwrap_or(PickFlag::None))
+    };
+
+    static DESC_RE: OnceLock<Regex> = OnceLock::new();
+    let desc_re = DESC_RE.get_or_init(|| Regex::new(r"(?is)<rdf:Description\b[^>]*>").unwrap());
+    let next_xml = if let Some(m) = desc_re.find(&base_xml) {
+        let mut tag = m.as_str().to_string();
+        if let Some(r) = rating {
+            let clamped = r.clamp(0, 5);
+            tag = ensure_xmlns(&tag, "xmp", "http://ns.adobe.com/xap/1.0/");
+            tag = upsert_xmp_attr(&tag, "xmp:Rating", Some(&clamped.to_string()));
+            // Remove any child <xmp:Rating>...</xmp:Rating> element so attr is authoritative.
+        }
+        if let Some(flag) = pick_flag {
+            tag = ensure_xmlns(&tag, "digiKam", "http://www.digikam.org/ns/1.0/");
+            tag = ensure_xmlns(&tag, "xmpDM", "http://ns.adobe.com/xmp/1.0/DynamicMedia/");
+            let (pick_label, good_opt) = match flag {
+                PickFlag::Pick => ("3", Some("true")),
+                PickFlag::Reject => ("1", Some("false")),
+                PickFlag::None => ("0", None),
+            };
+            tag = upsert_xmp_attr(&tag, "digiKam:PickLabel", Some(pick_label));
+            tag = upsert_xmp_attr(&tag, "xmpDM:good", good_opt);
+            tag = upsert_xmp_attr(&tag, "crs:Pick", None);
+        }
+        if let Some(raw_label) = label {
+            let trimmed = raw_label.trim();
+            tag = ensure_xmlns(&tag, "xmp", "http://ns.adobe.com/xap/1.0/");
+            let encoded = if trimmed.is_empty() {
+                None
+            } else {
+                Some(encode_xml_entities(trimmed))
+            };
+            tag = upsert_xmp_attr(&tag, "xmp:Label", encoded.as_deref());
+        }
+        let mut updated = format!("{}{}{}", &base_xml[..m.start()], tag, &base_xml[m.end()..]);
+        if rating.is_some() {
+            static RATING_TAG_RE: OnceLock<Regex> = OnceLock::new();
+            let r_re = RATING_TAG_RE
+                .get_or_init(|| Regex::new(r"(?is)<xmp:Rating[^>]*>.*?</xmp:Rating>").unwrap());
+            updated = r_re.replace_all(&updated, "").into_owned();
+        }
+        updated
+    } else {
+        base_xml
     };
 
     let parent = path.parent().context("XMP path has no parent directory")?;

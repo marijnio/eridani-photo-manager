@@ -16,22 +16,32 @@ Browse your configurable library roots (single-root or multi-root) across your l
 ![Photo Archive Overview](docs/screenshots/albums.png)
 
 ### Grouped RAW + JPEG + Sidecar Lightbox
-RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, editor sidecars (`.rrdata`, `.pp3`, `.arp`), and `.xmp` ratings/flags/keywords are grouped into one clean logical shot — with keyboard-first `.xmp` culling (`1`–`5`, `P`, `X`), inline keyword editing, 100% loupe zoom/pan (`Z`), one-click launch in your configured RAW editor, and OS-adaptive **Reveal in Finder / Explorer / Files**.
+RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, editor sidecars (`.rrdata`, `.pp3`, `.arp`), and `.xmp` ratings/flags/labels/keywords are grouped into one clean logical shot — with keyboard-first `.xmp` culling (`1`–`5`, `0`, `6`–`9` color labels, `P`, `X`, `A` Auto-Advance, `⌘Z` undo, `Delete` to safe trash), a live RGB + Luminance **Histogram** with clipping alerts, a toggleable bottom **Filmstrip** (`F`), seamless full-resolution **1:1 HD loupe** zoom/pan (`Z` / cursor-zoom), editable **Title & Caption**, **Set as Album Cover**, **Add to collection…**, one-click editor launch, and OS-adaptive **Reveal in Finder / Explorer / Files**.
 
 ![Lightbox and Grouped Sidecars](docs/screenshots/lightbox.png)
 
 ### Side-by-Side Lightbox Compare & Loupe
-Compare two shots side-by-side (`C`, `S` to swap) with synchronized zoom and pan to pick the sharpest frame and cull faster across bursts.
+Compare two shots side-by-side (`C`, `S` to swap) with `A`/`B` HUD badges, synchronized zoom and pan, automatic edited-preview fallback, and the bottom filmstrip to pick the sharpest frame across bursts.
 
 ![Side-by-Side Lightbox Compare](docs/screenshots/compare.png)
 
+### Portable Cross-Album Collections
+Curate portfolios, exhibition prints, and client selects across any number of albums without duplicating files on disk. Stored portably inside `<archive>/.eridani/collections.json` with automatic referential integrity on album rename, photo move, and delete, plus full Lightbox inspection inside each collection.
+
+![Portable Cross-Album Collections](docs/screenshots/collections.png)
+
+### Quick Export Selected (With GPS & EXIF Privacy)
+Export selected shots from any album or collection as resized JPEGs using one-click presets (*Web*, *Social*, *Client Hi-Res*, *Full Original*), targeting an album export subfolder (`Exports/Web`, `Exports/Client`) or any custom directory — with optional GPS or full EXIF/XMP stripping while preserving ICC color profiles.
+
+![Quick Export Modal](docs/screenshots/quick-export.png)
+
 ### Cross-Album Faceted Search (`⌘K`)
-Search instantaneously across filenames, albums, keywords, titles, captions, cameras, ratings, pick flags, and media types — including offloaded *Cloud only* shoots backed by cached offline proxies and metadata in the rebuildable `redb` index.
+Search instantaneously across filenames, albums, keywords, titles, captions, cameras, **lenses**, ratings, **color labels**, **pick/reject** flags, and media types with `Load More` pagination — including offloaded *Cloud only* shoots backed by cached offline proxies and metadata in the rebuildable `redb` index.
 
 ![Cross-Album Faceted Search](docs/screenshots/search.png)
 
 ### Camera & SD Card Ingest
-Detects connected SD cards (`/Volumes` on macOS, `/media` on Linux, drive letters `D:`–`Z:` on Windows), groups shots by capture date, detects already-imported shots across both local and cloud archives, and builds destinations using your customizable folder template.
+Detects connected SD cards (`/Volumes` on macOS, `/media` on Linux, drive letters `D:`–`Z:` on Windows) plus camera video folders (`PRIVATE/M4ROOT/CLIP`, `AVCHD`, `MP_ROOT`, etc.), splits multi-day cards into separate dated albums automatically, verifies copies with **SHA-256 checksums**, detects already-imported shots across both local and cloud archives, and builds destinations using your customizable folder template.
 
 ![Camera Ingest](docs/screenshots/ingest.png)
 
@@ -45,13 +55,13 @@ Monitor local SSD footprint, cold-storage archive totals, and local cache size a
 
 ![Storage and Safe Disk Reclamation](docs/screenshots/storage.png)
 
-### Named Publish Profiles & Direct Immich Publishing
-Keep private roots excluded by default (`publishByDefault: false`) and publish selected albums (all non-rejected, picks only, or `3★+` / `4★+` / `5★`) as resized, metadata-preserving web JPEGs to multiple independent targets — local/synced folders, remote SSH servers, or directly to the **Immich API**. Edits are rendered headlessly via your editor CLI (with automatic preview fallback) and tracked incrementally by fingerprint so only changed photos re-render and pruned shots are cleaned up automatically.
+### Named Publish Profiles, Privacy Policies & Direct Immich Publishing
+Keep private roots excluded by default (`publishByDefault: false`) and publish selected albums (all non-rejected, picks only, or `3★+` / `4★+` / `5★`) as resized web JPEGs with configurable metadata policies (*Keep all EXIF + ICC*, *Strip GPS*, or *Strip all EXIF/XMP* while keeping ICC profiles) to multiple independent targets — local/synced folders, remote SSH servers, or directly to the **Immich API**. Edits are rendered headlessly via your editor CLI (with automatic preview fallback) and tracked incrementally by fingerprint so only changed photos re-render and pruned shots are cleaned up automatically.
 
 ![Publish Gallery](docs/screenshots/publish.png)
 
 ### Flexible Configuration: Roots, Editors, `rclone` & Publish Profiles
-Configure single-root or multi-root libraries, auto-detect installed RAW editors, connect `rsync`/SSH or `rclone` remotes, and manage named publish profiles (Local Folder, SSH, or Immich API) with live target connection testing. Scope badges clearly separate **Saved in Archive** settings (portable inside `<archive>/.eridani/archive.json`) from **This Device Only** overrides and secrets.
+Configure single-root or multi-root libraries, auto-detect installed RAW editors, connect `rsync`/SSH or `rclone` remotes, and manage named publish profiles (Local Folder, SSH, or Immich API) with per-profile **Metadata & Privacy** rules and live target connection testing. Scope badges clearly separate **Saved in Archive** settings (portable inside `<archive>/.eridani/archive.json`) from **This Device Only** overrides and secrets.
 
 ![Settings and Publish Profiles](docs/screenshots/settings.png)
 
@@ -60,10 +70,10 @@ Configure single-root or multi-root libraries, auto-detect installed RAW editors
 ## Core Design Principles
 
 1. **Filesystem as Source of Truth:** Your folders are your albums. All per-archive caches (WebP thumbnails and EXIF summaries in `~/.eridani/archives/<archive-id>/cache/`) are disposable and rebuildable from disk at any time.
-2. **Multi-Archive & Portable Across Devices:** Switch between multiple independent archives from the startup **Archive Launcher** or sidebar **Archive Switcher**. Portable archive settings (`roots`, `folderRules`, ingest templates, and non-secret cloud/publish definitions) live in `<archive>/.eridani/archive.json`, while API keys, local paths, sync baselines, and caches stay isolated per archive in `~/.eridani/archives/<archive-id>/`.
+2. **Multi-Archive & Portable Across Devices:** Switch between multiple independent archives from the startup **Archive Launcher** or sidebar **Archive Switcher**. Portable archive data lives in `<archive>/.eridani/` (`archive.json`, `album-covers.json`, `collections.json`, and safe `trash/`), while API keys, local paths, sync baselines, and caches stay isolated per archive in `~/.eridani/archives/<archive-id>/`.
 3. **One Logical Photo Unit:** RAW files (`.DNG`, `.ARW`, `.CR3`, `.NEF`, `.RAF`, etc.), companion JPEGs, editor sidecars (`.rrdata`, `.pp3`, `.arp`), and `.xmp` metadata travel and display together.
-4. **Master Archive vs. Gallery Separation:** Keep one canonical master archive outside gallery app indexing so private shoots and heavy RAWs stay safe and duplicate-free, while independent named **Publish Profiles** maintain derived one-way mirrors on local folders, SSH targets, or Immich.
-5. **Native Performance, Safe by Default:** Built on Rust (`axum`, `tokio`, `rayon`, SIMD `fast_image_resize`, static C `libwebp`, `kamadak-exif`, and `img-parts` EXIF/ICC metadata preservation). Every `rsync` and `rclone` operation supports dry-run inspection, and offloading an album is blocked unless `rsync --checksum` or `rclone check` confirms an identical copy exists in your archive.
+4. **Master Archive vs. Gallery Separation:** Keep one canonical master archive outside gallery app indexing so private shoots and heavy RAWs stay safe and duplicate-free, while independent named **Publish Profiles** maintain derived one-way mirrors on local folders, SSH targets, or Immich — plus ad-hoc **Quick Export** deliverables.
+5. **Native Performance, Safe by Default:** Built on Rust (`axum`, `tokio`, `rayon`, SIMD `fast_image_resize`, static C `libwebp`, `kamadak-exif`, and `img-parts` EXIF/ICC metadata preservation with GPS/EXIF stripping). Every `rsync` and `rclone` operation supports dry-run inspection, ingest supports SHA-256 copy verification, deletions move to `.eridani/trash/` instead of unlinking, and offloading an album is blocked unless `rsync --checksum` or `rclone check` confirms an identical copy exists in your archive.
 
 ---
 
@@ -112,14 +122,17 @@ On startup, the **Archive Launcher** lets you:
 
 ## Key Features & Optimizations
 
-- **Multi-Archive Management & Portable Settings:** Manage multiple independent photo archives from the startup **Archive Launcher** or sidebar **Archive Switcher** (with `--archive <PATH>` CLI support). Portable archive definitions travel in `<archive>/.eridani/archive.json` while API keys, local paths, sync baselines, and caches stay isolated per archive in `~/.eridani/archives/<archive-id>/`.
+- **Multi-Archive Management & Portable Settings:** Manage multiple independent photo archives from the startup **Archive Launcher** or sidebar **Archive Switcher** (with `--archive <PATH>` CLI support). Portable archive definitions travel in `<archive>/.eridani/archive.json`, custom album covers in `.eridani/album-covers.json`, and virtual collections in `.eridani/collections.json`, while API keys, local paths, sync baselines, and caches stay isolated per archive in `~/.eridani/archives/<archive-id>/`.
 - **Singleflight Cloud Scan Cache:** Coalesces concurrent SSH `rsync --list-only` and `rclone lsjson` requests (30s TTL, auto-invalidated on mutations and manual Rescan) and reuses one snapshot in parallel with `rayon` for Publish status — eliminating N+1 round-trips.
-- **Fast RAW Previews & Thumbnail Pipeline:** Direct TIFF/DNG IFD/SubIFD seek-based preview extraction (with linear byte-scan fallback), single-pass SIMD `fast_image_resize` for all pixel formats, bounded-concurrency singleflight WebP encoding, and HTTP `ETag` / `304 Not Modified` caching.
-- **Durable Embedded Cache (`redb`):** Crash-safe pure-Rust key-value cache in `~/.eridani/archives/<archive-id>/cache/eridani-cache.redb` storing EXIF summaries, persistent offline WebP cover thumbnails, photo-level offline proxies (with preserved EXIF/XMP metadata), and a rebuildable cross-album search index.
-- **Cross-Album Search & Disk Reclamation:** Instant faceted search (`⌘K` / **Search** tab) across filenames, keywords, titles, captions, cameras, ratings, flags, and media types; plus a **Storage** dashboard showing per-root disk usage, reclaimable synced albums, and checksum-verified batch offload.
-- **Live Filesystem & Device Watching (`notify` + SSE):** Automatically detects sidecar/photo changes and mounted SD cards over `GET /api/events` (unbuffered outside Brotli/Gzip `CompressionLayer`), with real-time progress and cancellation for sync, ingest, and publish jobs.
-- **Keyboard-First Culling, Compare, Loupe & Batch Editing:** Rate (`1`–`5`, `0` clear), Pick (`P`), Reject (`X`), toggle 100% loupe zoom & pan (`Z` / wheel / drag / `R`), compare shots side-by-side (`C`, `S` to swap, synced zoom/pan), play companion/standalone videos via HTTP `Range` streaming, edit inline keywords, and batch-update metadata across multi-selected shots in the virtualized grid.
-- **Parallel Publishing:** `publish_album` renders pure-Rust JPEGs in parallel via `rayon` and pipelines editor CLI renders with bounded concurrency.
+- **Fast RAW Previews & Thumbnail Pipeline:** Direct TIFF/DNG IFD/SubIFD seek-based preview extraction (with linear byte-scan fallback), full-resolution `?variant=full` loupe serving, single-pass SIMD `fast_image_resize` for all pixel formats, bounded-concurrency singleflight WebP encoding, and HTTP `ETag` / `304 Not Modified` caching.
+- **Durable Embedded Cache (`redb`):** Crash-safe pure-Rust key-value cache in `~/.eridani/archives/<archive-id>/cache/eridani-cache.redb` storing EXIF summaries (including exposure bias and metering mode), persistent offline WebP cover thumbnails, photo-level offline proxies (with preserved EXIF/XMP metadata), and a rebuildable cross-album search index.
+- **Core Culling Loop & Safe Trash:** Rate (`1`–`5`, `0` clear), Pick (`P`), Reject (`X`), color-label (`6`–`9` persisted as `xmp:Label`), auto-advance (`A`), undo (`Cmd/Ctrl+Z`), sort/filter/density controls in the virtualized grid, and non-destructive delete to `<local_root>/.eridani/trash/<batch>/` plus one-click **Purge Rejected**.
+- **Critical Inspection (Histogram, Filmstrip, 1:1 HD Loupe & Compare):** Live RGB/Luminance `Histogram` with highlight/shadow clipping alerts, zoom-to-cursor full-resolution **1:1 HD** loupe (`Z` / wheel / drag / `R`), toggleable bottom **Filmstrip** (`F`), side-by-side **Compare** with `A`/`B` badges (`C`, `S` to swap, synced zoom/pan), inline Title/Caption editing, custom album covers, and HTTP `Range` video playback.
+- **Ingest & Album Organization:** Camera video folder discovery (`PRIVATE/M4ROOT/CLIP`, `PRIVATE/AVCHD/BDMV/STREAM`, `MP_ROOT`, `PRIVATE/SONY`, `CANONMSC`, `MISC`), **Select All New**, multi-date split ingest, SHA-256 copy verification, inline album rename, and batch **Move to…** across albums.
+- **Cross-Album Search & Disk Reclamation:** Instant faceted search (`⌘K` / **Search** tab) across filenames, keywords, titles, captions, cameras, lenses, ratings, flags, color labels, rejected shots, and media types with **Load More** pagination; plus a **Storage** dashboard showing per-root disk usage, reclaimable synced albums, and checksum-verified batch offload.
+- **Portable Collections & Quick Export:** Curate cross-album selects in `.eridani/collections.json` (with automatic integrity updates on rename, move, and trash) and run ad-hoc **Quick Export** jobs to an album subfolder or custom directory with resize/quality/prefix controls and privacy metadata stripping.
+- **Parallel Publishing & Metadata Privacy:** `publish_album` renders pure-Rust JPEGs in parallel via `rayon` and pipelines editor CLI renders with bounded concurrency. Publish Profiles and Quick Export support `keep_all`, `strip_gps`, and `strip_all` metadata privacy policies with fingerprint-based stale detection.
+- **Live Filesystem Watching & Code-Split UI:** Automatically detects sidecar/photo changes and mounted SD cards over `GET /api/events` (SSE outside Brotli/Gzip `CompressionLayer`), with real-time progress and cancellation for sync, ingest, publish, and export jobs. Secondary tabs and modals are lazy-loaded via `React.lazy` + `<Suspense>` to keep the initial web bundle fast.
 
 ---
 
@@ -183,11 +196,13 @@ SSH + `rsync` with key authentication is faster, more reliable over Wi-Fi, and w
 
 ## Publish Profiles & Immich
 
-Configure multiple independent export targets under **Settings → Publish Profiles**, each with its own resize edge, JPEG quality, default rating/pick filter, and root inclusion list:
+Configure multiple independent export targets under **Settings → Publish Profiles**, each with its own resize edge, JPEG quality, default rating/pick filter, **Metadata & Privacy** policy (`Keep all metadata`, `Strip GPS location`, or `Strip all EXIF/XMP`), and root inclusion list:
 
 - **Local / Synced Folder:** Export one-way web JPEGs to any local or cloud-synced directory (e.g. Nextcloud, PhotoPrism, Synology Photos, or a client delivery folder).
 - **Remote Server / NAS (SSH):** Sync published JPEGs directly over SSH with optional per-profile SSH host, user, port, and key path overrides.
 - **Immich API:** Publish directly to your Immich server using an API key (`x-api-key`) and album naming template (e.g. `{datePrefix} {title}`). Supports connection testing, automatic album creation, fingerprint-based replacement of updated edits, filter pruning, and remote cleanup on unpublish.
+
+For one-off deliveries without configuring a profile, select photos in any album and click **Export…** to run a **Quick Export** directly to an album subfolder or custom directory.
 
 ---
 
@@ -197,12 +212,12 @@ Configure multiple independent export targets under **Settings → Publish Profi
 eridani-photo-manager/
 ├── Cargo.toml                  # Rust workspace manifest (LTO release profile)
 ├── crates/
-│   ├── eridani-core/           # Pure domain crate (scanner, editors, rclone, immich, sync_compare, storage, search, singleflight cache, redb, notify, XMP writer, EXIF, IFD seek, SIMD/WebP, ingest, rsync, publish, sandbox)
+│   ├── eridani-core/           # Pure domain crate (scanner, editors, collections, rclone, immich, sync_compare, storage, search, singleflight cache, redb, notify, XMP writer, EXIF, IFD seek, SIMD/WebP, ingest, rsync, publish, sandbox)
 │   └── eridani-server/         # Thin Axum 0.8 HTTP + SSE server with Brotli/Gzip, ETag/304, CLI flags, and optional `embed-web`
 ├── packages/shared/            # Shared TypeScript type definitions matching eridani-core serde models
-├── apps/web/                   # React + Vite darkroom UI (virtualized grid, Lightbox culling, live job bar, SSE)
+├── apps/web/                   # React + Vite darkroom UI (virtualized grid, Lightbox, Histogram, Filmstrip, CollectionsView, QuickExportModal, lazy-loaded tabs, SSE)
 ├── apps/desktop/src-tauri/     # Optional Tauri v2 native desktop shell (tray icon, native pickers, embedded server)
-└── docs/screenshots/           # UI screenshots
+└── docs/                       # VitePress user manual & refreshed screenshots (`docs/screenshots/`)
 ```
 
 ## Scripts
@@ -230,3 +245,4 @@ eridani-photo-manager/
 - **Phase 6 (Done):** **Ecosystem Connectors** — **`rclone` Archive Backend** (`CloudMode::Rclone` for S3/B2/R2/WebDAV/Google Drive/OneDrive and native Windows sync with checksum-verified offload via `rclone check`), **Named Publish Profiles** with independent presets and root filtering, and direct **Immich API** publishing (album sync, incremental asset replacement, filter pruning, and unpublish cleanup).
 - **Phase 7 (Done):** **Tiered Archive UX & Power-User Tools** — offline photo-level WebP proxies & preserved EXIF/XMP metadata in `redb`, disk reclamation dashboard (**Storage** tab + batch checksum-verified offload), rebuildable cross-album search index (**Search** tab, `⌘K`), Lightbox side-by-side compare (`C`) & 100% loupe zoom/pan (`Z`), batch metadata/keyword editing, and video companion/standalone playback with HTTP `Range` streaming.
 - **Phase 8 (Done):** **Multi-Archive & Portable Per-Archive Configuration** — startup **Archive Launcher** (with pinned/recent archives, native/web folder browser, auto-detected root suggestions, and optional auto-open), sidebar **Archive Switcher**, `--archive <PATH>` CLI flag, portable `<archive>/.eridani/archive.json` for cross-device workflows, isolated per-archive secrets/state/caches under `~/.eridani/archives/<archive-id>/`, and automatic v1 → v2 config migration.
+- **Phase 9 (Done):** **Photographer Workflow Suite (P0–P3) & Code-Split Optimization** — color labels (`6`–`9`), safe `.eridani/trash/` + **Purge Rejected**, auto-advance & undo, sort/filter/density controls; live RGB/Luminance `Histogram` with clipping alerts, full-res `?variant=full` **1:1 HD** loupe, bottom **Filmstrip** (`F`), and `A`/`B` compare badges; camera video folder scanning, multi-date split ingest, **Select All New**, SHA-256 copy verification, album rename, batch **Move to…**, custom `.eridani/album-covers.json`, inline Title/Caption editing, and expanded search filters + pagination; **Metadata & Privacy** policies (`keep_all`, `strip_gps`, `strip_all`), ad-hoc **Quick Export**, portable `.eridani/collections.json` with referential integrity hooks, single-pass archive scans, shared culling utilities, and lazy-loaded frontend routes.

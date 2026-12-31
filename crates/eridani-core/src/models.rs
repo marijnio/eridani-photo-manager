@@ -190,6 +190,15 @@ pub enum PublishSourceMode {
     ExportOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataPolicy {
+    #[default]
+    KeepAll,
+    StripGps,
+    StripAll,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishProfile {
@@ -228,6 +237,8 @@ pub struct PublishProfile {
     pub source_mode: PublishSourceMode,
     #[serde(default)]
     pub preferred_export_subfolder: String,
+    #[serde(default)]
+    pub metadata_policy: MetadataPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +251,8 @@ pub struct PublishProfileSummary {
     pub configured: bool,
     pub max_edge_px: u32,
     pub jpeg_quality: u8,
+    #[serde(default)]
+    pub metadata_policy: MetadataPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +422,8 @@ pub struct PortablePublishProfile {
     pub source_mode: PublishSourceMode,
     #[serde(default)]
     pub preferred_export_subfolder: String,
+    #[serde(default)]
+    pub metadata_policy: MetadataPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -663,6 +678,10 @@ pub struct ExifSummary {
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_bias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metering_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,6 +783,8 @@ pub struct AlbumSummary {
     pub export_subfolders: Vec<String>,
     pub latest_mtime_ms: f64,
     pub cover_thumbnails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_photo_id: Option<String>,
     pub has_pending_changes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_breakdown: Option<AlbumSyncBreakdown>,
@@ -980,6 +1001,8 @@ pub struct IngestRequest {
     pub skip_already_imported: bool,
     #[serde(default)]
     pub raw_subfolder: Option<String>,
+    #[serde(default)]
+    pub verify_checksums: bool,
 }
 
 fn default_true() -> bool {
@@ -995,7 +1018,48 @@ pub struct IngestResult {
     pub copied_photos: usize,
     pub skipped_photos: usize,
     pub bytes_copied: u64,
+    #[serde(default)]
+    pub verified_files: usize,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameAlbumRequest {
+    pub new_folder_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameAlbumResult {
+    pub old_album_id: String,
+    pub new_album_id: String,
+    pub local_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovePhotosRequest {
+    pub photo_ids: Vec<String>,
+    pub target_album_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovePhotosResult {
+    pub source_album_id: String,
+    pub target_album_id: String,
+    pub moved_photos: usize,
+    pub moved_files: usize,
+    pub skipped_count: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAlbumCoverRequest {
+    #[serde(default)]
+    pub photo_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1397,6 +1461,27 @@ pub struct BatchMetadataResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeletePhotosRequest {
+    pub photo_ids: Vec<String>,
+    #[serde(default)]
+    pub permanent: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletePhotosResult {
+    pub album_id: String,
+    pub deleted_photos: usize,
+    pub deleted_files: usize,
+    pub freed_bytes: u64,
+    pub skipped_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trash_dir: Option<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StorageRootBreakdown {
     pub root_id: String,
     pub root_label: String,
@@ -1511,6 +1596,8 @@ pub struct SearchQuery {
     pub has_video: Option<bool>,
     pub has_raw: Option<bool>,
     pub camera: Option<String>,
+    pub lens: Option<String>,
+    pub label: Option<String>,
     pub keyword: Option<String>,
     pub location: Option<PhotoLocation>,
     pub limit: Option<usize>,
@@ -1535,6 +1622,101 @@ pub struct SearchResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_indexed_at: Option<String>,
     pub available_cameras: Vec<String>,
+    #[serde(default)]
+    pub available_lenses: Vec<String>,
     pub available_keywords: Vec<String>,
     pub available_years: Vec<String>,
+}
+
+fn default_export_quality() -> u8 {
+    90
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPhotoItem {
+    pub album_id: String,
+    pub photo_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickExportRequest {
+    pub items: Vec<ExportPhotoItem>,
+    #[serde(default)]
+    pub destination_dir: String,
+    #[serde(default)]
+    pub album_export_subfolder: Option<String>,
+    #[serde(default)]
+    pub max_edge_px: u32,
+    #[serde(default = "default_export_quality")]
+    pub jpeg_quality: u8,
+    #[serde(default)]
+    pub metadata_policy: MetadataPolicy,
+    #[serde(default = "default_true")]
+    pub use_editor_cli: bool,
+    #[serde(default)]
+    pub prefer_existing_export: bool,
+    #[serde(default)]
+    pub filename_prefix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickExportResult {
+    pub destination_dir: String,
+    pub exported_count: usize,
+    pub skipped_count: usize,
+    pub total_bytes: u64,
+    pub output_files: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionItemRef {
+    pub album_id: String,
+    pub photo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoCollection {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub items: Vec<CollectionItemRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionSummary {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub item_count: usize,
+    #[serde(default)]
+    pub cover_thumbnails: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionDetail {
+    #[serde(flatten)]
+    pub summary: CollectionSummary,
+    pub photos: Vec<PhotoUnit>,
+    #[serde(default)]
+    pub missing_items: Vec<CollectionItemRef>,
+    pub editor_cli: EditorCliInfo,
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Aperture,
+  Bookmark,
   BookOpen,
   Briefcase,
   Camera,
@@ -25,12 +26,21 @@ import { AlbumSummary, AppConfig, ArchivesOverview, IngestDevice } from '@eridan
 import { docsUrl } from '../utils/docs';
 import { formatBytes } from '../utils/format';
 
-export type ActiveTab = 'albums' | 'search' | 'ingest' | 'sync' | 'storage' | 'publish' | 'settings';
+export type ActiveTab =
+  | 'albums'
+  | 'collections'
+  | 'search'
+  | 'ingest'
+  | 'sync'
+  | 'storage'
+  | 'publish'
+  | 'settings';
 
 interface SidebarProps {
   activeTab: ActiveTab;
   onSelectTab: (tab: ActiveTab) => void;
   albums: AlbumSummary[];
+  collectionsCount: number;
   devices: IngestDevice[];
   publishPendingCount: number;
   selectedRootId: string | 'all';
@@ -68,6 +78,7 @@ export function Sidebar({
   activeTab,
   onSelectTab,
   albums,
+  collectionsCount,
   devices,
   publishPendingCount,
   selectedRootId,
@@ -209,6 +220,18 @@ export function Sidebar({
             <span>Albums</span>
           </span>
           <span className="nav-count">{albums.length}</span>
+        </button>
+
+        <button
+          id="nav-collections"
+          className={`nav-item ${activeTab === 'collections' ? 'active' : ''}`}
+          onClick={() => onSelectTab('collections')}
+        >
+          <span className="nav-item-left">
+            <Bookmark size={15} />
+            <span>Collections</span>
+          </span>
+          {collectionsCount > 0 && <span className="nav-count">{collectionsCount}</span>}
         </button>
 
         <button

@@ -7,6 +7,7 @@ import {
   ChevronUp,
   CloudDownload,
   CloudUpload,
+  Download,
   HardDrive,
   Send,
   Sparkles,
@@ -29,6 +30,7 @@ const KIND_LABELS: Record<string, string> = {
   sync_offload: 'Offload Local',
   ingest: 'Camera Ingest',
   publish: 'Publish',
+  export: 'Quick Export',
   render_previews: 'Render Edits',
 };
 
@@ -55,6 +57,8 @@ function renderKindIcon(kind: string, status: string) {
       return <Camera size={15} color="var(--accent)" />;
     case 'publish':
       return <Send size={15} color="var(--accent)" />;
+    case 'export':
+      return <Download size={15} color="var(--accent)" />;
     case 'render_previews':
       return <Sparkles size={15} color="var(--accent)" />;
     default:

@@ -14,12 +14,12 @@ import {
 import {
   AppConfig,
   CloudConnectionStatus,
-  CloudMode,
   DetectedEditor,
   EditorConfig,
   EditorKind,
   FolderRulesConfig,
   LibraryRoot,
+  MetadataPolicy,
   PublishProfile,
   PublishSelectionMode,
   PublishSourceMode,
@@ -410,6 +410,7 @@ export function SettingsView({
       includedRootIds: [],
       sourceMode: 'auto',
       preferredExportSubfolder: '',
+      metadataPolicy: 'keep_all',
     };
     setForm({ ...form, publishProfiles: [...form.publishProfiles, next] });
   };
@@ -1469,6 +1470,22 @@ export function SettingsView({
                       />
                     </div>
                   )}
+                  <div className="field">
+                    <label>Metadata &amp; Privacy</label>
+                    <select
+                      className="select"
+                      value={profile.metadataPolicy ?? 'keep_all'}
+                      onChange={(e) =>
+                        updateProfile(idx, {
+                          metadataPolicy: e.target.value as MetadataPolicy,
+                        })
+                      }
+                    >
+                      <option value="keep_all">Keep all EXIF + ICC</option>
+                      <option value="strip_gps">Strip GPS location (keep camera EXIF + ICC)</option>
+                      <option value="strip_all">Strip all EXIF/XMP (keep ICC color profile)</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>

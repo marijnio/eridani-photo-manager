@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, RefreshCw } from 'lucide-react';
 import {
   AlbumDetail,
@@ -6,6 +6,9 @@ import {
   AppConfig,
   ArchivesOverview,
   BatchMetadataPatch,
+  CollectionSummary,
+  DeletePhotosResult,
+  ExportPhotoItem,
   IngestDevice,
   LiveJobState,
   OpenArchiveRequest,
@@ -17,18 +20,37 @@ import {
 } from '@eridani/shared';
 import { api, resolveMediaUrl } from './api/client';
 import { docsUrl } from './utils/docs';
+import { formatBytes } from './utils/format';
 import { ActiveTab, Sidebar } from './components/Sidebar';
 import { ArchiveLauncher } from './components/ArchiveLauncher';
 import { AlbumGrid } from './components/AlbumGrid';
 import { PhotoGrid } from './components/PhotoGrid';
-import { SearchView } from './components/SearchView';
-import { StorageView } from './components/StorageView';
-import { IngestView } from './components/IngestView';
-import { SyncView } from './components/SyncView';
-import { PublishView } from './components/PublishView';
-import { SettingsView } from './components/SettingsView';
-import { SyncCompareModal } from './components/SyncCompareModal';
 import { LiveJobBar } from './components/LiveJobBar';
+
+const CollectionsView = lazy(() =>
+  import('./components/CollectionsView').then((m) => ({ default: m.CollectionsView })),
+);
+const SearchView = lazy(() =>
+  import('./components/SearchView').then((m) => ({ default: m.SearchView })),
+);
+const StorageView = lazy(() =>
+  import('./components/StorageView').then((m) => ({ default: m.StorageView })),
+);
+const IngestView = lazy(() =>
+  import('./components/IngestView').then((m) => ({ default: m.IngestView })),
+);
+const SyncView = lazy(() =>
+  import('./components/SyncView').then((m) => ({ default: m.SyncView })),
+);
+const PublishView = lazy(() =>
+  import('./components/PublishView').then((m) => ({ default: m.PublishView })),
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView })),
+);
+const SyncCompareModal = lazy(() =>
+  import('./components/SyncCompareModal').then((m) => ({ default: m.SyncCompareModal })),
+);
 
 interface ToastState {
   message: string;
@@ -46,6 +68,7 @@ export function App() {
   const [archivesOverview, setArchivesOverview] = useState<ArchivesOverview | null>(null);
   const [showArchiveLauncher, setShowArchiveLauncher] = useState(false);
   const [albums, setAlbums] = useState<AlbumSummary[]>([]);
+  const [collections, setCollections] = useState<CollectionSummary[]>([]);
   const [cloudReachable, setCloudReachable] = useState(false);
   const [cloudError, setCloudError] = useState<string | undefined>();
   const [devices, setDevices] = useState<IngestDevice[]>([]);
@@ -93,11 +116,12 @@ export function App() {
     async (forceRefresh = false, profileOverride?: string) => {
       try {
         const effProfile = profileOverride ?? publishProfileIdRef.current;
-        const [cfgRes, albRes, devRes, pubRes] = await Promise.all([
+        const [cfgRes, albRes, devRes, pubRes, colRes] = await Promise.all([
           api.getConfig(),
           api.listAlbums(forceRefresh),
           api.listDevices(),
           api.getPublishStatus(effProfile).catch(() => null),
+          api.listCollections().catch(() => null),
         ]);
         setConfig(cfgRes.config);
         setSandbox(cfgRes.sandbox);
@@ -111,6 +135,9 @@ export function App() {
         if (pubRes) {
           setPublishOverview(pubRes);
           setSelectedPublishProfileId(pubRes.activeProfileId);
+        }
+        if (colRes) {
+          setCollections(colRes.collections);
         }
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Failed to load workspace', 'error');
@@ -173,14 +200,16 @@ export function App() {
       }
       sseRefreshTimerRef.current = setTimeout(async () => {
         try {
-          const [albRes, pubRes] = await Promise.all([
+          const [albRes, pubRes, colRes] = await Promise.all([
             api.listAlbums(false),
             api.getPublishStatus(publishProfileIdRef.current).catch(() => null),
+            api.listCollections().catch(() => null),
           ]);
           setAlbums(albRes.albums);
           setCloudReachable(albRes.cloudReachable);
           setCloudError(albRes.cloudError);
           if (pubRes) setPublishOverview(pubRes);
+          if (colRes) setCollections(colRes.collections);
           const currentOpen = activeAlbumIdRef.current;
           if (currentOpen && (!albumId || albumId === currentOpen)) {
             const detail = await api.getAlbum(currentOpen).catch(() => null);
@@ -435,6 +464,7 @@ export function App() {
                 ...prevXmp,
                 ...(patch.rating !== undefined ? { rating: patch.rating ?? 0 } : {}),
                 ...(patch.pickFlag !== undefined ? { pickFlag: patch.pickFlag } : {}),
+                ...(patch.label !== undefined ? { label: patch.label || undefined } : {}),
               },
             };
           }),
@@ -456,6 +486,94 @@ export function App() {
       }
     },
     [activeAlbum, notify],
+  );
+
+  const handleDeletePhotos = useCallback(
+    async (
+      albumId: string,
+      photoIds: string[],
+      permanent = false,
+    ): Promise<DeletePhotosResult | void> => {
+      try {
+        const res = await api.deletePhotos(albumId, photoIds, permanent);
+        if (res.deletedPhotos === 0 && res.errors.length > 0) {
+          notify(res.errors[0], 'error');
+        } else {
+          const actionText = permanent
+            ? `Permanently deleted ${res.deletedPhotos} shot${res.deletedPhotos === 1 ? '' : 's'}`
+            : `Moved ${res.deletedPhotos} shot${res.deletedPhotos === 1 ? '' : 's'} (${res.deletedFiles} file${res.deletedFiles === 1 ? '' : 's'}, ${formatBytes(res.freedBytes)}) to .eridani/trash.`;
+          notify(actionText, res.errors.length > 0 ? 'error' : 'success');
+        }
+        try {
+          const updated = await api.getAlbum(albumId);
+          setActiveAlbum((curr) => (curr && curr.id === albumId ? updated : curr));
+        } catch {
+          // Album refresh will happen via refreshAll
+        }
+        await refreshAll(true);
+        return res;
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Failed to delete photos', 'error');
+      }
+    },
+    [notify, refreshAll],
+  );
+
+  const handleRenameAlbum = useCallback(
+    async (albumId: string, newFolderName: string) => {
+      try {
+        const res = await api.renameAlbum(albumId, newFolderName);
+        const updated = await api.getAlbum(res.newAlbumId);
+        setActiveAlbum(updated);
+        await refreshAll(true);
+        notify(`Renamed album to "${updated.folderName}".`, 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Failed to rename album', 'error');
+      }
+    },
+    [notify, refreshAll],
+  );
+
+  const handleMovePhotos = useCallback(
+    async (albumId: string, photoIds: string[], targetAlbumId: string) => {
+      try {
+        const res = await api.movePhotos(albumId, photoIds, targetAlbumId);
+        if (res.movedPhotos === 0 && res.errors.length > 0) {
+          notify(res.errors[0], 'error');
+        } else {
+          notify(
+            `Moved ${res.movedPhotos} shot${res.movedPhotos === 1 ? '' : 's'} (${res.movedFiles} file${res.movedFiles === 1 ? '' : 's'}) to ${res.targetAlbumId}.`,
+            res.errors.length > 0 ? 'error' : 'success',
+          );
+        }
+        try {
+          const updated = await api.getAlbum(albumId);
+          setActiveAlbum((curr) => (curr && curr.id === albumId ? updated : curr));
+        } catch {
+          // refreshAll handles removal if album emptied
+        }
+        await refreshAll(true);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Failed to move photos', 'error');
+      }
+    },
+    [notify, refreshAll],
+  );
+
+  const handleSetAlbumCover = useCallback(
+    async (albumId: string, photoId: string | null) => {
+      try {
+        await api.setAlbumCover(albumId, photoId);
+        setActiveAlbum((curr) =>
+          curr && curr.id === albumId ? { ...curr, coverPhotoId: photoId || undefined } : curr,
+        );
+        await refreshAll(true);
+        notify(photoId ? 'Updated album cover photo.' : 'Reset album cover to default.', 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Failed to update album cover', 'error');
+      }
+    },
+    [notify, refreshAll],
   );
 
   const handleOpenArchive = async (req: OpenArchiveRequest) => {
@@ -629,6 +747,40 @@ export function App() {
   const cloudLabel = config?.cloudLabel?.trim() || 'Cloud Storage';
   const publishLabel = publishOverview?.activeProfileName || config?.publishProfiles?.[0]?.name || 'Published Gallery';
 
+  const handleAddToCollection = useCallback(
+    async (collectionId: string, items: ExportPhotoItem[]) => {
+      try {
+        const res = await api.addCollectionItems(collectionId, items);
+        const colRes = await api.listCollections().catch(() => null);
+        if (colRes) setCollections(colRes.collections);
+        notify(
+          res.addedCount > 0
+            ? `Added ${res.addedCount} photo(s) to "${res.collection.name}".`
+            : `All selected photo(s) are already in "${res.collection.name}".`,
+          'success',
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Failed to add to collection', 'error');
+      }
+    },
+    [notify],
+  );
+
+  const handleCreateCollectionAndAdd = useCallback(
+    async (name: string, items: ExportPhotoItem[]) => {
+      try {
+        const created = await api.createCollection(name);
+        const res = await api.addCollectionItems(created.id, items);
+        const colRes = await api.listCollections().catch(() => null);
+        if (colRes) setCollections(colRes.collections);
+        notify(`Created "${created.name}" and added ${res.addedCount} photo(s).`, 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Failed to create collection', 'error');
+      }
+    },
+    [notify],
+  );
+
   const pageMeta = (() => {
     if (activeTab === 'albums' && activeAlbum) {
       return {
@@ -648,6 +800,12 @@ export function App() {
       return {
         title: 'Photo Archive',
         subtitle: `${scope}${selectedYear !== 'all' ? ` · ${selectedYear}` : ''}`,
+      };
+    }
+    if (activeTab === 'collections') {
+      return {
+        title: 'Collections',
+        subtitle: 'Portable cross-album portfolios & client sets stored in .eridani/collections.json',
       };
     }
     if (activeTab === 'search') {
@@ -700,6 +858,7 @@ export function App() {
           if (tab !== 'albums') setActiveAlbum(null);
         }}
         albums={albums}
+        collectionsCount={collections.length}
         devices={devices}
         publishPendingCount={publishPendingCount}
         selectedRootId={selectedRootId}
@@ -767,6 +926,13 @@ export function App() {
         <LiveJobBar jobs={liveJobs} onCancel={handleCancelJob} onDismiss={handleDismissJob} />
 
         <div className="scroll-body" ref={scrollBodyRef}>
+          <Suspense
+            fallback={
+              <div className="empty-state">
+                <p>Loading view…</p>
+              </div>
+            }
+          >
           {loading ? (
             <div className="empty-state">
               <h2>Scanning archive...</h2>
@@ -776,6 +942,9 @@ export function App() {
             activeAlbum ? (
               <PhotoGrid
                 album={activeAlbum}
+                allAlbums={albums}
+                collections={collections}
+                localRoot={config?.localRoot}
                 scrollContainerRef={scrollBodyRef}
                 initialPhotoId={initialPhotoId}
                 onInitialPhotoConsumed={() => setInitialPhotoId(undefined)}
@@ -788,6 +957,14 @@ export function App() {
                 onCompareAlbum={(id, title) => setCompareTarget({ albumId: id, title })}
                 onRatePhoto={handleRatePhoto}
                 onBatchUpdateMetadata={handleBatchMetadata}
+                onDeletePhotos={handleDeletePhotos}
+                onRenameAlbum={handleRenameAlbum}
+                onMovePhotos={handleMovePhotos}
+                onSetAlbumCover={handleSetAlbumCover}
+                onAddToCollection={handleAddToCollection}
+                onCreateCollectionAndAdd={handleCreateCollectionAndAdd}
+                onNotify={notify}
+                onExportCompleted={() => void refreshAll(false)}
                 onRenderEditedPreviews={handleRenderEditedPreviews}
                 onEditedPreviewCached={handleMarkPhotoPreviewCached}
                 busyAction={busyAction}
@@ -803,6 +980,21 @@ export function App() {
                 launchingSandbox={launchingSandbox}
               />
             )
+          ) : activeTab === 'collections' ? (
+            <CollectionsView
+              collections={collections}
+              localRoot={config?.localRoot}
+              onRefreshCollections={async () => {
+                const res = await api.listCollections().catch(() => null);
+                if (res) setCollections(res.collections);
+              }}
+              onOpenAlbum={(albId, photoId) => openAlbum(albId, photoId)}
+              onOpenEditor={(id, file) => handleOpenExternal(id, 'editor', file)}
+              onRevealFileManager={(id, file) => handleOpenExternal(id, 'file_manager', file)}
+              onRatePhoto={handleRatePhoto}
+              onBatchUpdateMetadata={handleBatchMetadata}
+              onNotify={notify}
+            />
           ) : activeTab === 'search' ? (
             <SearchView
               roots={config?.roots ?? []}
@@ -879,24 +1071,27 @@ export function App() {
               onNotify={notify}
             />
           )}
+          </Suspense>
         </div>
       </main>
 
       {compareTarget && (
-        <SyncCompareModal
-          albumId={compareTarget.albumId}
-          albumTitle={compareTarget.title}
-          cloudLabel={cloudLabel}
-          onClose={() => setCompareTarget(null)}
-          onResolved={async () => {
-            await refreshAll(true);
-            if (activeAlbumIdRef.current === compareTarget.albumId) {
-              const updated = await api.getAlbum(compareTarget.albumId).catch(() => null);
-              if (updated) setActiveAlbum(updated);
-            }
-          }}
-          onNotify={notify}
-        />
+        <Suspense fallback={null}>
+          <SyncCompareModal
+            albumId={compareTarget.albumId}
+            albumTitle={compareTarget.title}
+            cloudLabel={cloudLabel}
+            onClose={() => setCompareTarget(null)}
+            onResolved={async () => {
+              await refreshAll(true);
+              if (activeAlbumIdRef.current === compareTarget.albumId) {
+                const updated = await api.getAlbum(compareTarget.albumId).catch(() => null);
+                if (updated) setActiveAlbum(updated);
+              }
+            }}
+            onNotify={notify}
+          />
+        </Suspense>
       )}
 
       {showArchiveLauncher && archivesOverview && (

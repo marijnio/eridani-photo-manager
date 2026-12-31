@@ -361,6 +361,7 @@ mod tests {
             export_subfolders: Vec::new(),
             latest_mtime_ms: 0.0,
             cover_thumbnails: Vec::new(),
+            cover_photo_id: None,
             has_pending_changes: false,
             sync_breakdown: None,
             local_path: None,

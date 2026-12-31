@@ -1,6 +1,6 @@
 use crate::config::{
-    get_eridani_home, get_publish_staging_dir, get_publish_state_path, resolve_album_path,
-    resolve_publish_profile, validate_album_id,
+    expand_tilde, get_eridani_home, get_publish_staging_dir, get_publish_state_path,
+    is_valid_segment, resolve_album_path, resolve_publish_profile, validate_album_id,
 };
 use crate::dng_preview::{extract_embedded_jpeg_from_raw, DEFAULT_MAX_BYTES_TO_SCAN};
 use crate::editors::{check_editor_cli, render_with_editor_cli, resolve_edit_source};
@@ -13,10 +13,11 @@ use crate::immich::{
 };
 use crate::models::{
     AlbumDetail, AlbumPublishRule, AlbumPublishStatus, AlbumPublishSummary, AppConfig, CloudMode,
-    EditorKind, FileEntryMeta, FileKind, PhotoUnit, PickFlag, PublishedPhotoRecord,
-    PublishJobResult, PublishJobStatus, PublishOverview, PublishProfile, PublishProfileSummary,
-    PublishRenderer, PublishRulePatch, PublishSelectionMode, PublishSourceMode, PublishTargetKind,
-    PublishTargetTestResult, SyncDirection,
+    EditorKind, FileEntryMeta, FileKind, MetadataPolicy, PhotoUnit, PickFlag,
+    PublishedPhotoRecord, PublishJobResult, PublishJobStatus, PublishOverview, PublishProfile,
+    PublishProfileSummary, PublishRenderer, PublishRulePatch, PublishSelectionMode,
+    PublishSourceMode, PublishTargetKind, PublishTargetTestResult, QuickExportRequest,
+    QuickExportResult, SyncDirection,
 };
 use crate::scanner::{
     build_album_detail_from_scans, build_ssh_rsh_arg, get_album_detail, get_cached_cloud_scan,
@@ -32,12 +33,13 @@ use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GenericImageView};
-use img_parts::jpeg::{markers, Jpeg};
+use img_parts::jpeg::{markers, Jpeg, JpegSegment};
 use img_parts::Bytes;
 use rayon::prelude::*;
+use regex::Regex;
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -83,6 +85,24 @@ pub fn save_publish_state(state: &PublishStateMap) -> Result<()> {
     let json = serde_json::to_string_pretty(state)? + "\n";
     std::fs::write(path, json)?;
     Ok(())
+}
+
+pub fn rename_album_publish_rules(old_album_id: &str, new_album_id: &str) {
+    if old_album_id == new_album_id {
+        return;
+    }
+    let mut state = load_publish_state();
+    let mut changed = false;
+    for profile_rules in state.values_mut() {
+        if let Some(mut rule) = profile_rules.remove(old_album_id) {
+            rule.album_id = new_album_id.to_string();
+            profile_rules.insert(new_album_id.to_string(), rule);
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_publish_state(&state);
+    }
 }
 
 fn default_rule(album_id: &str, profile: &PublishProfile) -> AlbumPublishRule {
@@ -164,7 +184,9 @@ pub fn compute_photo_publish_fingerprint_for_profile(
     editor_kind: EditorKind,
     profile: &PublishProfile,
 ) -> String {
-    if profile.source_mode == PublishSourceMode::Auto {
+    if profile.source_mode == PublishSourceMode::Auto
+        && profile.metadata_policy == MetadataPolicy::KeepAll
+    {
         return compute_photo_publish_fingerprint(
             photo,
             editor_kind,
@@ -189,6 +211,7 @@ pub fn compute_photo_publish_fingerprint_for_profile(
         file_sig(photo.xmp_file.as_ref()),
         format!("max={}", profile.max_edge_px),
         format!("q={}", profile.jpeg_quality),
+        format!("meta={:?}", profile.metadata_policy),
     ]
     .join("|");
     let mut hasher = Sha1::new();
@@ -400,6 +423,7 @@ fn build_profile_summary(config: &AppConfig, profile: &PublishProfile) -> Publis
         configured,
         max_edge_px: profile.max_edge_px,
         jpeg_quality: profile.jpeg_quality,
+        metadata_policy: profile.metadata_policy,
     }
 }
 
@@ -562,9 +586,196 @@ fn build_album_publish_summary(
     }
 }
 
+fn read_u16_slice(buf: &[u8], off: usize, le: bool) -> Option<u16> {
+    let b = buf.get(off..off.checked_add(2)?)?;
+    Some(if le {
+        u16::from_le_bytes([b[0], b[1]])
+    } else {
+        u16::from_be_bytes([b[0], b[1]])
+    })
+}
+
+fn read_u32_slice(buf: &[u8], off: usize, le: bool) -> Option<u32> {
+    let b = buf.get(off..off.checked_add(4)?)?;
+    Some(if le {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    } else {
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    })
+}
+
+fn write_u16_slice(buf: &mut [u8], off: usize, val: u16, le: bool) {
+    if let Some(slot) = off.checked_add(2).and_then(|end| buf.get_mut(off..end)) {
+        let bytes = if le { val.to_le_bytes() } else { val.to_be_bytes() };
+        slot.copy_from_slice(&bytes);
+    }
+}
+
+fn tiff_type_size(field_type: u16) -> usize {
+    match field_type {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 => 4,
+        5 | 10 | 12 => 8,
+        _ => 0,
+    }
+}
+
+/// Removes the GPSInfo IFD pointer (tag 0x8825) from IFD0 and zeroes out the GPS
+/// IFD table and any out-of-line GPS value buffers so camera EXIF stays intact.
+fn strip_gps_from_exif_payload(data: &[u8]) -> Vec<u8> {
+    if !data.starts_with(b"Exif\0\0") || data.len() < 14 {
+        return data.to_vec();
+    }
+    let mut out = data.to_vec();
+    let tiff = &mut out[6..];
+    let le = match tiff.get(0..2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return data.to_vec(),
+    };
+    if read_u16_slice(tiff, 2, le) != Some(42) {
+        return data.to_vec();
+    }
+    let Some(ifd0_off) = read_u32_slice(tiff, 4, le).map(|v| v as usize) else {
+        return data.to_vec();
+    };
+    if ifd0_off < 8 {
+        return data.to_vec();
+    }
+    let Some(mut entry_count) = read_u16_slice(tiff, ifd0_off, le).map(|v| v as usize) else {
+        return data.to_vec();
+    };
+    let entries_start = match ifd0_off.checked_add(2) {
+        Some(v) => v,
+        None => return data.to_vec(),
+    };
+    let Some(entries_end) = entry_count
+        .checked_mul(12)
+        .and_then(|n| entries_start.checked_add(n))
+    else {
+        return data.to_vec();
+    };
+    if entries_end > tiff.len() {
+        return data.to_vec();
+    }
+
+    let mut idx = 0usize;
+    let mut modified = false;
+    while idx < entry_count {
+        let e_off = entries_start + idx * 12;
+        let Some(tag) = read_u16_slice(tiff, e_off, le) else {
+            break;
+        };
+        if tag == 0x8825 {
+            if let Some(gps_off) = read_u32_slice(tiff, e_off + 8, le).map(|v| v as usize) {
+                if gps_off >= 8 {
+                    if let Some(gps_count) =
+                        read_u16_slice(tiff, gps_off, le).map(|v| v as usize)
+                    {
+                        if gps_count < 256 {
+                            let gps_entries_start = gps_off.saturating_add(2);
+                            for g in 0..gps_count {
+                                let ge_off = match g
+                                    .checked_mul(12)
+                                    .and_then(|n| gps_entries_start.checked_add(n))
+                                {
+                                    Some(v) if v.checked_add(12).is_some_and(|end| end <= tiff.len()) => v,
+                                    _ => break,
+                                };
+                                let ftype = read_u16_slice(tiff, ge_off + 2, le).unwrap_or(0);
+                                let fcount = read_u32_slice(tiff, ge_off + 4, le).unwrap_or(0) as usize;
+                                let byte_len = fcount.saturating_mul(tiff_type_size(ftype));
+                                if byte_len > 4 {
+                                    if let Some(val_off) =
+                                        read_u32_slice(tiff, ge_off + 8, le).map(|v| v as usize)
+                                    {
+                                        if let Some(val_end) = val_off.checked_add(byte_len) {
+                                            if val_end <= tiff.len() {
+                                                tiff[val_off..val_end].fill(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let gps_end = gps_entries_start
+                                .saturating_add(gps_count.saturating_mul(12))
+                                .saturating_add(4)
+                                .min(tiff.len());
+                            if gps_off < gps_end {
+                                tiff[gps_off..gps_end].fill(0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let tail_end = entries_start
+                .saturating_add(entry_count.saturating_mul(12))
+                .saturating_add(4)
+                .min(tiff.len());
+            if e_off + 12 <= tail_end {
+                tiff.copy_within(e_off + 12..tail_end, e_off);
+                let zero_start = tail_end.saturating_sub(12);
+                tiff[zero_start..tail_end].fill(0);
+            }
+            entry_count -= 1;
+            write_u16_slice(tiff, ifd0_off, entry_count as u16, le);
+            modified = true;
+            continue;
+        }
+        idx += 1;
+    }
+
+    if modified {
+        out
+    } else {
+        data.to_vec()
+    }
+}
+
+fn strip_gps_from_xmp_payload(data: &[u8]) -> Vec<u8> {
+    const XMP_HDR: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    if !data.starts_with(XMP_HDR) {
+        return data.to_vec();
+    }
+    let Ok(xml) = std::str::from_utf8(&data[XMP_HDR.len()..]) else {
+        return data.to_vec();
+    };
+    static ELEM_RE: OnceLock<Regex> = OnceLock::new();
+    static SELF_RE: OnceLock<Regex> = OnceLock::new();
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let elem_re = ELEM_RE.get_or_init(|| {
+        Regex::new(r"(?is)<exif:GPS[A-Za-z0-9_]*\b[^>]*>[\s\S]*?</exif:GPS[A-Za-z0-9_]*>")
+            .expect("valid xmp gps element regex")
+    });
+    let self_re = SELF_RE.get_or_init(|| {
+        Regex::new(r"(?i)<exif:GPS[A-Za-z0-9_]*\b[^>]*/>").expect("valid xmp gps self-close regex")
+    });
+    let attr_re = ATTR_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\s+exif:GPS[A-Za-z0-9_]*\s*=\s*(?:"[^"]*"|'[^']*')"#)
+            .expect("valid xmp gps attr regex")
+    });
+
+    let step1 = elem_re.replace_all(xml, "");
+    let step2 = self_re.replace_all(&step1, "");
+    let cleaned = attr_re.replace_all(&step2, "");
+    if cleaned.len() == xml.len() {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(XMP_HDR.len() + cleaned.len());
+    out.extend_from_slice(XMP_HDR);
+    out.extend_from_slice(cleaned.as_bytes());
+    out
+}
+
 /// Copies APP1 (EXIF/XMP) and APP2 (ICC) segments from a source JPEG into a
-/// freshly encoded JPEG using `img-parts` so gallery apps keep metadata and color profiles.
-pub fn copy_jpeg_metadata(source_jpeg_bytes: &[u8], resized_jpeg_bytes: &[u8]) -> Vec<u8> {
+/// freshly encoded JPEG according to `policy` so color profiles and optional privacy rules apply.
+pub fn copy_jpeg_metadata_with_policy(
+    source_jpeg_bytes: &[u8],
+    resized_jpeg_bytes: &[u8],
+    policy: MetadataPolicy,
+) -> Vec<u8> {
     let Ok(src) = Jpeg::from_bytes(Bytes::copy_from_slice(source_jpeg_bytes)) else {
         return resized_jpeg_bytes.to_vec();
     };
@@ -580,12 +791,33 @@ pub fn copy_jpeg_metadata(source_jpeg_bytes: &[u8], resized_jpeg_bytes: &[u8]) -
         }
     }
 
-    let meta_segments: Vec<_> = src
-        .segments()
-        .iter()
-        .filter(|s| s.marker() == markers::APP1 || s.marker() == markers::APP2)
-        .cloned()
-        .collect();
+    let mut meta_segments: Vec<JpegSegment> = Vec::new();
+    for seg in src.segments() {
+        match (seg.marker(), policy) {
+            (markers::APP2, _) => {
+                meta_segments.push(seg.clone());
+            }
+            (markers::APP1, MetadataPolicy::KeepAll) => {
+                meta_segments.push(seg.clone());
+            }
+            (markers::APP1, MetadataPolicy::StripGps) => {
+                let contents = seg.contents().as_ref();
+                let transformed = if contents.starts_with(b"Exif\0\0") {
+                    strip_gps_from_exif_payload(contents)
+                } else if contents.starts_with(b"http://ns.adobe.com/xap/1.0/\0") {
+                    strip_gps_from_xmp_payload(contents)
+                } else {
+                    contents.to_vec()
+                };
+                meta_segments.push(JpegSegment::new_with_contents(
+                    markers::APP1,
+                    Bytes::from(transformed),
+                ));
+            }
+            (markers::APP1, MetadataPolicy::StripAll) => {}
+            _ => {}
+        }
+    }
 
     if meta_segments.is_empty() {
         return resized_jpeg_bytes.to_vec();
@@ -605,10 +837,17 @@ pub fn copy_jpeg_metadata(source_jpeg_bytes: &[u8], resized_jpeg_bytes: &[u8]) -
     }
 }
 
-fn encode_resized_jpeg_with_metadata(
+/// Copies APP1 (EXIF/XMP) and APP2 (ICC) segments from a source JPEG into a
+/// freshly encoded JPEG using `img-parts` so gallery apps keep metadata and color profiles.
+pub fn copy_jpeg_metadata(source_jpeg_bytes: &[u8], resized_jpeg_bytes: &[u8]) -> Vec<u8> {
+    copy_jpeg_metadata_with_policy(source_jpeg_bytes, resized_jpeg_bytes, MetadataPolicy::KeepAll)
+}
+
+pub fn encode_resized_jpeg_with_metadata_policy(
     source_bytes: &[u8],
     max_edge_px: u32,
     quality: u8,
+    policy: MetadataPolicy,
 ) -> Result<Vec<u8>> {
     let orientation = read_exif_orientation_from_bytes(source_bytes);
     let img = image::load_from_memory(source_bytes)?;
@@ -626,7 +865,7 @@ fn encode_resized_jpeg_with_metadata(
     let mut encoder = JpegEncoder::new_with_quality(&mut encoded, quality);
     encoder.encode(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8)?;
 
-    Ok(copy_jpeg_metadata(source_bytes, &encoded))
+    Ok(copy_jpeg_metadata_with_policy(source_bytes, &encoded, policy))
 }
 
 pub async fn get_publish_overview(config: &AppConfig, profile_id: Option<&str>) -> PublishOverview {
@@ -910,12 +1149,8 @@ pub async fn publish_album(
     for photo in &plan.eligible {
         let output_file_name = format!("{}.jpg", photo.id);
         let staged_path = staging_dir.join(&output_file_name);
-        let fingerprint = compute_photo_publish_fingerprint(
-            photo,
-            config.editor.kind,
-            profile.max_edge_px,
-            profile.jpeg_quality,
-        );
+        let fingerprint =
+            compute_photo_publish_fingerprint_for_profile(photo, config.editor.kind, &profile);
 
         if unchanged_ids.contains(&photo.id) {
             if let Ok(meta) = std::fs::metadata(&staged_path) {
@@ -948,21 +1183,6 @@ pub async fn publish_album(
             editor_tasks.push((photo.clone(), output_file_name, fingerprint));
         } else {
             rust_tasks.push((photo.clone(), output_file_name, fingerprint));
-        }
-    }
-
-    fn write_preserved_mtime(staged_path: &Path, photo: &PhotoUnit) {
-        let ts_ms = photo
-            .captured_at
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp_millis() as f64))
-            .unwrap_or(photo.mtime_ms);
-        if ts_ms > 0.0 {
-            let secs = (ts_ms / 1000.0).floor().max(0.0) as u64;
-            let sys_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-            if let Ok(fh) = std::fs::OpenOptions::new().write(true).open(staged_path) {
-                let _ = fh.set_modified(sys_time);
-            }
         }
     }
 
@@ -1040,9 +1260,12 @@ pub async fn publish_album(
                         ));
                     };
 
-                    let rendered_bytes =
-                        match encode_resized_jpeg_with_metadata(&src_bytes, max_edge, jpeg_quality)
-                        {
+                    let rendered_bytes = match encode_resized_jpeg_with_metadata_policy(
+                        &src_bytes,
+                        max_edge,
+                        jpeg_quality,
+                        profile_for_rust.metadata_policy,
+                    ) {
                             Ok(b) => b,
                             Err(err) => {
                                 return RustRenderOutcome::Error(format!(
@@ -1059,7 +1282,7 @@ pub async fn publish_album(
                             output_file_name, err
                         ));
                     }
-                    write_preserved_mtime(&staged_path, photo);
+                    write_preserved_mtime_for_photo(&staged_path, photo);
 
                     let done = progress_clone.fetch_add(1, Ordering::SeqCst) + 1;
                     let pct = if total_eligible > 0 {
@@ -1167,6 +1390,7 @@ pub async fn publish_album(
             let staging_c = staging_dir.clone();
             let max_edge = profile.max_edge_px;
             let jpeg_quality = profile.jpeg_quality;
+            let metadata_policy = profile.metadata_policy;
             let job_id_c = job_id.clone();
             let norm_c = normalized.clone();
 
@@ -1205,8 +1429,12 @@ pub async fn publish_album(
                 let staged_path = staging_c.join(&output_file_name);
                 let editor_name_for_err = editor_c.name.clone();
                 let rendered_len = tokio::task::spawn_blocking(move || -> Result<u64, String> {
-                    let rendered =
-                        encode_resized_jpeg_with_metadata(&tmp_bytes, max_edge, jpeg_quality)
+                    let rendered = encode_resized_jpeg_with_metadata_policy(
+                        &tmp_bytes,
+                        max_edge,
+                        jpeg_quality,
+                        metadata_policy,
+                    )
                             .map_err(|e| {
                                 format!(
                                     "Failed to resize {} output for {}: {}",
@@ -1216,7 +1444,7 @@ pub async fn publish_album(
                     std::fs::write(&staged_path, &rendered).map_err(|e| {
                         format!("Failed to write staged file {}: {}", out_name_for_task, e)
                     })?;
-                    write_preserved_mtime(&staged_path, &photo);
+                    write_preserved_mtime_for_photo(&staged_path, &photo);
                     Ok(rendered.len() as u64)
                 })
                 .await
@@ -1823,6 +2051,536 @@ pub async fn publish_all_pending(
     jobs
 }
 
+fn write_preserved_mtime_for_photo(target_path: &Path, photo: &PhotoUnit) {
+    let ts_ms = photo
+        .captured_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp_millis() as f64))
+        .unwrap_or(photo.mtime_ms);
+    if ts_ms > 0.0 {
+        let secs = (ts_ms / 1000.0).floor().max(0.0) as u64;
+        let sys_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        if let Ok(fh) = std::fs::OpenOptions::new().write(true).open(target_path) {
+            let _ = fh.set_modified(sys_time);
+        }
+    }
+}
+
+fn sanitize_export_prefix(raw: &str) -> String {
+    raw.trim()
+        .replace(['/', '\\', '\0'], "")
+        .replace("..", "")
+}
+
+fn newest_export_meta(photo: &PhotoUnit) -> Option<&FileEntryMeta> {
+    photo
+        .exports
+        .iter()
+        .filter(|e| matches!(e.file.kind, FileKind::Jpeg | FileKind::Image))
+        .max_by(|a, b| {
+            let a_is_jpg = a.file.kind == FileKind::Jpeg;
+            let b_is_jpg = b.file.kind == FileKind::Jpeg;
+            a_is_jpg
+                .cmp(&b_is_jpg)
+                .then_with(|| a.file.mtime_ms.total_cmp(&b.file.mtime_ms))
+        })
+        .map(|e| &e.file)
+}
+
+pub async fn run_quick_export(
+    config: &AppConfig,
+    req: QuickExportRequest,
+) -> Result<QuickExportResult> {
+    if req.items.is_empty() {
+        bail!("Select at least one photo to export.");
+    }
+    let quality = req.jpeg_quality.clamp(60, 100);
+    let max_edge = req.max_edge_px;
+    let metadata_policy = req.metadata_policy;
+    let prefix = sanitize_export_prefix(&req.filename_prefix);
+
+    let mut normalized_items: Vec<(String, String)> = Vec::new();
+    let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+    for item in &req.items {
+        let parsed = validate_album_id(item.album_id.trim())?;
+        let pid = item.photo_id.trim();
+        if pid.is_empty() {
+            continue;
+        }
+        let key = (parsed.normalized_id, pid.to_string());
+        if seen_pairs.insert(key.clone()) {
+            normalized_items.push(key);
+        }
+    }
+    if normalized_items.is_empty() {
+        bail!("No valid photo items provided for export.");
+    }
+
+    let dest_dir: PathBuf = if let Some(sub_raw) = req
+        .album_export_subfolder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let segments: Vec<&str> = sub_raw
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.is_empty() || segments.iter().any(|seg| !is_valid_segment(seg)) {
+            bail!("Invalid album export subfolder: \"{}\"", sub_raw);
+        }
+        let first_album = &normalized_items[0].0;
+        if normalized_items.iter().any(|(alb, _)| alb != first_album) {
+            bail!("Album export subfolder can only be used when exporting from a single album.");
+        }
+        let mut dir = resolve_album_path(Path::new(&config.local_root), first_album)?;
+        for seg in segments {
+            dir.push(seg);
+        }
+        dir
+    } else {
+        let expanded = expand_tilde(req.destination_dir.trim());
+        if expanded.trim().is_empty() {
+            bail!("Destination folder is required.");
+        }
+        let p = PathBuf::from(expanded);
+        if !p.is_absolute() {
+            bail!("Destination folder must be an absolute path.");
+        }
+        p
+    };
+
+    std::fs::create_dir_all(&dest_dir)?;
+
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    let mut skipped_count = 0usize;
+    let local_root_owned = config.local_root.clone();
+    let roots_owned = config.roots.clone();
+    let custom_exts = config.editor.sidecar_extensions.clone();
+    let rules_owned = config.folder_rules.clone();
+    let local_future = tokio::task::spawn_blocking(move || {
+        scan_local_root_with_rules(&local_root_owned, &roots_owned, &custom_exts, &rules_owned)
+    });
+    let (local_res, cloud_scan) = tokio::join!(local_future, get_cached_cloud_scan(config, false));
+    let local_albums = local_res.unwrap_or_default();
+
+    let mut album_cache: HashMap<String, Option<AlbumDetail>> = HashMap::new();
+    for (alb_id, _) in &normalized_items {
+        if !album_cache.contains_key(alb_id) {
+            let loaded =
+                build_album_detail_from_scans(config, alb_id, &local_albums, &cloud_scan)
+                    .ok()
+                    .flatten();
+            album_cache.insert(alb_id.clone(), loaded);
+        }
+    }
+
+    let editor_cli = check_editor_cli(&config.editor);
+    let mut used_names: HashSet<String> = HashSet::new();
+    let mut rust_tasks: Vec<(PhotoUnit, PathBuf, String)> = Vec::new();
+    let mut editor_tasks: Vec<(PhotoUnit, PathBuf, String)> = Vec::new();
+
+    for (alb_id, photo_id) in normalized_items {
+        let Some(Some(album)) = album_cache.get(&alb_id) else {
+            skipped_count += 1;
+            warnings.push(format!("Skipped {}/{}: album not found.", alb_id, photo_id));
+            continue;
+        };
+        let Some(photo) = album.photos.iter().find(|p| p.id == photo_id) else {
+            skipped_count += 1;
+            warnings.push(format!("Skipped {}/{}: photo not found.", alb_id, photo_id));
+            continue;
+        };
+        let source_dir = if album.summary.has_local && photo.location != crate::models::PhotoLocation::Cloud {
+            resolve_album_path(Path::new(&config.local_root), &alb_id).ok()
+        } else if config.cloud_mode == CloudMode::Local
+            && album.summary.has_cloud
+            && !config.cloud_local_path.trim().is_empty()
+        {
+            resolve_album_path(Path::new(&config.cloud_local_path), &alb_id).ok()
+        } else {
+            None
+        };
+        let Some(src_dir) = source_dir else {
+            skipped_count += 1;
+            warnings.push(format!(
+                "Skipped {}: photo is cloud-only (pull album first).",
+                photo.display_name
+            ));
+            continue;
+        };
+        if photo.jpeg_file.is_none()
+            && photo.other_image_file.is_none()
+            && photo.raw_file.is_none()
+            && photo.exports.is_empty()
+        {
+            skipped_count += 1;
+            warnings.push(format!(
+                "Skipped {}: video-only item cannot be exported as JPEG.",
+                photo.display_name
+            ));
+            continue;
+        }
+
+        let base_stem = format!("{}{}", prefix, photo.id);
+        let mut out_name = format!("{}.jpg", base_stem);
+        let mut suffix = 2usize;
+        while !used_names.insert(out_name.to_ascii_lowercase()) {
+            out_name = format!("{}_{}.jpg", base_stem, suffix);
+            suffix += 1;
+        }
+
+        let has_preferred_export = req.prefer_existing_export && newest_export_meta(photo).is_some();
+        let prefer_cli = req.use_editor_cli
+            && editor_cli.available
+            && !has_preferred_export
+            && (photo.has_edits
+                || (photo.jpeg_file.is_none()
+                    && photo.other_image_file.is_none()
+                    && photo.raw_file.is_some()));
+
+        if prefer_cli {
+            editor_tasks.push((photo.clone(), src_dir, out_name));
+        } else {
+            rust_tasks.push((photo.clone(), src_dir, out_name));
+        }
+    }
+
+    let total_tasks = rust_tasks.len() + editor_tasks.len();
+    let job_id = Uuid::new_v4().to_string()[..8].to_string();
+    let job_started = Instant::now();
+    let hub = global_event_hub();
+    let cancel_flag = hub.register_job(&job_id);
+    let progress_done = Arc::new(AtomicUsize::new(0));
+    let mut output_files = Vec::with_capacity(total_tasks);
+    let mut total_bytes = 0u64;
+
+    hub.publish(ServerEvent::JobProgress {
+        job_id: job_id.clone(),
+        kind: "export".to_string(),
+        album_id: None,
+        status: "running".to_string(),
+        phase: Some("rendering".to_string()),
+        indeterminate: total_tasks == 0,
+        percent: 0,
+        current_file: None,
+        completed: 0,
+        total: total_tasks,
+        bytes_transferred: None,
+        bytes_total: None,
+        speed_bps: None,
+        eta_seconds: None,
+        elapsed_seconds: Some(0),
+        current_file_bytes: None,
+        current_file_total: None,
+        current_file_percent: None,
+        message: format!("Exporting {} photo(s)...", total_tasks),
+        log_entry: Some(JobLogEntry::now(
+            "info",
+            None,
+            format!("Starting quick export of {} photo(s) to {}", total_tasks, dest_dir.display()),
+            None,
+            None,
+            "info",
+        )),
+    });
+
+    if !rust_tasks.is_empty() {
+        let dest_clone = dest_dir.clone();
+        let prefer_existing = req.prefer_existing_export;
+        let cancel_clone = Arc::clone(&cancel_flag);
+        let progress_clone = Arc::clone(&progress_done);
+        let job_id_clone = job_id.clone();
+
+        enum ExportOutcome {
+            Done(String, u64),
+            Skipped(String),
+            Error(String),
+            Cancelled,
+        }
+
+        let outcomes = tokio::task::spawn_blocking(move || {
+            rust_tasks
+                .par_iter()
+                .map(|(photo, src_dir, out_name)| {
+                    if cancel_clone.load(Ordering::SeqCst) {
+                        return ExportOutcome::Cancelled;
+                    }
+                    let selected_export = if prefer_existing {
+                        newest_export_meta(photo)
+                    } else {
+                        None
+                    };
+                    let src_bytes = if let Some(exp_meta) = selected_export {
+                        match std::fs::read(src_dir.join(&exp_meta.name)) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                return ExportOutcome::Error(format!(
+                                    "Failed to read {}: {}",
+                                    exp_meta.name, err
+                                ));
+                            }
+                        }
+                    } else if let Some(img_meta) =
+                        photo.jpeg_file.as_ref().or(photo.other_image_file.as_ref())
+                    {
+                        match std::fs::read(src_dir.join(&img_meta.name)) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                return ExportOutcome::Error(format!(
+                                    "Failed to read {}: {}",
+                                    img_meta.name, err
+                                ));
+                            }
+                        }
+                    } else if let Some(ref raw_meta) = photo.raw_file {
+                        match extract_embedded_jpeg_from_raw(
+                            &src_dir.join(&raw_meta.name),
+                            DEFAULT_MAX_BYTES_TO_SCAN,
+                        ) {
+                            Some(b) => b,
+                            None => {
+                                return ExportOutcome::Skipped(format!(
+                                    "Skipped {}: no embedded JPEG preview in RAW.",
+                                    photo.display_name
+                                ));
+                            }
+                        }
+                    } else {
+                        return ExportOutcome::Skipped(format!(
+                            "Skipped {}: no image source found.",
+                            photo.display_name
+                        ));
+                    };
+
+                    let rendered = match encode_resized_jpeg_with_metadata_policy(
+                        &src_bytes,
+                        max_edge,
+                        quality,
+                        metadata_policy,
+                    ) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            return ExportOutcome::Error(format!(
+                                "Failed to encode {}: {}",
+                                photo.display_name, err
+                            ));
+                        }
+                    };
+                    let out_path = dest_clone.join(out_name);
+                    if let Err(err) = std::fs::write(&out_path, &rendered) {
+                        return ExportOutcome::Error(format!(
+                            "Failed to write {}: {}",
+                            out_name, err
+                        ));
+                    }
+                    write_preserved_mtime_for_photo(&out_path, photo);
+                    let len = rendered.len() as u64;
+                    let done = progress_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                    let pct = if total_tasks > 0 {
+                        ((done as f64 / total_tasks as f64) * 100.0).round() as u8
+                    } else {
+                        100
+                    };
+                    global_event_hub().publish(ServerEvent::JobProgress {
+                        job_id: job_id_clone.clone(),
+                        kind: "export".to_string(),
+                        album_id: None,
+                        status: "running".to_string(),
+                        phase: Some("rendering".to_string()),
+                        indeterminate: false,
+                        percent: pct,
+                        current_file: Some(out_name.clone()),
+                        completed: done,
+                        total: total_tasks,
+                        bytes_transferred: None,
+                        bytes_total: None,
+                        speed_bps: None,
+                        eta_seconds: None,
+                        elapsed_seconds: Some(job_started.elapsed().as_secs()),
+                        current_file_bytes: Some(len),
+                        current_file_total: Some(len),
+                        current_file_percent: Some(100),
+                        message: format!("Exported {}/{} photo(s)", done, total_tasks),
+                        log_entry: Some(JobLogEntry::now(
+                            "render",
+                            Some(out_name.clone()),
+                            format!("Exported {}", out_name),
+                            Some(len),
+                            None,
+                            "done",
+                        )),
+                    });
+                    ExportOutcome::Done(out_name.clone(), len)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+
+        for o in outcomes {
+            match o {
+                ExportOutcome::Done(name, bytes) => {
+                    output_files.push(name);
+                    total_bytes += bytes;
+                }
+                ExportOutcome::Skipped(msg) => {
+                    skipped_count += 1;
+                    warnings.push(msg);
+                }
+                ExportOutcome::Error(err) => errors.push(err),
+                ExportOutcome::Cancelled => {
+                    warnings.push("Export cancelled by user.".to_string());
+                }
+            }
+        }
+    }
+
+    if !editor_tasks.is_empty() {
+        let sem = Arc::new(Semaphore::new(2));
+        let mut join_set = JoinSet::new();
+        for (photo, src_dir, out_name) in editor_tasks {
+            let sem_c = Arc::clone(&sem);
+            let cancel_c = Arc::clone(&cancel_flag);
+            let progress_c = Arc::clone(&progress_done);
+            let editor_c = config.editor.clone();
+            let dest_c = dest_dir.clone();
+            let job_id_c = job_id.clone();
+
+            join_set.spawn(async move {
+                let _permit = sem_c.acquire().await.map_err(|e| e.to_string())?;
+                if cancel_c.load(Ordering::SeqCst) {
+                    return Err("__CANCELLED__".to_string());
+                }
+                let Some(src_meta) = resolve_edit_source(&photo) else {
+                    return Ok(None);
+                };
+                let src_path = src_dir.join(&src_meta.name);
+                let sidecar_path = photo
+                    .edit_sidecar_file
+                    .as_ref()
+                    .map(|sc| src_dir.join(&sc.name));
+                let ed_tmp = dest_c.join(format!(".{}.edtmp.jpg", photo.id));
+                if let Err(err) = render_with_editor_cli(
+                    &editor_c,
+                    &src_path,
+                    sidecar_path.as_deref(),
+                    &ed_tmp,
+                    95,
+                )
+                .await
+                {
+                    let _ = std::fs::remove_file(&ed_tmp);
+                    return Err(format!("{} CLI failed for {}: {}", editor_c.name, src_meta.name, err));
+                }
+                let tmp_bytes = std::fs::read(&ed_tmp).unwrap_or_default();
+                let _ = std::fs::remove_file(&ed_tmp);
+                let out_path = dest_c.join(&out_name);
+                let out_name_c = out_name.clone();
+                let photo_c = photo.clone();
+                let len = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+                    let rendered = encode_resized_jpeg_with_metadata_policy(
+                        &tmp_bytes,
+                        max_edge,
+                        quality,
+                        metadata_policy,
+                    )
+                    .map_err(|e| format!("Failed to encode {}: {}", out_name_c, e))?;
+                    std::fs::write(&out_path, &rendered)
+                        .map_err(|e| format!("Failed to write {}: {}", out_name_c, e))?;
+                    write_preserved_mtime_for_photo(&out_path, &photo_c);
+                    Ok(rendered.len() as u64)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+
+                let done = progress_c.fetch_add(1, Ordering::SeqCst) + 1;
+                let pct = if total_tasks > 0 {
+                    ((done as f64 / total_tasks as f64) * 100.0).round() as u8
+                } else {
+                    100
+                };
+                global_event_hub().publish(ServerEvent::JobProgress {
+                    job_id: job_id_c,
+                    kind: "export".to_string(),
+                    album_id: None,
+                    status: "running".to_string(),
+                    phase: Some("rendering".to_string()),
+                    indeterminate: false,
+                    percent: pct,
+                    current_file: Some(out_name.clone()),
+                    completed: done,
+                    total: total_tasks,
+                    bytes_transferred: None,
+                    bytes_total: None,
+                    speed_bps: None,
+                    eta_seconds: None,
+                    elapsed_seconds: Some(job_started.elapsed().as_secs()),
+                    current_file_bytes: Some(len),
+                    current_file_total: Some(len),
+                    current_file_percent: Some(100),
+                    message: format!("Exported {}/{} photo(s)", done, total_tasks),
+                    log_entry: Some(JobLogEntry::now(
+                        "render",
+                        Some(out_name.clone()),
+                        format!("Exported via {} {}", editor_c.name, out_name),
+                        Some(len),
+                        None,
+                        "done",
+                    )),
+                });
+
+                Ok(Some((out_name, len)))
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(Some((name, bytes)))) => {
+                    output_files.push(name);
+                    total_bytes += bytes;
+                }
+                Ok(Ok(None)) => skipped_count += 1,
+                Ok(Err(e)) if e == "__CANCELLED__" => {
+                    warnings.push("Export cancelled by user.".to_string());
+                }
+                Ok(Err(e)) => errors.push(e),
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+    }
+
+    hub.unregister_job(&job_id);
+    let exported_count = output_files.len();
+    let status = if errors.is_empty() || exported_count > 0 {
+        "completed"
+    } else {
+        "failed"
+    };
+    hub.publish(ServerEvent::JobFinished {
+        job_id,
+        kind: "export".to_string(),
+        album_id: None,
+        status: status.to_string(),
+        message: format!("Exported {} photo(s) to {}", exported_count, dest_dir.display()),
+        transferred_count: Some(exported_count),
+        bytes_transferred: Some(total_bytes),
+        duration_ms: Some(job_started.elapsed().as_millis() as u64),
+        average_speed_bps: None,
+    });
+
+    Ok(QuickExportResult {
+        destination_dir: dest_dir.to_string_lossy().into_owned(),
+        exported_count,
+        skipped_count,
+        total_bytes,
+        output_files,
+        warnings,
+        errors,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2009,5 +2767,159 @@ mod tests {
         let fp3 =
             compute_photo_publish_fingerprint_for_profile(&p_with_exp, EditorKind::RapidRaw, &profile);
         assert_ne!(fp1, fp3);
+    }
+
+    fn build_exif_payload_with_model_and_gps() -> Vec<u8> {
+        let mut tiff = Vec::new();
+        // Little-endian TIFF header + IFD0 offset = 8
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+
+        // IFD0 at offset 8: 2 entries (Model 0x0110, GPSInfo 0x8825) + 4-byte next IFD = 30 bytes (8..38)
+        let model_bytes = b"Leica Q3\0"; // 9 bytes (>4 -> out of line)
+        let model_off = 38u32;
+        let gps_ifd_off = 48u32; // aligned even offset after model_bytes (38..47)
+        let gps_lat_off = 78u32; // gps_ifd is 2 + 2*12 + 4 = 30 bytes (48..78)
+
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        // Entry 1: Model (0x0110), ASCII (2), count 9, offset model_off
+        tiff.extend_from_slice(&0x0110u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(model_bytes.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&model_off.to_le_bytes());
+        // Entry 2: GPSInfoIFDPointer (0x8825), LONG (4), count 1, value gps_ifd_off
+        tiff.extend_from_slice(&0x8825u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&gps_ifd_off.to_le_bytes());
+        // Next IFD = 0
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        assert_eq!(tiff.len(), model_off as usize);
+        tiff.extend_from_slice(model_bytes);
+        tiff.push(0); // padding to 48
+
+        assert_eq!(tiff.len(), gps_ifd_off as usize);
+        // GPS IFD: 2 entries (GPSLatitudeRef 0x0001, GPSLatitude 0x0002) + next IFD = 0
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        // Entry 1: GPSLatitudeRef (0x0001), ASCII (2), count 2, inline "N\0\0\0"
+        tiff.extend_from_slice(&0x0001u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&2u32.to_le_bytes());
+        tiff.extend_from_slice(b"N\0\0\0");
+        // Entry 2: GPSLatitude (0x0002), RATIONAL (5), count 3, offset gps_lat_off
+        tiff.extend_from_slice(&0x0002u16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&3u32.to_le_bytes());
+        tiff.extend_from_slice(&gps_lat_off.to_le_bytes());
+        // Next IFD = 0
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        assert_eq!(tiff.len(), gps_lat_off as usize);
+        // 52 deg, 22 min, 30 sec (3 RATIONALs = 24 bytes)
+        for (num, den) in [(52u32, 1u32), (22, 1), (30, 1)] {
+            tiff.extend_from_slice(&num.to_le_bytes());
+            tiff.extend_from_slice(&den.to_le_bytes());
+        }
+
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&tiff);
+        payload
+    }
+
+    #[test]
+    fn respects_metadata_policy_keep_all_strip_gps_and_strip_all() {
+        let src_img = image::RgbImage::from_pixel(32, 24, image::Rgb([80, 110, 140]));
+        let mut raw_jpg = Vec::new();
+        JpegEncoder::new_with_quality(&mut raw_jpg, 85)
+            .encode(src_img.as_raw(), 32, 24, image::ExtendedColorType::Rgb8)
+            .unwrap();
+
+        let exif_payload = build_exif_payload_with_model_and_gps();
+        let xmp_payload = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" exif:GPSLatitude=\"52,22.5N\" xmp:Rating=\"5\"><exif:GPSLongitude>4,54.0E</exif:GPSLongitude></rdf:Description></rdf:RDF></x:xmpmeta>".to_vec();
+        let icc_payload = b"ICC_PROFILE\0\x01\x01test-icc".to_vec();
+
+        let mut src_jpeg = Jpeg::from_bytes(Bytes::from(raw_jpg.clone())).unwrap();
+        src_jpeg.segments_mut().insert(
+            1,
+            JpegSegment::new_with_contents(markers::APP1, Bytes::from(exif_payload)),
+        );
+        src_jpeg.segments_mut().insert(
+            2,
+            JpegSegment::new_with_contents(markers::APP1, Bytes::from(xmp_payload)),
+        );
+        src_jpeg.segments_mut().insert(
+            3,
+            JpegSegment::new_with_contents(markers::APP2, Bytes::from(icc_payload.clone())),
+        );
+        let mut src_with_meta = Vec::new();
+        src_jpeg.encoder().write_to(&mut src_with_meta).unwrap();
+
+        // KeepAll: EXIF Model, GPS, XMP GPS, and ICC all preserved
+        let keep_out =
+            copy_jpeg_metadata_with_policy(&src_with_meta, &raw_jpg, MetadataPolicy::KeepAll);
+        let keep_exif = exif::Reader::new()
+            .read_from_container(&mut std::io::Cursor::new(&keep_out))
+            .unwrap();
+        assert!(keep_exif.get_field(exif::Tag::Model, exif::In::PRIMARY).is_some());
+        assert!(keep_exif.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY).is_some());
+        let keep_parsed = Jpeg::from_bytes(Bytes::from(keep_out)).unwrap();
+        assert!(keep_parsed.segments().iter().any(|s| s.marker() == markers::APP2));
+        assert!(keep_parsed.segments().iter().any(|s| {
+            s.marker() == markers::APP1
+                && String::from_utf8_lossy(s.contents().as_ref()).contains("GPSLatitude")
+        }));
+
+        // StripGps: Model kept, GPS EXIF & XMP removed, Rating kept, ICC kept
+        let nogps_out =
+            copy_jpeg_metadata_with_policy(&src_with_meta, &raw_jpg, MetadataPolicy::StripGps);
+        let nogps_exif = exif::Reader::new()
+            .read_from_container(&mut std::io::Cursor::new(&nogps_out))
+            .unwrap();
+        let model_val = nogps_exif
+            .get_field(exif::Tag::Model, exif::In::PRIMARY)
+            .unwrap()
+            .display_value()
+            .to_string();
+        assert!(model_val.contains("Leica Q3"));
+        assert!(nogps_exif.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY).is_none());
+        assert!(nogps_exif.get_field(exif::Tag::GPSLatitudeRef, exif::In::PRIMARY).is_none());
+        let nogps_parsed = Jpeg::from_bytes(Bytes::from(nogps_out)).unwrap();
+        assert!(nogps_parsed
+            .segments()
+            .iter()
+            .any(|s| s.marker() == markers::APP2 && s.contents().as_ref() == icc_payload.as_slice()));
+        let xmp_seg = nogps_parsed
+            .segments()
+            .iter()
+            .find(|s| s.marker() == markers::APP1 && s.contents().starts_with(b"http://ns.adobe.com/xap/1.0/\0"))
+            .unwrap();
+        let xmp_text = String::from_utf8_lossy(xmp_seg.contents().as_ref());
+        assert!(xmp_text.contains("xmp:Rating=\"5\""));
+        assert!(!xmp_text.contains("GPSLatitude"));
+        assert!(!xmp_text.contains("GPSLongitude"));
+
+        // StripAll: all APP1 dropped, ICC kept
+        let strip_out =
+            copy_jpeg_metadata_with_policy(&src_with_meta, &raw_jpg, MetadataPolicy::StripAll);
+        let strip_parsed = Jpeg::from_bytes(Bytes::from(strip_out)).unwrap();
+        assert!(!strip_parsed.segments().iter().any(|s| s.marker() == markers::APP1));
+        assert!(strip_parsed
+            .segments()
+            .iter()
+            .any(|s| s.marker() == markers::APP2 && s.contents().as_ref() == icc_payload.as_slice()));
+
+        // Fingerprint changes when metadata_policy changes
+        let photo = base_photo("FP1", Some(5), PickFlag::Pick);
+        let mut profile = crate::config::default_publish_profiles()[0].clone();
+        let fp_keep = compute_photo_publish_fingerprint_for_profile(&photo, EditorKind::RapidRaw, &profile);
+        profile.metadata_policy = MetadataPolicy::StripGps;
+        let fp_nogps = compute_photo_publish_fingerprint_for_profile(&photo, EditorKind::RapidRaw, &profile);
+        profile.metadata_policy = MetadataPolicy::StripAll;
+        let fp_all = compute_photo_publish_fingerprint_for_profile(&photo, EditorKind::RapidRaw, &profile);
+        assert_ne!(fp_keep, fp_nogps);
+        assert_ne!(fp_nogps, fp_all);
+        assert_ne!(fp_keep, fp_all);
     }
 }

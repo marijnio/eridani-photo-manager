@@ -55,6 +55,7 @@ export default defineConfig({
         items: [
           { text: 'Camera & SD Card Ingest', link: '/workflows/ingest' },
           { text: 'Browsing, Culling & Search', link: '/workflows/culling-and-search' },
+          { text: 'Collections & Quick Export', link: '/workflows/collections-and-export' },
           { text: 'Sync, Conflicts & Offload', link: '/workflows/sync-and-offload' },
         ],
       },

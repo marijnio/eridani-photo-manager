@@ -2221,3 +2221,740 @@ async fn multi_archive_lifecycle_and_isolation() {
         std::env::remove_var("ERIDANI_HOME");
     }
 }
+
+#[tokio::test]
+async fn culling_labels_and_safe_trash_delete() {
+    let _guard = test_env_lock().lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("eridani_home");
+    let local_root = tmp.path().join("local_archive");
+    let album_dir = local_root.join("2026").join("20260615 Coastal Culling");
+    std::fs::create_dir_all(&album_dir).unwrap();
+
+    // Create two grouped logical units: DSC0001 (RAW+JPG+XMP) and DSC0002 (JPG)
+    std::fs::write(album_dir.join("DSC0001.ARW"), b"raw-bytes-123456").unwrap();
+    std::fs::write(album_dir.join("DSC0001.JPG"), b"jpg-bytes-1234").unwrap();
+    std::fs::write(album_dir.join("DSC0002.JPG"), b"keep-jpg-bytes").unwrap();
+
+    let prev = std::env::var_os("ERIDANI_HOME");
+    std::env::set_var("ERIDANI_HOME", &home);
+    eridani_core::config::mark_session_archive_confirmed(false);
+    eridani_core::exif::reset_exif_memory_cache();
+    eridani_core::search::reset_search_memory_cache();
+    eridani_core::scanner::invalidate_cloud_scan_cache();
+    let app = eridani_server::build_router();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/archives/open",
+        Some(json!({
+            "path": local_root.to_string_lossy(),
+            "name": "Culling Test",
+            "roots": [{
+                "id": "default",
+                "path": "",
+                "label": "Library",
+                "icon": "folder",
+                "publishByDefault": true
+            }],
+            "createIfMissing": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let album_id = "2026/20260615 Coastal Culling";
+    let enc_album = urlencoding::encode(album_id);
+    let (st, detail) = send_json(&app, Method::GET, &format!("/api/albums/{}", enc_album), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let photos = detail["photos"].as_array().unwrap();
+    assert_eq!(photos.len(), 2);
+    let dsc1_id = photos
+        .iter()
+        .find(|p| p["displayName"] == "DSC0001")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Set rating + pickFlag + label, then clear label while preserving rating & pickFlag
+    let (st, rated) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/albums/{}/photos/{}/rating", enc_album, urlencoding::encode(&dsc1_id)),
+        Some(json!({ "rating": 4, "pickFlag": "pick", "label": "Red" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rated["xmp"]["rating"], 4);
+    assert_eq!(rated["xmp"]["pickFlag"], "pick");
+    assert_eq!(rated["xmp"]["label"], "Red");
+
+    let (st, cleared) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/albums/{}/photos/{}/rating", enc_album, urlencoding::encode(&dsc1_id)),
+        Some(json!({ "label": "" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cleared["xmp"]["rating"], 4);
+    assert_eq!(cleared["xmp"]["pickFlag"], "pick");
+    assert!(cleared["xmp"].get("label").is_none() || cleared["xmp"]["label"].is_null());
+
+    // 2. Empty photoIds rejected with 400
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/albums/{}/photos/delete", enc_album),
+        Some(json!({ "photoIds": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. Delete DSC0001 + nonexistent ID into .eridani/trash
+    let (st, del) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/albums/{}/photos/delete", enc_album),
+        Some(json!({ "photoIds": [dsc1_id, "missing-id"], "permanent": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del["deletedPhotos"], 1);
+    assert_eq!(del["deletedFiles"], 3); // ARW + JPG + XMP
+    assert_eq!(del["skippedCount"], 1);
+    assert!(del["freedBytes"].as_u64().unwrap() > 0);
+    let trash_dir = std::path::PathBuf::from(del["trashDir"].as_str().unwrap());
+    assert!(trash_dir.join(album_id).join("DSC0001.ARW").is_file());
+    assert!(trash_dir.join(album_id).join("DSC0001.JPG").is_file());
+    assert!(trash_dir.join(album_id).join("DSC0001.xmp").is_file());
+    assert!(!album_dir.join("DSC0001.ARW").exists());
+    assert!(!album_dir.join("DSC0001.JPG").exists());
+    assert!(!album_dir.join("DSC0001.xmp").exists());
+    assert!(album_dir.join("DSC0002.JPG").is_file());
+
+    let (st, after) = send_json(&app, Method::GET, &format!("/api/albums/{}", enc_album), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let rem = after["photos"].as_array().unwrap();
+    assert_eq!(rem.len(), 1);
+    assert_eq!(rem[0]["displayName"], "DSC0002");
+
+    eridani_core::config::mark_session_archive_confirmed(false);
+    if let Some(p) = prev {
+        std::env::set_var("ERIDANI_HOME", p);
+    } else {
+        std::env::remove_var("ERIDANI_HOME");
+    }
+}
+
+#[tokio::test]
+async fn full_resolution_loupe_serving_and_etag() {
+    let _guard = test_env_lock().lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("eridani_home");
+    let local_root = tmp.path().join("local_archive");
+    let album_dir = local_root.join("2026").join("20260701 Loupe Test");
+    std::fs::create_dir_all(&album_dir).unwrap();
+
+    let jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00full-res-test-payload\xff\xd9".to_vec();
+    std::fs::write(album_dir.join("HERO_01.JPG"), &jpeg_bytes).unwrap();
+
+    let prev = std::env::var_os("ERIDANI_HOME");
+    std::env::set_var("ERIDANI_HOME", &home);
+    eridani_core::config::mark_session_archive_confirmed(false);
+    eridani_core::exif::reset_exif_memory_cache();
+    eridani_core::search::reset_search_memory_cache();
+    eridani_core::scanner::invalidate_cloud_scan_cache();
+    let app = eridani_server::build_router();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/archives/open",
+        Some(json!({
+            "path": local_root.to_string_lossy(),
+            "name": "Loupe Test",
+            "roots": [{
+                "id": "default",
+                "path": "",
+                "label": "Library",
+                "icon": "folder",
+                "publishByDefault": true
+            }],
+            "createIfMissing": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let uri = format!(
+        "/api/albums/{}/thumb/HERO_01.JPG?variant=full",
+        urlencoding::encode("2026/20260701 Loupe Test")
+    );
+    let (st, ct, body) = send_raw(&app, &uri).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ct.as_deref(), Some("image/jpeg"));
+    assert_eq!(body, jpeg_bytes);
+
+    let etag = eridani_core::thumbnails::compute_full_image_etag(&album_dir.join("HERO_01.JPG")).unwrap();
+    let req = axum::http::Request::builder()
+        .uri(&uri)
+        .header(axum::http::header::IF_NONE_MATCH, format!("\"{}\"", etag))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+    eridani_core::config::mark_session_archive_confirmed(false);
+    if let Some(p) = prev {
+        std::env::set_var("ERIDANI_HOME", p);
+    } else {
+        std::env::remove_var("ERIDANI_HOME");
+    }
+}
+
+#[tokio::test]
+async fn ingest_verify_and_album_organization_workflows() {
+    let _guard = test_env_lock().lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("eridani_home");
+    let local_root = tmp.path().join("local_archive");
+    let sd_card = tmp.path().join("sd_card");
+    std::fs::create_dir_all(&local_root).unwrap();
+    std::fs::create_dir_all(sd_card.join("DCIM/100MSDCF")).unwrap();
+    std::fs::create_dir_all(sd_card.join("PRIVATE/M4ROOT/CLIP")).unwrap();
+    std::fs::write(sd_card.join("DCIM/100MSDCF/DSC0001.JPG"), b"photo-one-data").unwrap();
+    std::fs::write(sd_card.join("DCIM/100MSDCF/DSC0002.JPG"), b"photo-two-data").unwrap();
+    std::fs::write(sd_card.join("PRIVATE/M4ROOT/CLIP/C0001.MP4"), b"sony-video-data").unwrap();
+
+    let prev = std::env::var_os("ERIDANI_HOME");
+    std::env::set_var("ERIDANI_HOME", &home);
+    eridani_core::config::mark_session_archive_confirmed(false);
+    eridani_core::exif::reset_exif_memory_cache();
+    eridani_core::search::reset_search_memory_cache();
+    eridani_core::scanner::invalidate_cloud_scan_cache();
+    let app = eridani_server::build_router();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/archives/open",
+        Some(json!({
+            "path": local_root.to_string_lossy(),
+            "name": "Org Test",
+            "roots": [{
+                "id": "default",
+                "path": "",
+                "label": "Library",
+                "icon": "folder",
+                "publishByDefault": true
+            }],
+            "createIfMissing": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(json!({
+            "extraDevicePaths": [sd_card.to_string_lossy()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Scan finds DCIM photos AND Sony PRIVATE/M4ROOT/CLIP video
+    let (st, devs) = send_json(&app, Method::GET, "/api/ingest/devices", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let dev_id = devs["devices"][0]["id"].as_str().unwrap().to_string();
+    let (st, scan) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/ingest/devices/{}/scan", urlencoding::encode(&dev_id)),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(scan["totalPhotos"], 3);
+    let photo_ids: Vec<String> = scan["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["photos"].as_array().unwrap().iter())
+        .map(|p| p["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(photo_ids.len(), 3);
+
+    // 2. Run ingest with SHA-256 verification
+    let alb_id = "2026/20260710 Trip Day 1";
+    let (st, ing) = send_json(
+        &app,
+        Method::POST,
+        "/api/ingest/run",
+        Some(json!({
+            "deviceId": dev_id,
+            "photoIds": photo_ids,
+            "rootId": "default",
+            "relativeAlbumPath": alb_id,
+            "skipAlreadyImported": true,
+            "verifyChecksums": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ing["copiedFiles"], 3);
+    assert_eq!(ing["verifiedFiles"], 3);
+
+    // 3. Set custom cover to DSC0002 and verify it comes first in coverThumbnails
+    let enc_alb = urlencoding::encode(alb_id);
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/albums/{}/cover", enc_alb),
+        Some(json!({ "photoId": "DSC0002" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, list) = send_json(&app, Method::GET, "/api/albums", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let first_alb = &list["albums"][0];
+    assert_eq!(first_alb["coverPhotoId"], "DSC0002");
+    assert!(first_alb["coverThumbnails"][0]
+        .as_str()
+        .unwrap()
+        .contains("DSC0002"));
+
+    // 4. Label DSC0001 Red and search by label=Red
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/albums/{}/photos/DSC0001/rating", enc_alb),
+        Some(json!({ "label": "Red" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(&app, Method::POST, "/api/search/rebuild", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, sr) = send_json(&app, Method::GET, "/api/search?label=Red", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sr["totalMatched"], 1);
+    assert_eq!(sr["items"][0]["photoId"], "DSC0001");
+
+    // 5. Move DSC0001 into a new album
+    let dst_id = "2026/20260711 Trip Day 2";
+    let (st, mv) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/albums/{}/photos/move", enc_alb),
+        Some(json!({ "photoIds": ["DSC0001"], "targetAlbumId": dst_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mv["movedPhotos"], 1);
+
+    let (st, src_after) = send_json(&app, Method::GET, &format!("/api/albums/{}", enc_alb), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(src_after["photos"].as_array().unwrap().len(), 2);
+
+    // 6. Rename album and confirm coverPhotoId persists under new ID, and conflict returns 409
+    let (st, ren) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/albums/{}/rename", enc_alb),
+        Some(json!({ "newFolderName": "20260710 Renamed Day 1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let new_id = ren["newAlbumId"].as_str().unwrap().to_string();
+    assert_eq!(new_id, "2026/20260710 Renamed Day 1");
+
+    let (st, ren_detail) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/albums/{}", urlencoding::encode(&new_id)),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ren_detail["coverPhotoId"], "DSC0002");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/albums/{}/rename", urlencoding::encode(&new_id)),
+        Some(json!({ "newFolderName": "20260711 Trip Day 2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    eridani_core::config::mark_session_archive_confirmed(false);
+    if let Some(p) = prev {
+        std::env::set_var("ERIDANI_HOME", p);
+    } else {
+        std::env::remove_var("ERIDANI_HOME");
+    }
+}
+
+fn build_test_exif_gps_segment() -> Vec<u8> {
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    let model_bytes = b"Leica Q3\0";
+    let model_off = 38u32;
+    let gps_ifd_off = 48u32;
+    let gps_lat_off = 78u32;
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0110u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&(model_bytes.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&model_off.to_le_bytes());
+    tiff.extend_from_slice(&0x8825u16.to_le_bytes());
+    tiff.extend_from_slice(&4u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&gps_ifd_off.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(model_bytes);
+    tiff.push(0);
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0001u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&2u32.to_le_bytes());
+    tiff.extend_from_slice(b"N\0\0\0");
+    tiff.extend_from_slice(&0x0002u16.to_le_bytes());
+    tiff.extend_from_slice(&5u16.to_le_bytes());
+    tiff.extend_from_slice(&3u32.to_le_bytes());
+    tiff.extend_from_slice(&gps_lat_off.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    for (num, den) in [(52u32, 1u32), (22, 1), (30, 1)] {
+        tiff.extend_from_slice(&num.to_le_bytes());
+        tiff.extend_from_slice(&den.to_le_bytes());
+    }
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend_from_slice(&tiff);
+    payload
+}
+
+fn inject_jpeg_segment(jpeg: &[u8], marker: u8, payload: &[u8]) -> Vec<u8> {
+    assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+    let seg_len = (payload.len() + 2) as u16;
+    let mut out = Vec::with_capacity(jpeg.len() + payload.len() + 4);
+    out.extend_from_slice(&jpeg[..2]);
+    out.push(0xFF);
+    out.push(marker);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+fn parse_jpeg_info(jpeg: &[u8]) -> (Option<(u16, u16)>, Vec<u8>, Vec<u8>) {
+    let mut dims = None;
+    let mut app1 = Vec::new();
+    let mut app2 = Vec::new();
+    let mut i = 2usize;
+    while i + 4 <= jpeg.len() {
+        if jpeg[i] != 0xFF {
+            break;
+        }
+        let marker = jpeg[i + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
+        if len < 2 || i + 2 + len > jpeg.len() {
+            break;
+        }
+        let data = &jpeg[i + 4..i + 2 + len];
+        if marker == 0xE1 {
+            app1.extend_from_slice(data);
+        } else if marker == 0xE2 {
+            app2.extend_from_slice(data);
+        } else if matches!(marker, 0xC0 | 0xC2) && data.len() >= 5 {
+            let h = u16::from_be_bytes([data[1], data[2]]);
+            let w = u16::from_be_bytes([data[3], data[4]]);
+            dims = Some((w, h));
+        }
+        i += 2 + len;
+    }
+    (dims, app1, app2)
+}
+
+#[tokio::test]
+async fn delivery_privacy_quick_export_and_collections_workflows() {
+    let _guard = test_env_lock().lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("eridani_home");
+    let local_root = tmp.path().join("local_archive");
+    let custom_export = tmp.path().join("client_delivery");
+    std::fs::create_dir_all(&local_root).unwrap();
+
+    let prev = std::env::var_os("ERIDANI_HOME");
+    std::env::set_var("ERIDANI_HOME", &home);
+    eridani_core::config::mark_session_archive_confirmed(false);
+    eridani_core::exif::reset_exif_memory_cache();
+    eridani_core::search::reset_search_memory_cache();
+    eridani_core::scanner::invalidate_cloud_scan_cache();
+    let app = eridani_server::build_router();
+
+    // Bootstrap a real valid JPEG from sandbox init
+    let (st, sb) = send_json(&app, Method::POST, "/api/sandbox/init", None).await;
+    assert_eq!(st, StatusCode::OK, "sandbox init failed: {:?}", sb);
+    let sb_root = std::path::PathBuf::from(sb["config"]["localRoot"].as_str().unwrap());
+    let mut base_jpeg = Vec::new();
+    for entry in std::fs::read_dir(&sb_root).unwrap().flatten() {
+        if entry.path().is_dir() {
+            for sub in std::fs::read_dir(entry.path()).unwrap().flatten() {
+                if sub.path().is_dir() {
+                    for f in std::fs::read_dir(sub.path()).unwrap().flatten() {
+                        let p = f.path();
+                        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("jpg")) {
+                            base_jpeg = std::fs::read(&p).unwrap();
+                            break;
+                        }
+                    }
+                }
+                if !base_jpeg.is_empty() { break; }
+            }
+        }
+        if !base_jpeg.is_empty() { break; }
+    }
+    if base_jpeg.is_empty() {
+        // Recursive fallback walk inside sandbox
+        let mut stack = vec![sb_root];
+        while let Some(dir) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("jpg")) {
+                        base_jpeg = std::fs::read(&p).unwrap();
+                        break;
+                    }
+                }
+            }
+            if !base_jpeg.is_empty() { break; }
+        }
+    }
+    assert!(base_jpeg.starts_with(&[0xFF, 0xD8]), "expected valid sandbox JPEG");
+
+    // Inject EXIF (Model + GPS), XMP (GPS + Rating), and ICC APP2
+    let with_icc = inject_jpeg_segment(&base_jpeg, 0xE2, b"ICC_PROFILE\0\x01\x01test-icc");
+    let with_xmp = inject_jpeg_segment(
+        &with_icc,
+        0xE1,
+        b"http://ns.adobe.com/xap/1.0/\0<rdf:Description exif:GPSLatitude=\"52,22N\" xmp:Rating=\"5\"/>",
+    );
+    let sample_jpg = inject_jpeg_segment(&with_xmp, 0xE1, &build_test_exif_gps_segment());
+
+    // Open fresh archive with 2 albums
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/archives/open",
+        Some(json!({
+            "path": local_root.to_string_lossy(),
+            "name": "P3 Test Archive",
+            "roots": [{
+                "id": "default",
+                "path": "",
+                "label": "Library",
+                "icon": "folder",
+                "publishByDefault": true
+            }],
+            "createIfMissing": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let alb_a = "2026/20260701 Alps";
+    let alb_b = "2026/20260702 Coast";
+    std::fs::create_dir_all(local_root.join(alb_a)).unwrap();
+    std::fs::create_dir_all(local_root.join(alb_b)).unwrap();
+    std::fs::write(local_root.join(alb_a).join("IMG_A1.JPG"), &sample_jpg).unwrap();
+    std::fs::write(local_root.join(alb_b).join("IMG_B1.JPG"), &sample_jpg).unwrap();
+
+    // 1. Update publish profile metadataPolicy to strip_gps and verify config + publish status
+    let (st, cfg_res) = send_json(&app, Method::GET, "/api/config", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let mut profiles = cfg_res["config"]["publishProfiles"].as_array().unwrap().clone();
+    profiles[0]["metadataPolicy"] = json!("strip_gps");
+    let (st, saved) = send_json(
+        &app,
+        Method::PUT,
+        "/api/config",
+        Some(json!({ "publishProfiles": profiles })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(saved["config"]["publishProfiles"][0]["metadataPolicy"], "strip_gps");
+
+    let (st, pub_st) = send_json(&app, Method::GET, "/api/publish/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pub_st["profiles"][0]["metadataPolicy"], "strip_gps");
+
+    // 2. Collections CRUD + cross-album items + rename album referential integrity
+    let (st, col) = send_json(
+        &app,
+        Method::POST,
+        "/api/collections",
+        Some(json!({ "name": "Portfolio 2026", "description": "Client highlights" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let col_id = col["id"].as_str().unwrap().to_string();
+
+    let (st, add_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/collections/{}/items", urlencoding::encode(&col_id)),
+        Some(json!({
+            "items": [
+                { "albumId": alb_a, "photoId": "IMG_A1" },
+                { "albumId": alb_b, "photoId": "IMG_B1" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(add_res["addedCount"], 2);
+
+    let (st, col_list) = send_json(&app, Method::GET, "/api/collections", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(col_list["collections"].as_array().unwrap().len(), 1);
+    assert_eq!(col_list["collections"][0]["itemCount"], 2);
+
+    let (st, col_detail) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/collections/{}", urlencoding::encode(&col_id)),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(col_detail["photos"].as_array().unwrap().len(), 2);
+
+    // Rename alb_a -> verify collection item updated automatically
+    let (st, ren) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/albums/{}/rename", urlencoding::encode(alb_a)),
+        Some(json!({ "newFolderName": "20260701 Dolomites" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let new_alb_a = ren["newAlbumId"].as_str().unwrap().to_string();
+    assert_eq!(new_alb_a, "2026/20260701 Dolomites");
+
+    let (st, col_after_ren) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/collections/{}", urlencoding::encode(&col_id)),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(col_after_ren["photos"].as_array().unwrap().len(), 2);
+    assert!(col_after_ren["missingItems"].as_array().unwrap().is_empty());
+
+    // Remove one item & delete collection
+    let (st, rem) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/collections/{}/items/remove", urlencoding::encode(&col_id)),
+        Some(json!({
+            "items": [{ "albumId": alb_b, "photoId": "IMG_B1" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rem["removedCount"], 1);
+
+    // 3a. Quick export into album subfolder Exports/Client with strip_gps
+    let (st, exp_sub) = send_json(
+        &app,
+        Method::POST,
+        "/api/export/photos",
+        Some(json!({
+            "items": [{ "albumId": new_alb_a, "photoId": "IMG_A1" }],
+            "albumExportSubfolder": "Exports/Client",
+            "maxEdgePx": 64,
+            "jpegQuality": 88,
+            "metadataPolicy": "strip_gps",
+            "useEditorCli": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "export subfolder failed: {:?}", exp_sub);
+    assert_eq!(exp_sub["exportedCount"], 1);
+    let sub_out_path = local_root.join(&new_alb_a).join("Exports/Client/IMG_A1.jpg");
+    assert!(sub_out_path.is_file());
+    let sub_bytes = std::fs::read(&sub_out_path).unwrap();
+    let (dims, app1, app2) = parse_jpeg_info(&sub_bytes);
+    let (w, h) = dims.expect("expected SOF dims");
+    assert!(w <= 64 && h <= 64);
+    assert!(app1.windows(8).any(|w| w == b"Leica Q3"), "camera model should be kept");
+    assert!(!app1.windows(11).any(|w| w == b"GPSLatitude"), "GPS should be stripped from XMP");
+    assert!(app2.windows(11).any(|w| w == b"ICC_PROFILE"), "ICC profile should be kept");
+
+    // 3b. Quick export into custom directory across 2 albums with strip_all
+    let (st, exp_custom) = send_json(
+        &app,
+        Method::POST,
+        "/api/export/photos",
+        Some(json!({
+            "items": [
+                { "albumId": new_alb_a, "photoId": "IMG_A1" },
+                { "albumId": alb_b, "photoId": "IMG_B1" }
+            ],
+            "destinationDir": custom_export.to_string_lossy(),
+            "maxEdgePx": 64,
+            "jpegQuality": 85,
+            "metadataPolicy": "strip_all",
+            "useEditorCli": false,
+            "filenamePrefix": "web_"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "custom export failed: {:?}", exp_custom);
+    assert_eq!(exp_custom["exportedCount"], 2);
+    let custom_out_path = custom_export.join("web_IMG_A1.jpg");
+    assert!(custom_out_path.is_file());
+    let custom_bytes = std::fs::read(&custom_out_path).unwrap();
+    let (dims2, app1_2, app2_2) = parse_jpeg_info(&custom_bytes);
+    let (w2, h2) = dims2.expect("expected SOF dims");
+    assert!(w2 <= 64 && h2 <= 64);
+    assert!(app1_2.is_empty(), "strip_all should drop all APP1 segments");
+    assert!(app2_2.windows(11).any(|w| w == b"ICC_PROFILE"), "strip_all should keep ICC profile");
+
+    // Delete collection
+    let (st, del_res) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/collections/{}", urlencoding::encode(&col_id)),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_res["ok"], true);
+
+    eridani_core::config::mark_session_archive_confirmed(false);
+    if let Some(p) = prev {
+        std::env::set_var("ERIDANI_HOME", p);
+    } else {
+        std::env::remove_var("ERIDANI_HOME");
+    }
+}
+
+
+
+

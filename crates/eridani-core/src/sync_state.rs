@@ -157,6 +157,32 @@ pub fn delete_album_baseline(config: &AppConfig, album_id: &str) {
     }
 }
 
+pub fn rename_album_baseline(config: &AppConfig, old_album_id: &str, new_album_id: &str) {
+    if old_album_id == new_album_id {
+        return;
+    }
+    let Some(mut baseline) = get_album_baseline(config, old_album_id) else {
+        return;
+    };
+    let Some(db) = open_sync_state_db() else {
+        return;
+    };
+    let cloud_key = build_cloud_endpoint_key(config);
+    let old_key = record_key(&cloud_key, old_album_id);
+    let new_key = record_key(&cloud_key, new_album_id);
+    baseline.album_id = new_album_id.to_string();
+    let Ok(bytes) = serde_json::to_vec(&baseline) else {
+        return;
+    };
+    if let Ok(write_txn) = db.begin_write() {
+        if let Ok(mut table) = write_txn.open_table(ALBUM_BASELINES_TABLE) {
+            let _ = table.remove(old_key.as_str());
+            let _ = table.insert(new_key.as_str(), bytes.as_slice());
+        }
+        let _ = write_txn.commit();
+    }
+}
+
 /// Updates the 3-way baseline for an album after a sync/resolution pass:
 /// - Files matching on both sides update their baseline entry.
 /// - Files absent from both sides are pruned from the baseline.

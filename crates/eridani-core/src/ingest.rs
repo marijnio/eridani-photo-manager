@@ -12,7 +12,8 @@ use crate::scanner::{
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use sha2::Sha256;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,14 +133,39 @@ pub async fn scan_ingest_device(
     device: &IngestDevice,
 ) -> IngestScanResult {
     let mount = Path::new(&device.mount_path);
-    let scan_root = if device.has_dcim {
-        mount.join("DCIM")
+    let scan_roots = if device.has_dcim {
+        let mut dirs = vec![mount.join("DCIM")];
+        for extra in [
+            "PRIVATE/M4ROOT/CLIP",
+            "PRIVATE/AVCHD/BDMV/STREAM",
+            "MP_ROOT",
+            "PRIVATE/SONY",
+            "CANONMSC",
+            "MISC",
+        ] {
+            let cand = mount.join(extra);
+            if cand.is_dir() {
+                dirs.push(cand);
+            }
+        }
+        dirs
     } else {
-        mount.to_path_buf()
+        vec![mount.to_path_buf()]
     };
 
     let (discovered, imported_index) = tokio::join!(
-        tokio::task::spawn_blocking(move || walk_media_files(&scan_root)),
+        tokio::task::spawn_blocking(move || {
+            let mut seen = HashSet::new();
+            let mut all = Vec::new();
+            for dir in scan_roots {
+                for f in walk_media_files(&dir) {
+                    if seen.insert(f.absolute_path.clone()) {
+                        all.push(f);
+                    }
+                }
+            }
+            all
+        }),
         build_imported_signature_index(config)
     );
     let discovered = discovered.unwrap_or_default();
@@ -315,6 +341,7 @@ fn copy_file_with_progress(
     file_name: &str,
     file_total: u64,
     mtime_ms: f64,
+    verify_checksum: bool,
     cancel_flag: &AtomicBool,
     job_id: &str,
     album_id: &str,
@@ -329,6 +356,7 @@ fn copy_file_with_progress(
     let mut writer = std::fs::File::create(dst)?;
     let mut buf = vec![0u8; 1024 * 1024]; // 1 MiB chunks
     let mut file_done = 0u64;
+    let mut src_hasher = verify_checksum.then(Sha256::new);
 
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -339,6 +367,9 @@ fn copy_file_with_progress(
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
+        }
+        if let Some(ref mut h) = src_hasher {
+            h.update(&buf[..n]);
         }
         writer.write_all(&buf[..n])?;
         file_done += n as u64;
@@ -393,7 +424,30 @@ fn copy_file_with_progress(
         }
     }
 
+    writer.flush()?;
     drop(writer);
+
+    if let Some(h) = src_hasher {
+        let src_digest = h.finalize();
+        let mut dst_reader = std::fs::File::open(dst)?;
+        let mut dst_hasher = Sha256::new();
+        loop {
+            let n = dst_reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst_hasher.update(&buf[..n]);
+        }
+        let dst_digest = dst_hasher.finalize();
+        if src_digest != dst_digest {
+            let _ = std::fs::remove_file(dst);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "SHA-256 checksum mismatch after copy",
+            ));
+        }
+    }
+
     let secs = (mtime_ms / 1000.0).floor().max(0.0) as u64;
     let nsecs = (((mtime_ms % 1000.0).max(0.0)) * 1_000_000.0) as u32;
     let sys_time = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsecs);
@@ -504,13 +558,23 @@ pub async fn run_ingest(
     let raw_subfolder_owned = raw_subfolder;
     let job_id_owned = job_id.clone();
     let norm_owned = norm_id.clone();
+    let verify_checksums = request.verify_checksums;
 
-    let (copied_files, copied_photos, skipped_extra, bytes_copied, errors, cancelled) =
+    let (
+        copied_files,
+        copied_photos,
+        skipped_extra,
+        bytes_copied,
+        verified_files,
+        errors,
+        cancelled,
+    ) =
         tokio::task::spawn_blocking(move || {
             let mut copied_files = 0usize;
             let mut copied_photos = 0usize;
             let mut skipped_extra = 0usize;
             let mut bytes_copied = 0u64;
+            let mut verified_files = 0usize;
             let mut completed_files = 0usize;
             let mut errors = Vec::new();
             let mut cancelled = false;
@@ -562,6 +626,7 @@ pub async fn run_ingest(
                         &f.name,
                         f.size,
                         f.mtime_ms,
+                        verify_checksums,
                         &cancel_clone,
                         &job_id_owned,
                         &norm_owned,
@@ -576,6 +641,9 @@ pub async fn run_ingest(
                             copied_files += 1;
                             completed_files += 1;
                             bytes_copied += f.size;
+                            if verify_checksums {
+                                verified_files += 1;
+                            }
                             photo_copied_any = true;
                             let elapsed_f = job_started.elapsed().as_secs_f64().max(0.001);
                             let speed_f = bytes_copied as f64 / elapsed_f;
@@ -682,6 +750,7 @@ pub async fn run_ingest(
                 copied_photos,
                 skipped_extra,
                 bytes_copied,
+                verified_files,
                 errors,
                 cancelled,
             )
@@ -699,6 +768,14 @@ pub async fn run_ingest(
     };
     let finish_msg = if cancelled {
         format!("Ingest cancelled after {} photo(s).", copied_photos)
+    } else if verify_checksums {
+        format!(
+            "Imported {} photo(s) ({} files, {}, {} SHA-256 verified).",
+            copied_photos,
+            copied_files,
+            format_ingest_bytes(bytes_copied),
+            verified_files
+        )
     } else {
         format!(
             "Imported {} photo(s) ({} files, {}).",
@@ -726,6 +803,7 @@ pub async fn run_ingest(
         copied_photos,
         skipped_photos,
         bytes_copied,
+        verified_files,
         errors,
     })
 }

@@ -235,6 +235,7 @@ mod tests {
             export_subfolders: Vec::new(),
             latest_mtime_ms: (Utc::now().timestamp_millis() - 5 * 86_400_000) as f64,
             cover_thumbnails: Vec::new(),
+            cover_photo_id: None,
             has_pending_changes: false,
             sync_breakdown: None,
             local_path: None,

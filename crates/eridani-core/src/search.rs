@@ -336,12 +336,18 @@ pub async fn query_search_index(
     };
 
     let mut cameras = BTreeSet::new();
+    let mut lenses = BTreeSet::new();
     let mut keywords = BTreeSet::new();
     let mut years = BTreeSet::new();
     for doc in &snap.docs {
         if let Some(ref cam) = doc.camera_model {
             if !cam.trim().is_empty() {
                 cameras.insert(cam.clone());
+            }
+        }
+        if let Some(ref lens) = doc.lens_model {
+            if !lens.trim().is_empty() {
+                lenses.insert(lens.clone());
             }
         }
         for kw in &doc.keywords {
@@ -371,6 +377,16 @@ pub async fn query_search_index(
         .filter(|s| !s.is_empty());
     let cam_filter = query
         .camera
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let lens_filter = query
+        .lens
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let label_filter = query
+        .label
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -440,6 +456,28 @@ pub async fn query_search_index(
                     return false;
                 }
             }
+            if let Some(ref lens) = lens_filter {
+                if doc
+                    .lens_model
+                    .as_deref()
+                    .map(|l| l.to_ascii_lowercase())
+                    .as_deref()
+                    != Some(lens.as_str())
+                {
+                    return false;
+                }
+            }
+            if let Some(ref lbl) = label_filter {
+                if doc
+                    .label
+                    .as_deref()
+                    .map(|l| l.to_ascii_lowercase())
+                    .as_deref()
+                    != Some(lbl.as_str())
+                {
+                    return false;
+                }
+            }
             if let Some(ref kw) = kw_filter {
                 if !doc
                     .keywords
@@ -476,6 +514,7 @@ pub async fn query_search_index(
         indexed_count: snap.meta.indexed_photos,
         last_indexed_at: Some(snap.meta.last_indexed_at),
         available_cameras: cameras.into_iter().collect(),
+        available_lenses: lenses.into_iter().collect(),
         available_keywords: keywords.into_iter().collect(),
         available_years,
     })

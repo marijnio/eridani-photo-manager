@@ -9,9 +9,22 @@ Eridani keeps your **Master Archive** separate from gallery apps. Instead of exp
 Each Publish Profile is completely independent and controls:
 
 - **Target Type:** Local / Synced Folder, Remote Server / NAS (SSH), or Immich API.
-- **Resize & Quality:** Maximum long edge in pixels (default `2560` px) and JPEG quality (default `85`). EXIF and ICC color profiles are preserved.
+- **Resize & Quality:** Maximum long edge in pixels (default `2560` px) and JPEG quality (default `85`).
+- **Metadata & Privacy:** Choose *Keep all EXIF + ICC* (default), *Strip GPS location (keep camera EXIF + ICC)*, or *Strip all EXIF/XMP (keep ICC color profile)*.
 - **Included Library Roots:** Leave empty to use each root's `publishByDefault` setting (private roots default to `false`), or pick specific roots explicitly.
 - **Default Selection Mode:** Choose *All non-rejected*, *Picks only*, or minimum star rating (`3★+`, `4★+`, `5★`). Individual albums can override this rule on the **Publish** page.
+
+## Metadata & Privacy
+
+Each Publish Profile enforces its own metadata policy when encoding web JPEGs:
+
+| Policy | Behavior |
+| --- | --- |
+| **Keep all EXIF + ICC** *(default)* | Preserves all `APP1` (EXIF/XMP, including GPS) and `APP2` (ICC color profile) segments. |
+| **Strip GPS location** | Removes the EXIF `GPSInfo` IFD (`0x8825`) and zeroes its data buffers, plus removes XMP `exif:GPS*` attributes/elements, while preserving camera/lens EXIF, ratings, and ICC profiles. |
+| **Strip all EXIF/XMP** | Drops all `APP1` metadata segments while keeping `APP2` ICC color profiles for accurate web color. |
+
+Changing a profile's metadata policy automatically updates its deterministic photo fingerprints so affected albums show as **Stale** and re-render on the next publish run. The **Publish** tab also displays a **`GPS stripped`** or **`EXIF stripped`** badge next to the active profile selector.
 
 ## Export Source Modes
 

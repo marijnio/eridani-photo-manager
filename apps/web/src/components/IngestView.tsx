@@ -50,8 +50,27 @@ export function IngestView({
     () => config?.ingestRawSubfolder?.trim() || 'Raw',
   );
   const [skipAlreadyImported, setSkipAlreadyImported] = useState(true);
+  const [splitByDate, setSplitByDate] = useState(true);
+  const [verifyChecksums, setVerifyChecksums] = useState<boolean>(() => {
+    try {
+      const v = window.localStorage.getItem('eridani.ingest.verifyChecksums');
+      return v === null ? true : v === '1';
+    } catch {
+      return true;
+    }
+  });
   const [ingesting, setIngesting] = useState(false);
-  const [lastResult, setLastResult] = useState<IngestResult | null>(null);
+  const [lastResult, setLastResult] = useState<
+    (IngestResult & { albumIds?: string[] }) | null
+  >(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('eridani.ingest.verifyChecksums', verifyChecksums ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [verifyChecksums]);
 
   useEffect(() => {
     const cfgRaw = config?.ingestRawSubfolder?.trim() ?? '';
@@ -123,61 +142,64 @@ export function IngestView({
     [selectedPhotos],
   );
 
-  const effectiveYear = useMemo(() => {
-    const m = datePrefix.match(/^(\d{4})/);
-    if (m) return m[1];
-    return String(new Date().getFullYear());
-  }, [datePrefix]);
-
-  const effectiveDateHyphen = useMemo(() => {
-    const clean = datePrefix.trim().replace(/-/g, '');
-    if (/^\d{8}$/.test(clean)) {
-      return `${clean.slice(0, 4)}-${clean.slice(4, 6)}-${clean.slice(6, 8)}`;
-    }
-    return datePrefix.trim();
-  }, [datePrefix]);
-
-  const effectiveMonth = useMemo(() => {
-    const m = effectiveDateHyphen.match(/^\d{4}-(\d{2})-/);
-    if (m) return m[1];
-    return String(new Date().getMonth() + 1).padStart(2, '0');
-  }, [effectiveDateHyphen]);
-
-  const effectiveDay = useMemo(() => {
-    const m = effectiveDateHyphen.match(/^\d{4}-\d{2}-(\d{2})$/);
-    if (m) return m[1];
-    return String(new Date().getDate()).padStart(2, '0');
-  }, [effectiveDateHyphen]);
-
-  const relativeAlbumPath = useMemo(() => {
-    if (customRelativePath.trim()) {
-      return customRelativePath.trim().replace(/^\/+|\/+$/g, '');
-    }
+  const formatTemplateForDate = (rawCompact: string): string => {
+    const cleanCompact = rawCompact.trim().replace(/-/g, '');
+    const year = /^\d{4}/.test(cleanCompact)
+      ? cleanCompact.slice(0, 4)
+      : String(new Date().getFullYear());
+    const dateHyphen = /^\d{8}$/.test(cleanCompact)
+      ? `${cleanCompact.slice(0, 4)}-${cleanCompact.slice(4, 6)}-${cleanCompact.slice(6, 8)}`
+      : rawCompact.trim();
+    const monthMatch = dateHyphen.match(/^\d{4}-(\d{2})-/);
+    const dayMatch = dateHyphen.match(/^\d{4}-\d{2}-(\d{2})$/);
+    const month = monthMatch ? monthMatch[1] : String(new Date().getMonth() + 1).padStart(2, '0');
+    const day = dayMatch ? dayMatch[1] : String(new Date().getDate()).padStart(2, '0');
     const tpl = config?.ingestFolderTemplate?.trim() || '{year}/{dateCompact} {title}';
     const cleanTitle = albumName.trim() || 'New Shoot';
-    const cleanCompact = datePrefix.trim().replace(/-/g, '');
     return tpl
-      .replace(/\{year\}/g, effectiveYear)
-      .replace(/\{month\}/g, effectiveMonth)
-      .replace(/\{day\}/g, effectiveDay)
+      .replace(/\{year\}/g, year)
+      .replace(/\{month\}/g, month)
+      .replace(/\{day\}/g, day)
       .replace(/\{dateCompact\}/g, cleanCompact)
-      .replace(/\{date\}/g, effectiveDateHyphen)
+      .replace(/\{date\}/g, dateHyphen)
       .replace(/\{title\}/g, cleanTitle)
       .replace(/\/+/g, '/')
       .replace(/\s+\//g, '/')
       .replace(/\/\s+/g, '/')
       .replace(/^\/+|\/+$/g, '')
       .trim();
-  }, [
-    customRelativePath,
-    config?.ingestFolderTemplate,
-    albumName,
-    datePrefix,
-    effectiveYear,
-    effectiveMonth,
-    effectiveDay,
-    effectiveDateHyphen,
-  ]);
+  };
+
+  const selectedDateGroups = useMemo(() => {
+    const map = new Map<string, { date: string; dateCompact: string; photoIds: string[] }>();
+    for (const p of selectedPhotos) {
+      const key = p.capturedDateCompact;
+      const existing = map.get(key);
+      if (existing) {
+        existing.photoIds.push(p.id);
+      } else {
+        map.set(key, {
+          date: p.capturedDate,
+          dateCompact: p.capturedDateCompact,
+          photoIds: [p.id],
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.dateCompact.localeCompare(b.dateCompact));
+  }, [selectedPhotos]);
+
+  const effectiveYear = useMemo(() => {
+    const m = datePrefix.match(/^(\d{4})/);
+    if (m) return m[1];
+    return String(new Date().getFullYear());
+  }, [datePrefix]);
+
+  const relativeAlbumPath = useMemo(() => {
+    if (customRelativePath.trim()) {
+      return customRelativePath.trim().replace(/^\/+|\/+$/g, '');
+    }
+    return formatTemplateForDate(datePrefix);
+  }, [customRelativePath, config?.ingestFolderTemplate, albumName, datePrefix]);
 
   const selectedRoot = roots.find((r) => r.id === rootId) ?? roots[0];
   const fullDestPreview = selectedRoot?.path
@@ -199,25 +221,86 @@ export function IngestView({
     setDatePrefix(groupDateCompact);
   };
 
+  const selectAllNew = () => {
+    if (!scan) return;
+    const ids = allPhotos.filter((p) => !p.alreadyImported).map((p) => p.id);
+    setSelectedPhotoIds(new Set(ids));
+    const firstNewGroup = scan.groups.find((g) => g.newCount > 0);
+    if (firstNewGroup) setDatePrefix(firstNewGroup.dateCompact);
+  };
+
+  const ingestBadgeLabel = (photo: (typeof allPhotos)[number]): string => {
+    const raw = photo.files.find((f) => f.kind === 'raw');
+    const hasJpg = photo.files.some((f) => f.kind === 'jpeg');
+    const vid = photo.files.find((f) => f.kind === 'video');
+    const parts: string[] = [];
+    if (raw) parts.push(raw.name.split('.').pop()?.toUpperCase() || 'RAW');
+    if (hasJpg) parts.push('JPG');
+    if (vid) parts.push(vid.name.split('.').pop()?.toUpperCase() || 'VIDEO');
+    return parts.join(' + ') || 'IMG';
+  };
+
   const handleImport = async () => {
     if (!selectedDeviceId || selectedPhotoIds.size === 0 || !selectedRoot) return;
     setIngesting(true);
     try {
-      const result = await api.runIngest({
-        deviceId: selectedDeviceId,
-        photoIds: Array.from(selectedPhotoIds),
-        rootId: selectedRoot.id,
-        relativeAlbumPath,
-        skipAlreadyImported,
-        rawSubfolder: effectiveRawSubfolder,
-      });
-      setLastResult(result);
-      onIngestComplete(result);
-      onNotify(
-        `Imported ${result.copiedPhotos} photo(s) (${result.copiedFiles} files) to ${result.albumId}`,
-        'success',
-      );
-      // Re-scan device so imported badges update immediately
+      const willSplit = splitByDate && !customRelativePath.trim() && selectedDateGroups.length > 1;
+      if (willSplit) {
+        const agg: IngestResult & { albumIds: string[] } = {
+          albumId: '',
+          destinationPath: '',
+          copiedFiles: 0,
+          copiedPhotos: 0,
+          skippedPhotos: 0,
+          bytesCopied: 0,
+          verifiedFiles: 0,
+          errors: [],
+          albumIds: [],
+        };
+        for (const grp of selectedDateGroups) {
+          const destRel = formatTemplateForDate(grp.dateCompact);
+          const res = await api.runIngest({
+            deviceId: selectedDeviceId,
+            photoIds: grp.photoIds,
+            rootId: selectedRoot.id,
+            relativeAlbumPath: destRel,
+            skipAlreadyImported,
+            rawSubfolder: effectiveRawSubfolder,
+            verifyChecksums,
+          });
+          agg.albumId = agg.albumId || res.albumId;
+          agg.destinationPath = agg.destinationPath || res.destinationPath;
+          agg.copiedFiles += res.copiedFiles;
+          agg.copiedPhotos += res.copiedPhotos;
+          agg.skippedPhotos += res.skippedPhotos;
+          agg.bytesCopied += res.bytesCopied;
+          agg.verifiedFiles = (agg.verifiedFiles ?? 0) + (res.verifiedFiles ?? 0);
+          agg.errors.push(...res.errors);
+          if (!agg.albumIds.includes(res.albumId)) agg.albumIds.push(res.albumId);
+        }
+        setLastResult(agg);
+        onIngestComplete(agg);
+        onNotify(
+          `Imported ${agg.copiedPhotos} photo(s) into ${agg.albumIds.length} album(s)${verifyChecksums ? ` (${agg.verifiedFiles} verified)` : ''}.`,
+          agg.errors.length > 0 ? 'error' : 'success',
+        );
+      } else {
+        const result = await api.runIngest({
+          deviceId: selectedDeviceId,
+          photoIds: Array.from(selectedPhotoIds),
+          rootId: selectedRoot.id,
+          relativeAlbumPath,
+          skipAlreadyImported,
+          rawSubfolder: effectiveRawSubfolder,
+          verifyChecksums,
+        });
+        setLastResult({ ...result, albumIds: [result.albumId] });
+        onIngestComplete(result);
+        onNotify(
+          `Imported ${result.copiedPhotos} photo(s) (${result.copiedFiles} files${verifyChecksums ? `, ${result.verifiedFiles ?? 0} verified` : ''}) to ${result.albumId}`,
+          result.errors.length > 0 ? 'error' : 'success',
+        );
+      }
       const refreshed = await api.scanDevice(selectedDeviceId);
       setScan(refreshed);
       setSelectedPhotoIds(new Set());
@@ -289,15 +372,20 @@ export function IngestView({
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
               }}
             >
               <div>
                 <div style={{ fontWeight: 600, color: 'var(--status-synced)' }}>
                   Import complete — {lastResult.copiedPhotos} shot(s) copied (
-                  {formatBytes(lastResult.bytesCopied)})
+                  {formatBytes(lastResult.bytesCopied)}
+                  {lastResult.verifiedFiles ? ` · ${lastResult.verifiedFiles} SHA-256 verified` : ''})
                 </div>
                 <div className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  {lastResult.albumId}
+                  {(lastResult.albumIds?.length ?? 0) > 1
+                    ? lastResult.albumIds?.join(' · ')
+                    : lastResult.albumId}
                 </div>
               </div>
               <button
@@ -317,6 +405,24 @@ export function IngestView({
           ) : scan ? (
             <div className="ingest-layout">
               <div>
+                {scan.newPhotos > 0 && scan.groups.length > 1 && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'flex-end',
+                      marginBottom: 10,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={selectAllNew}
+                    >
+                      Select All New Across Dates ({scan.newPhotos})
+                    </button>
+                  </div>
+                )}
+
                 {scan.groups.length === 0 ? (
                   <div className="empty-state">
                     <h2>No photos found on this device</h2>
@@ -362,8 +468,6 @@ export function IngestView({
                       <div className="photo-grid">
                         {group.photos.map((photo) => {
                           const isSelected = selectedPhotoIds.has(photo.id);
-                          const hasRaw = photo.files.some((f) => f.kind === 'raw');
-                          const hasJpg = photo.files.some((f) => f.kind === 'jpeg');
                           const thumbUrl = photo.previewPath
                             ? resolveMediaUrl(`/api/ingest/devices/${encodeURIComponent(scan.device.id)}/thumb?file=${encodeURIComponent(photo.previewPath)}`)
                             : undefined;
@@ -380,7 +484,7 @@ export function IngestView({
                                 {thumbUrl && <img src={thumbUrl} alt={photo.stem} loading="lazy" />}
                                 <div className="photo-overlay-top">
                                   <span className="format-pill">
-                                    {hasRaw && hasJpg ? 'DNG + JPG' : hasRaw ? 'RAW' : 'JPG'}
+                                    {ingestBadgeLabel(photo)}
                                   </span>
                                 </div>
                                 <div className="ingest-check">
@@ -520,17 +624,73 @@ export function IngestView({
                   }}
                 >
                   <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 3 }}>
-                    Local Destination
+                    Local Destination{splitByDate && !customRelativePath.trim() && selectedDateGroups.length > 1 ? `s (${selectedDateGroups.length})` : ''}
                   </div>
-                  <div className="mono" style={{ fontSize: 12, color: 'var(--accent)', wordBreak: 'break-word' }}>
-                    {fullDestPreview}
-                  </div>
+                  {splitByDate && !customRelativePath.trim() && selectedDateGroups.length > 1 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      {selectedDateGroups.map((g) => {
+                        const rel = formatTemplateForDate(g.dateCompact);
+                        const full = selectedRoot?.path ? `${selectedRoot.path}/${rel}` : rel;
+                        return (
+                          <div
+                            key={g.dateCompact}
+                            className="mono"
+                            style={{ fontSize: 11.5, color: 'var(--accent)', wordBreak: 'break-word' }}
+                          >
+                            {full} ({g.photoIds.length})
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="mono" style={{ fontSize: 12, color: 'var(--accent)', wordBreak: 'break-word' }}>
+                      {fullDestPreview}
+                    </div>
+                  )}
                   {effectiveRawSubfolder && (
                     <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
-                      RAWs → {fullDestPreview}/{effectiveRawSubfolder}/
+                      RAWs → &lt;album&gt;/{effectiveRawSubfolder}/
                     </div>
                   )}
                 </div>
+
+                {selectedDateGroups.length > 1 && !customRelativePath.trim() && (
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      fontSize: 12.5,
+                      color: 'var(--text-secondary)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={splitByDate}
+                      onChange={(e) => setSplitByDate(e.target.checked)}
+                    />
+                    Split into separate folders per date ({selectedDateGroups.length} albums)
+                  </label>
+                )}
+
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 12.5,
+                    color: 'var(--text-secondary)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={verifyChecksums}
+                    onChange={(e) => setVerifyChecksums(e.target.checked)}
+                  />
+                  Verify SHA-256 checksums after copy
+                </label>
 
                 <label
                   style={{

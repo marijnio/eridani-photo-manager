@@ -14,6 +14,8 @@ import { api } from '../api/client';
 
 interface FolderBrowserModalProps {
   initialPath?: string;
+  title?: string;
+  subtitle?: string;
   onSelect: (path: string) => void;
   onClose: () => void;
 }
@@ -32,7 +34,13 @@ function shortcutIcon(kind: string) {
   }
 }
 
-export function FolderBrowserModal({ initialPath, onSelect, onClose }: FolderBrowserModalProps) {
+export function FolderBrowserModal({
+  initialPath,
+  title = 'Select Archive Folder',
+  subtitle = 'Choose an existing photo library folder or create a new one.',
+  onSelect,
+  onClose,
+}: FolderBrowserModalProps) {
   const [data, setData] = useState<FsBrowseResponse | null>(null);
   const [pathInput, setPathInput] = useState(initialPath ?? '');
   const [loading, setLoading] = useState(true);
@@ -80,12 +88,12 @@ export function FolderBrowserModal({ initialPath, onSelect, onClose }: FolderBro
   };
 
   return (
-    <div className="folder-browser-backdrop" role="dialog" aria-modal="true" aria-label="Browse Folders">
+    <div className="folder-browser-backdrop" role="dialog" aria-modal="true" aria-label={title}>
       <div className="folder-browser-modal">
         <div className="folder-browser-header">
           <div>
-            <h3>Select Archive Folder</h3>
-            <p>Choose an existing photo library folder or create a new one.</p>
+            <h3>{title}</h3>
+            <p>{subtitle}</p>
           </div>
           <button type="button" className="btn btn-ghost btn-sm" onClick={onClose} aria-label="Close">
             <X size={16} />

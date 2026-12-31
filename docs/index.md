@@ -28,8 +28,10 @@ features:
     details: Preview dry-run diffs before moving a byte, resolve 3-way sidecar conflicts, and reclaim local SSD space only after rsync --checksum or rclone check passes.
   - title: Bring Your Own RAW Editor
     details: Plug in RapidRAW, Darktable, RawTherapee, ART, or any custom CLI editor — with two-way .xmp ratings, pick/reject flags, and keywords.
-  - title: Multi-Target Publishing
-    details: Keep one canonical master archive and publish resized, metadata-preserving JPEGs to local folders, SSH servers, or directly to the Immich API.
+  - title: Multi-Target Publishing & Privacy
+    details: Keep one canonical master archive and publish resized JPEGs with optional GPS or EXIF stripping (keeping ICC profiles) to local folders, SSH servers, or the Immich API — plus one-off Quick Export.
+  - title: Portable Cross-Album Collections
+    details: Curate portfolios and client sets across albums inside <archive>/.eridani/collections.json with automatic rename, move, and delete tracking — zero duplicate files.
 ---
 
 <div class="pipeline-section">
@@ -42,12 +44,12 @@ features:
     <div class="pipeline-step">
       <span class="pipeline-num">Stage 1</span>
       <div class="pipeline-title">Camera Ingest</div>
-      <div class="pipeline-desc">Copy RAW + JPEG pairs from SD cards using customizable date templates, optional Raw/ subfolders, and archive-wide duplicate detection.</div>
+      <div class="pipeline-desc">Copy RAW, JPEG, and camera video files from SD cards with multi-date splitting, SHA-256 verification, optional Raw/ subfolders, and archive-wide duplicate detection.</div>
     </div>
     <div class="pipeline-step">
       <span class="pipeline-num">Stage 2</span>
       <div class="pipeline-title">Local SSD Working Set</div>
-      <div class="pipeline-desc">Browse fast, cull with keyboard shortcuts, inspect multi-exports, compare frames side-by-side, and edit in your preferred RAW editor.</div>
+      <div class="pipeline-desc">Cull with keyboard shortcuts, color labels, filmstrip, live RGB histogram, full-res 1:1 loupe, side-by-side compare, and safe non-destructive trash.</div>
     </div>
     <div class="pipeline-step">
       <span class="pipeline-num">Stage 3</span>
@@ -56,8 +58,8 @@ features:
     </div>
     <div class="pipeline-step">
       <span class="pipeline-num">Stage 4</span>
-      <div class="pipeline-title">Published Galleries</div>
-      <div class="pipeline-desc">Maintain independent one-way web JPEG mirrors for folders, SSH targets, or Immich with fingerprint-based incremental updates.</div>
+      <div class="pipeline-title">Collections &amp; Delivery</div>
+      <div class="pipeline-desc">Curate cross-album collections, run Quick Export with GPS/EXIF privacy presets, or publish incremental mirrors to folders, SSH targets, or Immich.</div>
     </div>
   </div>
 
@@ -76,6 +78,7 @@ features:
 | Understand how existing nested folders, `Raw/`, and `Exports/` behave | [Folder Layouts & Multi-Exports](/setup/folder-structure) |
 | Decide between Sync Folder, External Drive, SSH/NAS, or `rclone` | [Cloud & Cold Storage](/setup/cloud-storage) |
 | Connect RapidRAW, Darktable, RawTherapee, ART, or Lightroom/Capture One | [RAW Editors & Sidecars](/setup/raw-editors) |
+| Curate cross-album portfolios or export resized JPEGs with GPS stripping | [Collections & Quick Export](/workflows/collections-and-export) |
 | Set up web galleries, client folders, or direct Immich publishing | [Publish Profiles & Immich](/setup/publish-profiles) |
 | Fix an SSH error, offload refusal, or missing album | [Troubleshooting & FAQ](/reference/troubleshooting) |
 

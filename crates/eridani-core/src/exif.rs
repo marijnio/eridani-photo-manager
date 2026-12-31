@@ -44,6 +44,36 @@ fn format_shutter_speed(exposure_time: f64) -> Option<String> {
     Some(format!("1/{}s", denom.max(1)))
 }
 
+fn format_exposure_bias(ev: f64) -> Option<String> {
+    if !ev.is_finite() {
+        return None;
+    }
+    let rounded = (ev * 10.0).round() / 10.0;
+    if rounded.abs() < 0.05 {
+        return Some("0 EV".to_string());
+    }
+    let abs = rounded.abs();
+    let sign = if rounded > 0.0 { "+" } else { "-" };
+    if (abs - abs.round()).abs() < 0.05 {
+        Some(format!("{}{} EV", sign, abs.round() as i64))
+    } else {
+        Some(format!("{}{:.1} EV", sign, abs))
+    }
+}
+
+fn format_metering_mode(code: u32) -> Option<String> {
+    let label = match code {
+        1 => "Average",
+        2 => "Center-weighted",
+        3 => "Spot",
+        4 => "Multi-spot",
+        5 => "Pattern",
+        6 => "Partial",
+        _ => return None,
+    };
+    Some(label.to_string())
+}
+
 fn field_string(exif: &exif::Exif, tag: Tag) -> Option<String> {
     let field = exif.get_field(tag, In::PRIMARY)?;
     match &field.value {
@@ -173,6 +203,13 @@ pub fn read_exif_summary(path: &Path, size: u64, mtime_ms: f64) -> ExifSummary {
                 .or_else(|| exif.get_field(Tag::ImageLength, In::PRIMARY))
                 .and_then(|f| f.value.get_uint(0));
 
+            let exposure_bias =
+                field_f64(&exif, Tag::ExposureBiasValue).and_then(format_exposure_bias);
+            let metering_mode = exif
+                .get_field(Tag::MeteringMode, In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+                .and_then(format_metering_mode);
+
             ExifSummary {
                 captured_at: dt,
                 camera_make: field_string(&exif, Tag::Make),
@@ -184,6 +221,8 @@ pub fn read_exif_summary(path: &Path, size: u64, mtime_ms: f64) -> ExifSummary {
                 iso,
                 width,
                 height,
+                exposure_bias,
+                metering_mode,
             }
         })
         .unwrap_or_default();
@@ -206,6 +245,24 @@ pub fn read_exif_summary(path: &Path, size: u64, mtime_ms: f64) -> ExifSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_exposure_bias_and_metering_mode() {
+        assert_eq!(format_exposure_bias(0.0).as_deref(), Some("0 EV"));
+        assert_eq!(format_exposure_bias(0.666).as_deref(), Some("+0.7 EV"));
+        assert_eq!(format_exposure_bias(-1.0).as_deref(), Some("-1 EV"));
+        assert_eq!(format_exposure_bias(-0.333).as_deref(), Some("-0.3 EV"));
+        assert_eq!(format_exposure_bias(f64::NAN), None);
+
+        assert_eq!(format_metering_mode(1).as_deref(), Some("Average"));
+        assert_eq!(format_metering_mode(2).as_deref(), Some("Center-weighted"));
+        assert_eq!(format_metering_mode(3).as_deref(), Some("Spot"));
+        assert_eq!(format_metering_mode(4).as_deref(), Some("Multi-spot"));
+        assert_eq!(format_metering_mode(5).as_deref(), Some("Pattern"));
+        assert_eq!(format_metering_mode(6).as_deref(), Some("Partial"));
+        assert_eq!(format_metering_mode(0), None);
+        assert_eq!(format_metering_mode(255), None);
+    }
 
     #[test]
     fn persists_exif_cache_in_redb_across_memory_reset() {

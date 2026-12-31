@@ -31,8 +31,11 @@ Eridani separates **portable archive settings** (saved inside each archive folde
 ```text
 <archive-folder>/
 ├── .eridani/
-│   └── archive.json          # Portable: archiveId (UUID), name, roots, folderRules,
-│                             #           ingest templates, non-secret cloud & publish defs
+│   ├── archive.json          # Portable: archiveId (UUID), name, roots, folderRules,
+│   │                         #           ingest templates, non-secret cloud & publish defs
+│   ├── album-covers.json     # Portable: custom cover photo ID per album
+│   ├── collections.json      # Portable: cross-album portfolio & client collections
+│   └── trash/<batch>/        # Safe non-destructive trash for deleted photo units
 └── <your photo folders & sidecars>
 ```
 
