@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import {
-  Aperture,
   ArrowLeft,
   FolderOpen,
   FolderPlus,
@@ -17,6 +16,7 @@ import {
 } from '@eridani/shared';
 import { api } from '../api/client';
 import { isDesktopApp, pickNativeDirectory } from '../api/desktop';
+import { BrandMark } from './BrandMark';
 import { FolderBrowserModal } from './FolderBrowserModal';
 
 interface ArchiveLauncherProps {
@@ -186,7 +186,7 @@ export function ArchiveLauncher({
         <div className="archive-launcher-header">
           <div className="brand" style={{ padding: 0 }}>
             <div className="brand-mark" style={{ width: 34, height: 34 }}>
-              <Aperture size={19} />
+              <BrandMark size={26} />
             </div>
             <div>
               <div className="brand-title" style={{ fontSize: 17 }}>Eridani</div>

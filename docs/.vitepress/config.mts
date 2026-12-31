@@ -11,11 +11,11 @@ export default defineConfig({
 
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/eridani-photo-manager/favicon.svg' }],
-    ['meta', { name: 'theme-color', content: '#0e0f11' }],
+    ['meta', { name: 'theme-color', content: '#0b0c0f' }],
   ],
 
   themeConfig: {
-    logo: '/logo.svg',
+    logo: { light: '/logo-light.svg', dark: '/logo.svg', alt: 'Eridani' },
     siteTitle: 'Eridani',
 
     search: {

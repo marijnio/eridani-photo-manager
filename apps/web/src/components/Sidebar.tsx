@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Aperture,
   Bookmark,
   BookOpen,
   Briefcase,
@@ -25,6 +24,7 @@ import {
 import { AlbumSummary, AppConfig, ArchivesOverview, IngestDevice } from '@eridani/shared';
 import { docsUrl } from '../utils/docs';
 import { formatBytes } from '../utils/format';
+import { BrandMark } from './BrandMark';
 
 export type ActiveTab =
   | 'albums'
@@ -141,7 +141,7 @@ export function Sidebar({
     <aside className="sidebar" aria-label="Primary navigation">
       <div className="brand">
         <div className="brand-mark">
-          <Aperture size={16} />
+          <BrandMark size={20} />
         </div>
         <div>
           <div className="brand-title">Eridani</div>

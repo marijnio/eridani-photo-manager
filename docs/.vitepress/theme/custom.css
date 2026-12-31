@@ -2,63 +2,95 @@
   --vp-font-family-base: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
   --vp-font-family-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
 
-  /* Light mode — warm brass accent matching Eridani's tungsten palette */
+  /* Light mode — Observatory Brass palette */
+  --vp-c-bg: #f7f6f2;
+  --vp-c-bg-alt: #efece5;
+  --vp-c-bg-soft: #ffffff;
+
   --vp-c-brand-1: #a86e24;
   --vp-c-brand-2: #8f5b1a;
   --vp-c-brand-3: #c4873c;
   --vp-c-brand-soft: rgba(168, 110, 36, 0.12);
 
   --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(120deg, #2b2f36 20%, #a86e24 100%);
+  --vp-home-hero-name-background: linear-gradient(115deg, #1e222a 18%, #a86e24 100%);
   --vp-home-hero-image-background-image: radial-gradient(
     circle,
-    rgba(168, 110, 36, 0.16) 0%,
-    rgba(255, 255, 255, 0) 70%
+    rgba(181, 118, 44, 0.2) 0%,
+    rgba(59, 111, 168, 0.08) 45%,
+    rgba(255, 255, 255, 0) 72%
   );
   --vp-home-hero-image-filter: blur(44px);
 }
 
 .dark {
-  /* Calibrated darkroom neutral palette mirroring apps/web/src/index.css */
-  --vp-c-bg: #0e0f11;
-  --vp-c-bg-alt: #121316;
-  --vp-c-bg-elv: #17191d;
-  --vp-c-bg-soft: #17191d;
+  /* Calibrated darkroom neutral + Observatory Brass palette */
+  --vp-c-bg: #0b0c0f;
+  --vp-c-bg-alt: #101319;
+  --vp-c-bg-elv: #13161c;
+  --vp-c-bg-soft: #13161c;
 
   --vp-c-border: rgba(255, 255, 255, 0.08);
   --vp-c-divider: rgba(255, 255, 255, 0.08);
-  --vp-c-gutter: #0a0b0d;
+  --vp-c-gutter: #08090c;
 
-  --vp-c-text-1: #eceef1;
-  --vp-c-text-2: #9aa0aa;
-  --vp-c-text-3: #69707a;
+  --vp-c-text-1: #eceef2;
+  --vp-c-text-2: #9ca3af;
+  --vp-c-text-3: #6b7280;
 
-  /* Warm tungsten / brass accent */
-  --vp-c-brand-1: #d99b4e;
-  --vp-c-brand-2: #e5aa60;
-  --vp-c-brand-3: #c4873c;
-  --vp-c-brand-soft: rgba(217, 155, 78, 0.14);
+  /* Luminous starlight gold / Observatory Brass accent */
+  --vp-c-brand-1: #e4b263;
+  --vp-c-brand-2: #f0c67f;
+  --vp-c-brand-3: #c88e3e;
+  --vp-c-brand-soft: rgba(228, 178, 99, 0.14);
 
-  --vp-c-default-1: #eceef1;
-  --vp-c-default-2: #9aa0aa;
-  --vp-c-default-3: #69707a;
+  --vp-c-default-1: #eceef2;
+  --vp-c-default-2: #9ca3af;
+  --vp-c-default-3: #6b7280;
   --vp-c-default-soft: rgba(255, 255, 255, 0.06);
 
   --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(120deg, #eceef1 25%, #d99b4e 100%);
+  --vp-home-hero-name-background: linear-gradient(115deg, #f5f6f8 20%, #f6d794 62%, #d99b4e 100%);
   --vp-home-hero-image-background-image: radial-gradient(
     circle,
-    rgba(217, 155, 78, 0.22) 0%,
-    rgba(14, 15, 17, 0) 70%
+    rgba(228, 178, 99, 0.3) 0%,
+    rgba(143, 184, 232, 0.1) 44%,
+    rgba(11, 12, 15, 0) 72%
   );
-  --vp-home-hero-image-filter: blur(44px);
+  --vp-home-hero-image-filter: blur(46px);
 
-  --vp-code-block-bg: #121316;
-  --vp-code-tab-bg: #17191d;
-  --vp-code-tab-active-bar-color: #d99b4e;
-  --vp-custom-block-tip-border: rgba(217, 155, 78, 0.45);
-  --vp-custom-block-tip-bg: rgba(217, 155, 78, 0.08);
-  --vp-custom-block-tip-title: #e5aa60;
+  --vp-code-block-bg: #101319;
+  --vp-code-tab-bg: #13161c;
+  --vp-code-tab-active-bar-color: #e4b263;
+  --vp-custom-block-tip-border: rgba(228, 178, 99, 0.45);
+  --vp-custom-block-tip-bg: rgba(228, 178, 99, 0.08);
+  --vp-custom-block-tip-title: #f0c67f;
+}
+
+/* Subtle star-chart dot texture behind the docs hero */
+.VPHero {
+  position: relative;
+  overflow: hidden;
+}
+
+.VPHero::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(rgba(15, 23, 42, 0.1) 1px, transparent 1px);
+  background-size: 24px 24px;
+  -webkit-mask-image: radial-gradient(ellipse 75% 70% at 50% 42%, #000 35%, transparent 100%);
+  mask-image: radial-gradient(ellipse 75% 70% at 50% 42%, #000 35%, transparent 100%);
+  pointer-events: none;
+}
+
+.dark .VPHero::before {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.12) 1px, transparent 1px);
+}
+
+.VPHero .container {
+  position: relative;
+  z-index: 1;
 }
 
 /* Darkroom framed screenshots */
@@ -124,6 +156,8 @@
 }
 
 .pipeline-step {
+  position: relative;
+  overflow: hidden;
   background: var(--vp-c-bg-soft);
   border: 1px solid var(--vp-c-border);
   border-radius: 12px;
@@ -131,11 +165,31 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  transition: border-color 150ms ease;
+  transition: border-color 150ms ease, transform 150ms ease;
+}
+
+.pipeline-step::before,
+.VPFeature::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(168, 110, 36, 0.35), transparent);
+  pointer-events: none;
+}
+
+.dark .pipeline-step::before,
+.dark .VPFeature::before {
+  background: linear-gradient(90deg, transparent, rgba(228, 178, 99, 0.5), transparent);
 }
 
 .pipeline-step:hover {
-  border-color: var(--vp-c-brand-1);
+  border-color: rgba(168, 110, 36, 0.42);
+}
+
+.dark .pipeline-step:hover,
+.dark .VPFeature:hover {
+  border-color: rgba(228, 178, 99, 0.38);
 }
 
 .pipeline-num {
@@ -171,9 +225,53 @@
 }
 
 .VPFeature {
+  position: relative;
+  overflow: hidden;
   border-color: var(--vp-c-border) !important;
+  transition: border-color 150ms ease;
+}
+
+/* Crisp Observatory Brass hero buttons */
+.VPHero .VPButton.medium {
+  border-radius: 10px;
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease,
+    transform 150ms ease;
 }
 
 .VPButton.brand {
-  color: #14120f !important;
+  color: #161108 !important;
+  font-weight: 600;
+  box-shadow: 0 8px 24px -8px rgba(168, 110, 36, 0.45);
+}
+
+.dark .VPButton.brand {
+  box-shadow: 0 8px 24px -8px rgba(228, 178, 99, 0.55);
+}
+
+.VPButton.brand:hover {
+  filter: brightness(1.05);
+  transform: translateY(-1px);
+}
+
+.VPButton.alt {
+  background-color: rgba(15, 23, 42, 0.04);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: var(--vp-c-text-1);
+}
+
+.VPButton.alt:hover {
+  background-color: rgba(15, 23, 42, 0.08);
+  border-color: rgba(168, 110, 36, 0.4);
+}
+
+.dark .VPButton.alt {
+  background-color: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #eceef2;
+  backdrop-filter: blur(8px);
+}
+
+.dark .VPButton.alt:hover {
+  background-color: rgba(255, 255, 255, 0.09);
+  border-color: rgba(228, 178, 99, 0.38);
 }

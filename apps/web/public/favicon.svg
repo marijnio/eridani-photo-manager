@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="eridani-fav-brass" x1="18" y1="16" x2="110" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8DFA0"/>
+      <stop offset="50%" stop-color="#E4B263"/>
+      <stop offset="100%" stop-color="#B5762C"/>
+    </linearGradient>
+    <linearGradient id="eridani-fav-line" x1="94" y1="30" x2="36" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8FB8E8" stop-opacity="0.88"/>
+      <stop offset="48%" stop-color="#E4B263" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#F8DFA0" stop-opacity="1"/>
+    </linearGradient>
+    <radialGradient id="eridani-fav-glow" cx="41" cy="85" r="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8DFA0" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#E4B263" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- Dark obsidian squircle backing -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#12151B" stroke="#E4B263" stroke-opacity="0.34" stroke-width="2.5"/>
+  <!-- Ambient Achernar glow -->
+  <circle cx="41" cy="85" r="30" fill="url(#eridani-fav-glow)"/>
+  <!-- Precision viewfinder corner brackets (bold for crispness at 16px-32px) -->
+  <path d="M 20 40 V 30 Q 20 20 30 20 H 40" stroke="url(#eridani-fav-brass)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.96"/>
+  <path d="M 88 20 H 98 Q 108 20 108 30 V 40" stroke="url(#eridani-fav-brass)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.96"/>
+  <path d="M 108 88 V 98 Q 108 108 98 108 H 88" stroke="url(#eridani-fav-brass)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.96"/>
+  <path d="M 40 108 H 30 Q 20 108 20 98 V 88" stroke="url(#eridani-fav-brass)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.96"/>
+  <!-- Eridanus winding constellation path (slightly inset to preserve corner clearance) -->
+  <path d="M 89 37 L 76 47 L 82 61 L 60 64 L 64 79 L 41 85" stroke="url(#eridani-fav-line)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Constellation stars of varying magnitudes -->
+  <circle cx="89" cy="37" r="4.6" fill="#CFE4FF"/>
+  <circle cx="76" cy="47" r="3.6" fill="#F6D794"/>
+  <circle cx="82" cy="61" r="5" fill="#F8DFA0"/>
+  <circle cx="60" cy="64" r="4" fill="#CFE4FF"/>
+  <circle cx="64" cy="79" r="3.8" fill="#E4B263"/>
+  <!-- Achernar (alpha Eridani) 4-point hero star -->
+  <path d="M 41 67 C 42.46 83.54, 42.46 83.54, 59 85 C 42.46 86.46, 42.46 86.46, 41 103 C 39.54 86.46, 39.54 86.46, 23 85 C 39.54 83.54, 39.54 83.54, 41 67 Z" fill="url(#eridani-fav-brass)"/>
+  <circle cx="41" cy="85" r="3.4" fill="#FFFDF7"/>
+</svg>

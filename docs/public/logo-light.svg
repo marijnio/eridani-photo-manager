@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <radialGradient id="eridani-light-glow" cx="38" cy="88" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D99B4E" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#B5762C" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- Ambient Achernar glow -->
+  <circle cx="38" cy="88" r="28" fill="url(#eridani-light-glow)"/>
+  <!-- Subtle optical reticle ring -->
+  <circle cx="64" cy="64" r="41" stroke="#9E6822" stroke-opacity="0.22" stroke-width="1.5" stroke-dasharray="4 6"/>
+  <!-- Precision viewfinder corner brackets -->
+  <path d="M 12 32 V 22 Q 12 12 22 12 H 32" stroke="#9E6822" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.92"/>
+  <path d="M 96 12 H 106 Q 116 12 116 22 V 32" stroke="#9E6822" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.92"/>
+  <path d="M 116 96 V 106 Q 116 116 106 116 H 96" stroke="#9E6822" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.92"/>
+  <path d="M 32 116 H 22 Q 12 116 12 106 V 96" stroke="#9E6822" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.92"/>
+  <!-- Subtle optical midpoint ticks -->
+  <line x1="64" y1="12" x2="64" y2="17" stroke="#9E6822" stroke-width="2" stroke-linecap="round" stroke-opacity="0.5"/>
+  <line x1="64" y1="111" x2="64" y2="116" stroke="#9E6822" stroke-width="2" stroke-linecap="round" stroke-opacity="0.5"/>
+  <line x1="12" y1="64" x2="17" y2="64" stroke="#9E6822" stroke-width="2" stroke-linecap="round" stroke-opacity="0.5"/>
+  <line x1="111" y1="64" x2="116" y2="64" stroke="#9E6822" stroke-width="2" stroke-linecap="round" stroke-opacity="0.5"/>
+  <!-- Eridanus winding constellation path (Cursa -> Achernar S-curve) -->
+  <path d="M 90 36 L 76 47 L 82 61 L 59 64 L 64 81 L 38 88" stroke="#B5762C" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Constellation stars of varying magnitudes -->
+  <circle cx="90" cy="36" r="3.4" fill="#3B6FA8"/>
+  <circle cx="76" cy="47" r="2.7" fill="#9E6822"/>
+  <circle cx="82" cy="61" r="4.1" fill="#B5762C"/>
+  <circle cx="59" cy="64" r="3.2" fill="#3B6FA8"/>
+  <circle cx="64" cy="81" r="2.9" fill="#9E6822"/>
+  <!-- Achernar (alpha Eridani) 4-point hero star -->
+  <path d="M 38 72 C 39.29 86.71, 39.29 86.71, 54 88 C 39.29 89.29, 39.29 89.29, 38 104 C 36.71 89.29, 36.71 89.29, 22 88 C 36.71 86.71, 36.71 86.71, 38 72 Z" fill="#B5762C"/>
+  <circle cx="38" cy="88" r="2.8" fill="#FFF8EB"/>
+</svg>

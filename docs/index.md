@@ -6,8 +6,9 @@ hero:
   text: Your folders are the archive.
   tagline: A folder-first multi-archive manager, RAW culling desk, cloud sync engine, and publishing control plane — no lock-in, no monolithic catalog.
   image:
-    src: /logo.svg
-    alt: Eridani Photo Manager aperture emblem
+    light: /logo-light.svg
+    dark: /logo.svg
+    alt: Eridani Photo Manager celestial viewfinder emblem
   actions:
     - theme: brand
       text: Get Started
