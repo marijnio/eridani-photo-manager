@@ -9,6 +9,5 @@ coverage/
 /target/
 apps/desktop/src-tauri/target/
 apps/desktop/src-tauri/gen/
-sample_photos/
 docs/.vitepress/dist/
 docs/.vitepress/cache/
