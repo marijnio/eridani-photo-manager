@@ -3,8 +3,8 @@ layout: home
 
 hero:
   name: Eridani
-  text: Your folders are the archive.
-  tagline: A folder-first multi-archive manager, RAW culling desk, cloud sync engine, and publishing control plane — no lock-in, no monolithic catalog.
+  text: SD card to cold storage, without the catalog.
+  tagline: Fast, lightweight tooling for ingest, RAW culling, checksum-verified sync, and publishing — built around your existing folders with no lock-in.
   image:
     light: /logo-light.svg
     dark: /logo.svg
