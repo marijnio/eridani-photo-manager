@@ -104,14 +104,27 @@ npm run build
 CLI flags: `--host <ADDR>`, `--port <PORT>` (default `3847`), `--archive <PATH>` (open a specific archive folder directly on startup), `--open` (auto-launch browser), `--sandbox` (seed and activate the safe local sandbox on startup), `--version`, `--help`.
 
 ### Native Desktop App (Tauri v2)
-Eridani also includes an optional **Tauri v2** native desktop wrapper (`apps/desktop/src-tauri`) for macOS, Windows, and Linux with an embedded `eridani-server` on an ephemeral localhost port, system tray icon (Open / Rescan / Quit), and native OS folder/file pickers in **Settings** and the **Archive Launcher**:
+Eridani also includes an optional **Tauri v2** native desktop wrapper (`apps/desktop/src-tauri`) for macOS, Windows, and Linux with an embedded `eridani-server` on an ephemeral localhost port, system tray icon (Open / Rescan / Quit), and native OS folder/file pickers in **Settings** and the **Archive Launcher**.
+
+Install the Tauri CLI once (if you haven't already), build the web UI, then bundle the desktop app:
 ```bash
+cargo install tauri-cli --version '^2'
 npm run build
-npm run desktop:check
-# Or with Tauri CLI installed (cargo install tauri-cli --version '^2'):
 cd apps/desktop/src-tauri && cargo tauri build
 ```
-*(Linux build deps: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf`.)*
+*(Run `npm run desktop:check` if you only want to verify the desktop crate compiles without creating a bundle. Linux build deps: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf`.)*
+
+Bundles are written to `apps/desktop/src-tauri/target/release/bundle/`:
+- **macOS:**
+  - `.app`: `bundle/macos/Eridani Photo Manager.app`
+  - `.dmg`: `bundle/dmg/Eridani Photo Manager_<version>_<arch>.dmg`
+  - Launch directly from the repo root:
+    ```bash
+    open "apps/desktop/src-tauri/target/release/bundle/macos/Eridani Photo Manager.app"
+    ```
+    Or open the `.dmg` in Finder and drag **Eridani Photo Manager** into **Applications**.
+- **Windows:** `bundle/msi/` and `bundle/nsis/`
+- **Linux:** `bundle/deb/` and `bundle/appimage/`
 
 On startup, the **Archive Launcher** lets you:
 - Open or initialize any photo archive folder (saving portable settings in `<archive>/.eridani/archive.json` so you can manage the same archive across multiple devices),
